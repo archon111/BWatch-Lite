@@ -4,21 +4,21 @@
 // @version      3.9.0
 // @description  B站多路直播导播台（入口：https://live.bilibili.com/bwatch），支持主站视频DASH原生流播放（倍速/CC字幕/画质/主屏/纯音频/合集选集）与多路直播导播
 // @match        https://live.bilibili.com/*
-// @connect      api.bilibili.com
-// @connect      api.live.bilibili.com
-// @connect      bilivideo.com
-// @connect      *.bilivideo.com
-// @connect      *.*.bilivideo.com
-// @connect      bilivideo.cn
-// @connect      *.bilivideo.cn
-// @connect      *.*.bilivideo.cn
+// @connect      bilibili.com
 // @connect      hdslb.com
-// @connect      *.hdslb.com
+// @connect      bilivideo.com
+// @connect      bilivideo.cn
+// @connect      bilivideo.net
+// @connect      acgvideo.com
+// @connect      szbdyd.com
+// @connect      yirujs.com
+// @connect      akamaized.net
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_xmlhttpRequest
 // @grant        unsafeWindow
 // @run-at       document-start
+// @require      https://cdn.jsdelivr.net/npm/dashjs@4.7.4/dist/dash.all.min.js
 // ==/UserScript==
 
 /* global DecompressionStream */
@@ -1593,10 +1593,27 @@
       .querySelectorAll(".bw-vod-seek-preview")
       .forEach((el) => el.remove());
     if (!vodPlayerRuntime) return;
+    if (typeof vodPlayerRuntime.flushProgress === "function") {
+      try {
+        vodPlayerRuntime.flushProgress();
+      } catch (_) {}
+    }
     vodPlayerRuntime.aborted = true;
     if (vodPlayerRuntime.pumpTimer) {
       clearInterval(vodPlayerRuntime.pumpTimer);
       vodPlayerRuntime.pumpTimer = null;
+    }
+    if (vodPlayerRuntime.dashPlayer) {
+      try {
+        vodPlayerRuntime.dashPlayer.reset();
+      } catch (_) {}
+      vodPlayerRuntime.dashPlayer = null;
+    }
+    if (
+      typeof startVodDashPlayback === "function" &&
+      startVodDashPlayback._cleanupDash
+    ) {
+      startVodDashPlayback._cleanupDash = null;
     }
     if (
       vodPlayerRuntime.mediaSource &&
@@ -1668,8 +1685,311 @@
     }
     throw lastErr || new Error("所有视频分片节点均无法连接");
   }
+  const VOD_PROGRESS_STORAGE_KEY = "bw_vod_progress_v1";
 
+  function getVodProgressKey(vod, streamData) {
+    const id = vod?.bvid || (vod?.aid ? `av${vod.aid}` : "");
+    const part = vod?.cid || streamData?.cid || vod?.page || 1;
+    return id ? `${id}_p${part}` : "";
+  }
+
+  function loadVodProgressSec(vod, streamData) {
+    try {
+      const key = getVodProgressKey(vod, streamData);
+      if (!key) return 0;
+      const map = JSON.parse(localStorage.getItem(VOD_PROGRESS_STORAGE_KEY) || "{}");
+      const item = map[key];
+      if (!item || !Number.isFinite(item.t) || item.t <= 3) return 0;
+      if (item.dur > 0 && item.t >= item.dur - Math.min(8, item.dur * 0.05)) {
+        return 0;
+      }
+      return item.t;
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  function saveVodProgressSec(vod, streamData, curSec, durSec) {
+    try {
+      const key = getVodProgressKey(vod, streamData);
+      if (!key || !Number.isFinite(curSec)) return;
+      const map = JSON.parse(localStorage.getItem(VOD_PROGRESS_STORAGE_KEY) || "{}");
+      const endMargin = durSec > 0 ? Math.min(8, durSec * 0.05) : 8;
+
+      if (curSec <= 3 || (durSec > 0 && curSec >= durSec - endMargin)) {
+        delete map[key];
+      } else {
+        map[key] = {
+          t: Math.floor(curSec),
+          dur: Number.isFinite(durSec) ? Math.floor(durSec) : 0,
+          updatedAt: Date.now(),
+        };
+        const keys = Object.keys(map);
+        if (keys.length > 100) {
+          keys
+            .sort((a, b) => (map[a]?.updatedAt || 0) - (map[b]?.updatedAt || 0))
+            .slice(0, keys.length - 100)
+            .forEach((oldKey) => delete map[oldKey]);
+        }
+      }
+      localStorage.setItem(VOD_PROGRESS_STORAGE_KEY, JSON.stringify(map));
+      if (typeof upsertVodHistory === "function") {
+        upsertVodHistory(vod, streamData, curSec, durSec);
+      }
+    } catch (_) {}
+  }
+  const VOD_HISTORY_STORAGE_KEY = "bw_vod_history_v1";
+
+  function getVodSeriesKey(vod) {
+    if (vod?.bvid) return String(vod.bvid);
+    if (vod?.aid) return `av${vod.aid}`;
+    return "";
+  }
+
+  function loadVodHistoryList() {
+    try {
+      const list = JSON.parse(localStorage.getItem(VOD_HISTORY_STORAGE_KEY) || "[]");
+      return Array.isArray(list) ? list : [];
+    } catch (_) {
+      return [];
+    }
+  }
+
+  function saveVodHistoryList(list) {
+    try {
+      localStorage.setItem(
+        VOD_HISTORY_STORAGE_KEY,
+        JSON.stringify(list.slice(0, 20)),
+      );
+    } catch (_) {}
+  }
+
+  function upsertVodHistory(vod, streamData, curSec = 0, durSec = 0) {
+    try {
+      const seriesKey = getVodSeriesKey(vod);
+      if (!seriesKey) return;
+
+      const list = loadVodHistoryList();
+      const idx = list.findIndex((item) => item.seriesKey === seriesKey);
+      const prev = idx >= 0 ? list[idx] : {};
+
+      const cid = vod?.cid || streamData?.cid || prev.cid || 0;
+      const page = Number(vod?.page || streamData?.page || prev.page || 1);
+      const partTitle =
+        vod?.partTitle ||
+        vod?.part ||
+        streamData?.partTitle ||
+        prev.partTitle ||
+        "";
+      const title = vod?.title || streamData?.title || prev.title || seriesKey;
+      const author =
+        vod?.author ||
+        vod?.owner?.name ||
+        streamData?.author ||
+        prev.author ||
+        "";
+      const cover = vod?.cover || vod?.pic || prev.cover || "";
+      const totalPages = Number(
+        vod?.videos ||
+          (Array.isArray(vod?.pages) ? vod.pages.length : 0) ||
+          prev.totalPages ||
+          1,
+      );
+
+      const validCur = Number.isFinite(curSec) && curSec > 0 ? Math.floor(curSec) : prev.lastSec || 0;
+      const validDur = Number.isFinite(durSec) && durSec > 0 ? Math.floor(durSec) : prev.durSec || 0;
+
+      const entry = {
+        seriesKey,
+        bvid: vod?.bvid || prev.bvid || "",
+        aid: vod?.aid || prev.aid || 0,
+        cid,
+        page,
+        totalPages,
+        partTitle,
+        title,
+        author,
+        cover,
+        lastSec: validCur,
+        durSec: validDur,
+        updatedAt: Date.now(),
+        vodSnapshot: {
+          ...(prev.vodSnapshot || {}),
+          ...(vod || {}),
+          cid,
+          page,
+          partTitle,
+          title,
+          author,
+          cover,
+        },
+      };
+
+      if (idx >= 0) list.splice(idx, 1);
+      list.unshift(entry);
+      saveVodHistoryList(list);
+    } catch (_) {}
+  }
+
+  function removeVodHistoryItem(seriesKey) {
+    const next = loadVodHistoryList().filter((it) => it.seriesKey !== seriesKey);
+    saveVodHistoryList(next);
+  }
+  function renderVodRecentHistory(containerEl, searchInputEl, searchBtnEl) {
+    if (!containerEl) return;
+    const list = loadVodHistoryList();
+
+    if (list.length === 0) {
+      containerEl.innerHTML = `
+        <div style="text-align:center;color:#8b95a5;font-size:12px;line-height:1.7;padding:28px 14px;">
+          输入关键词、BV号或 av号搜索主站视频，点击「同屏」即可边看直播边看视频（支持倍速与CC字幕）
+        </div>
+      `;
+      return;
+    }
+
+    const rowsHtml = list
+      .map((item) => {
+        const isMultiPart = item.totalPages > 1 || item.page > 1 || Boolean(item.partTitle);
+        const epTag = isMultiPart
+          ? `P${item.page}${item.partTitle ? ` · ${escapeHtml(item.partTitle)}` : ""}`
+          : "";
+        const timeTag =
+          item.lastSec > 3
+            ? `${formatDurationSec(item.lastSec)}${item.durSec > 0 ? ` / ${formatDurationSec(item.durSec)}` : ""}`
+            : "刚刚开始";
+
+        return `
+          <div class="bw-vod-hist-item" data-series="${escapeHtml(item.seriesKey)}" style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:9px 10px;border-radius:8px;background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.08);margin-bottom:7px;">
+            <div style="min-width:0;flex:1;">
+              <div title="${escapeHtml(item.title)}" style="font-size:12.5px;font-weight:600;color:#e6eaf2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
+                ${escapeHtml(item.title)}
+              </div>
+              ${
+                epTag
+                  ? `<div title="${epTag}" style="font-size:11px;color:#9aa7bd;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${epTag}</div>`
+                  : ""
+              }
+              <div style="display:flex;align-items:center;gap:8px;margin-top:4px;font-size:11px;color:#7f8ea3;">
+                <span style="color:#7aa2f7;">⏱ ${timeTag}</span>
+                ${item.author ? `<span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:110px;">${escapeHtml(item.author)}</span>` : ""}
+              </div>
+            </div>
+            <div style="display:flex;align-items:center;gap:5px;flex-shrink:0;">
+              <button type="button" class="bw-vod-hist-play" data-series="${escapeHtml(item.seriesKey)}" style="padding:5px 9px;border-radius:6px;border:none;background:#4f6ef7;color:#fff;font-size:11.5px;font-weight:600;cursor:pointer;">继续播放</button>
+              ${
+                item.bvid
+                  ? `<button type="button" class="bw-vod-hist-parts" data-bvid="${escapeHtml(item.bvid)}" title="展开视频/合集分P列表" style="padding:5px 7px;border-radius:6px;border:1px solid rgba(255,255,255,0.14);background:rgba(255,255,255,0.05);color:#cbd5e1;font-size:11px;cursor:pointer;">选集</button>`
+                  : ""
+              }
+              <button type="button" class="bw-vod-hist-del" data-series="${escapeHtml(item.seriesKey)}" title="移除记录" style="padding:4px 6px;border-radius:6px;border:none;background:transparent;color:#64748b;font-size:13px;cursor:pointer;">×</button>
+            </div>
+          </div>
+        `;
+      })
+      .join("");
+
+    containerEl.innerHTML = `
+      <div class="bw-vod-hist-box" style="padding:6px 2px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;padding:0 2px;">
+          <span style="font-size:12px;font-weight:600;color:#cbd5e1;">最近播放 (${list.length})</span>
+          <button type="button" class="bw-vod-hist-clear" style="border:none;background:transparent;color:#7f8ea3;font-size:11px;cursor:pointer;">清空</button>
+        </div>
+        ${rowsHtml}
+      </div>
+    `;
+
+    containerEl.querySelectorAll(".bw-vod-hist-play").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const key = btn.dataset.series;
+        const target = loadVodHistoryList().find((it) => it.seriesKey === key);
+        if (!target) return;
+
+        const nextVod = {
+          ...(target.vodSnapshot || {}),
+          bvid: target.bvid,
+          aid: target.aid,
+          cid: target.cid,
+          page: target.page,
+          partTitle: target.partTitle,
+          title: target.title,
+          author: target.author,
+          cover: target.cover,
+        };
+        state.activeVod = nextVod;
+        saveState();
+        syncGridSlots();
+
+        const existingTile = document.querySelector(".bw-vod-tile, [data-slot-type='vod']");
+        if (existingTile && typeof startVodDashPlayback === "function") {
+          startVodDashPlayback(existingTile, nextVod, target.lastSec || 0);
+        }
+      });
+    });
+
+    containerEl.querySelectorAll(".bw-vod-hist-parts").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const bvid = btn.dataset.bvid;
+        if (!bvid || !searchInputEl) return;
+        searchInputEl.value = bvid;
+        searchInputEl.dispatchEvent(new Event("input", { bubbles: true }));
+        if (searchBtnEl) {
+          searchBtnEl.click();
+        } else {
+          searchInputEl.dispatchEvent(
+            new KeyboardEvent("keydown", { key: "Enter", bubbles: true }),
+          );
+        }
+      });
+    });
+
+    containerEl.querySelectorAll(".bw-vod-hist-del").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        removeVodHistoryItem(btn.dataset.series);
+        renderVodRecentHistory(containerEl, searchInputEl, searchBtnEl);
+      });
+    });
+
+    containerEl.querySelector(".bw-vod-hist-clear")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      saveVodHistoryList([]);
+      renderVodRecentHistory(containerEl, searchInputEl, searchBtnEl);
+    });
+  }
+
+  if (!startVodDashPlayback._historyObserverInstalled) {
+    startVodDashPlayback._historyObserverInstalled = true;
+    const mountHistoryIfEmpty = () => {
+      const inputEl = document.querySelector(
+        'input[placeholder*="搜索主站视频"]',
+      );
+      if (!inputEl || inputEl.value.trim()) return;
+      const searchRow = inputEl.parentElement;
+      const resultBox = searchRow?.nextElementSibling;
+      if (!resultBox) return;
+      if (
+        resultBox.textContent.includes("输入关键词、BV号或") &&
+        !resultBox.querySelector(".bw-vod-hist-box")
+      ) {
+        const searchBtn = searchRow.querySelector("button");
+        renderVodRecentHistory(resultBox, inputEl, searchBtn);
+      }
+    };
+
+    const obs = new MutationObserver(() => mountHistoryIfEmpty());
+    obs.observe(document.body, { childList: true, subtree: true });
+    setTimeout(mountHistoryIfEmpty, 600);
+  }
   async function startVodDashPlayback(vodTile, vod, resumeTimeSec = 0) {
+    if (typeof startVodDashPlayback._cleanupDash === "function") {
+      try {
+        startVodDashPlayback._cleanupDash();
+      } catch (_) {}
+      startVodDashPlayback._cleanupDash = null;
+    }
     destroyVodPlayerRuntime();
 
     const videoEl = vodTile.querySelector(".bw-vod-video");
@@ -1686,12 +2006,17 @@
     const runtime = {
       aborted: false,
       video: videoEl,
+      seekEl,
+      timeLabel,
       mediaSource: null,
       objectUrl: "",
       pumpTimer: null,
+      dashPlayer: null,
       cues: [],
       subtitlesEnabled: Boolean(state.vodSubtitleEnabled),
       hasWebAudio: false,
+      _pendingSeekTarget: null,
+      _pendingSeekAt: 0,
     };
     vodPlayerRuntime = runtime;
 
@@ -1700,9 +2025,426 @@
       subTipEl.textContent = "正在解析主站视频流与 CC 字幕…";
     }
 
+    const escapeXml = (str) =>
+      String(str || "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&apos;");
+
+    const parseMimeCodec = (mimeCodec, fallbackMime) => {
+      const raw = String(mimeCodec || fallbackMime || "video/mp4");
+      const [mimePart, ...rest] = raw.split(";");
+      const mimeType = mimePart.trim() || fallbackMime;
+      const codecMatch = rest
+        .join(";")
+        .match(/codecs\s*=\s*["']?([^"';]+)["']?/i);
+      return {
+        mimeType,
+        codecs: codecMatch ? codecMatch[1].trim() : "",
+      };
+    };
+
+    const probeMp4SegmentBaseWithFallback = async (track) => {
+      const candidates = [
+        track?.url,
+        ...((track && track.backupUrls) || []),
+      ].filter(Boolean);
+      if (candidates.length === 0) {
+        throw new Error("未获取到有效的媒体流地址");
+      }
+
+      const scanAtUrl = async (targetUrl, maxBytes) => {
+        const res = await gmFetchBuffer(targetUrl, {
+          Range: `bytes=0-${maxBytes - 1}`,
+        });
+        const buf = res?.buffer;
+        if (!buf || buf.byteLength < 16) return null;
+        const view = new DataView(buf);
+        let offset = 0;
+        let moovEnd = 0;
+        while (offset + 8 <= view.byteLength) {
+          let size = view.getUint32(offset, false);
+          const type = String.fromCharCode(
+            view.getUint8(offset + 4),
+            view.getUint8(offset + 5),
+            view.getUint8(offset + 6),
+            view.getUint8(offset + 7),
+          );
+          if (size === 1) {
+            if (offset + 16 > view.byteLength) break;
+            const hi = view.getUint32(offset + 8, false);
+            const lo = view.getUint32(offset + 12, false);
+            size = hi * 4294967296 + lo;
+          } else if (size === 0) {
+            break;
+          }
+          if (size < 8) break;
+
+          if (type === "moov") {
+            moovEnd = offset + size;
+          } else if (type === "sidx") {
+            const sidxStart = offset;
+            const sidxEnd = offset + size - 1;
+            return {
+              complete: true,
+              initRange: `0-${sidxStart - 1}`,
+              indexRange: `${sidxStart}-${sidxEnd}`,
+            };
+          } else if (type === "moof") {
+            return {
+              complete: true,
+              initRange: moovEnd > 0 ? `0-${moovEnd - 1}` : "",
+              indexRange: "",
+            };
+          }
+          offset += size;
+        }
+        return {
+          complete: false,
+          initRange: moovEnd > 0 ? `0-${moovEnd - 1}` : "",
+          indexRange: "",
+        };
+      };
+
+      const hasPresetIndex = Boolean(track.indexRange && track.initialization);
+      let lastErr = null;
+      for (const candidateUrl of candidates) {
+        try {
+          if (hasPresetIndex) {
+            await gmFetchBuffer(candidateUrl, { Range: "bytes=0-0" });
+            return {
+              url: candidateUrl,
+              initRange: track.initialization,
+              indexRange: track.indexRange,
+            };
+          }
+          let result = await scanAtUrl(candidateUrl, 262144);
+          if (result && !result.complete) {
+            result = await scanAtUrl(candidateUrl, 1048576);
+          }
+          return {
+            url: candidateUrl,
+            initRange: result?.initRange || "",
+            indexRange: result?.indexRange || "",
+          };
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+      throw lastErr || new Error("所有 CDN 节点均无法连接");
+    };
+
+    // 仅拦截注册进 activeVodUrls 的点播分片请求，转交 gmFetchBuffer 处理
+    if (!startVodDashPlayback._xhrBridgeInstalled) {
+      startVodDashPlayback._xhrBridgeInstalled = true;
+      startVodDashPlayback._activeVodUrls = new Set();
+      const OrigXHR = window.XMLHttpRequest;
+
+      function VodProxyXHR() {
+        const nativeXhr = new OrigXHR();
+        let intercepted = false;
+        let reqMethod = "GET";
+        let reqUrl = "";
+        let reqHeaders = {};
+        let aborted = false;
+
+        const proxy = {
+          readyState: 0,
+          status: 0,
+          statusText: "",
+          responseType: "",
+          response: null,
+          responseText: "",
+          responseURL: "",
+          timeout: 0,
+          withCredentials: false,
+          onreadystatechange: null,
+          onload: null,
+          onerror: null,
+          onabort: null,
+          onloadend: null,
+          onprogress: null,
+          ontimeout: null,
+          _rawHeaders: "",
+          _listeners: {},
+
+          addEventListener(type, fn) {
+            if (!intercepted) return nativeXhr.addEventListener(type, fn);
+            (this._listeners[type] ||= []).push(fn);
+          },
+          removeEventListener(type, fn) {
+            if (!intercepted) return nativeXhr.removeEventListener(type, fn);
+            const list = this._listeners[type];
+            if (list) {
+              this._listeners[type] = list.filter((f) => f !== fn);
+            }
+          },
+          _emit(type, ev = {}) {
+            const handler = this["on" + type];
+            if (typeof handler === "function") {
+              try {
+                handler.call(this, ev);
+              } catch (_) {}
+            }
+            const list = this._listeners[type] || [];
+            for (const fn of list) {
+              try {
+                fn.call(this, ev);
+              } catch (_) {}
+            }
+          },
+          open(method, url, asyncFlag = true, user, pass) {
+            reqMethod = method;
+            reqUrl = String(url || "");
+            const cleanUrl = reqUrl.split("#")[0];
+            intercepted = startVodDashPlayback._activeVodUrls.has(cleanUrl);
+            if (!intercepted) {
+              return nativeXhr.open(method, url, asyncFlag, user, pass);
+            }
+            this.readyState = 1;
+            this._emit("readystatechange");
+          },
+          setRequestHeader(name, value) {
+            if (!intercepted) return nativeXhr.setRequestHeader(name, value);
+            reqHeaders[name] = value;
+          },
+          getAllResponseHeaders() {
+            if (!intercepted) return nativeXhr.getAllResponseHeaders();
+            return this._rawHeaders;
+          },
+          getResponseHeader(name) {
+            if (!intercepted) return nativeXhr.getResponseHeader(name);
+            const target = String(name || "").toLowerCase();
+            const lines = (this._rawHeaders || "").split(/\r?\n/);
+            for (const line of lines) {
+              const idx = line.indexOf(":");
+              if (idx > 0 && line.slice(0, idx).trim().toLowerCase() === target) {
+                return line.slice(idx + 1).trim();
+              }
+            }
+            return null;
+          },
+          overrideMimeType(mime) {
+            if (!intercepted) return nativeXhr.overrideMimeType(mime);
+          },
+          abort() {
+            if (!intercepted) return nativeXhr.abort();
+            aborted = true;
+            this.readyState = 4;
+            this.status = 0;
+            this._emit("abort");
+            this._emit("loadend");
+          },
+          send(body) {
+            if (!intercepted) return nativeXhr.send(body);
+            aborted = false;
+            gmFetchBuffer(reqUrl, reqHeaders)
+              .then((res) => {
+                if (aborted) return;
+                const buf = res?.buffer || new ArrayBuffer(0);
+                this._rawHeaders = res?.responseHeaders || "";
+                this.readyState = 4;
+                this.status = reqHeaders.Range || reqHeaders.range ? 206 : 200;
+                this.statusText = this.status === 206 ? "Partial Content" : "OK";
+                this.responseURL = res?.finalUrl || reqUrl;
+                if (this.responseType === "text" || this.responseType === "") {
+                  this.responseText = new TextDecoder().decode(buf);
+                  this.response = this.responseText;
+                } else {
+                  this.response = buf;
+                }
+                const progEv = {
+                  loaded: buf.byteLength,
+                  total: buf.byteLength,
+                  lengthComputable: true,
+                };
+                this._emit("progress", progEv);
+                this._emit("readystatechange");
+                this._emit("load", progEv);
+                this._emit("loadend", progEv);
+              })
+              .catch(() => {
+                if (aborted) return;
+                this.readyState = 4;
+                this.status = 0;
+                this._emit("readystatechange");
+                this._emit("error");
+                this._emit("loadend");
+              });
+          },
+        };
+
+        return new Proxy(proxy, {
+          get(target, prop) {
+            if (!intercepted && prop in nativeXhr) {
+              const val = nativeXhr[prop];
+              return typeof val === "function" ? val.bind(nativeXhr) : val;
+            }
+            return target[prop];
+          },
+          set(target, prop, value) {
+            if (!intercepted && prop in nativeXhr) {
+              nativeXhr[prop] = value;
+              return true;
+            }
+            target[prop] = value;
+            return true;
+          },
+        });
+      }
+
+      window.XMLHttpRequest = VodProxyXHR;
+    }
+
+    if (!startVodDashPlayback._keybindInstalled) {
+      startVodDashPlayback._keybindInstalled = true;
+
+      const showSeekOsd = (rt, text) => {
+        const host = rt.video?.parentElement;
+        if (!host) return;
+        let osd = host.querySelector(".bw-vod-seek-osd");
+        if (!osd) {
+          if (getComputedStyle(host).position === "static") {
+            host.style.position = "relative";
+          }
+          osd = document.createElement("div");
+          osd.className = "bw-vod-seek-osd";
+          Object.assign(osd.style, {
+            position: "absolute",
+            top: "14%",
+            left: "50%",
+            transform: "translateX(-50%)",
+            padding: "5px 12px",
+            borderRadius: "6px",
+            background: "rgba(0, 0, 0, 0.72)",
+            color: "#fff",
+            fontSize: "13px",
+            fontWeight: "600",
+            letterSpacing: "0.3px",
+            pointerEvents: "none",
+            zIndex: "30",
+            transition: "opacity 0.18s ease",
+            opacity: "0",
+          });
+          host.appendChild(osd);
+        }
+        osd.textContent = text;
+        osd.style.opacity = "1";
+        clearTimeout(osd._hideTimer);
+        osd._hideTimer = setTimeout(() => {
+          osd.style.opacity = "0";
+        }, 850);
+      };
+
+      window.addEventListener(
+        "keydown",
+        (e) => {
+          if (e.ctrlKey || e.altKey || e.metaKey) return;
+          if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+
+          const rt = vodPlayerRuntime;
+          if (!rt || rt.aborted || !rt.video || !rt.video.isConnected) return;
+          if (typeof state !== "undefined" && state.vodUseEmbed) return;
+
+          const active = document.activeElement;
+          if (active) {
+            const tag = active.tagName;
+            if (
+              active.isContentEditable ||
+              tag === "TEXTAREA" ||
+              tag === "SELECT" ||
+              (tag === "INPUT" && active.type !== "range")
+            ) {
+              return;
+            }
+          }
+
+          const dur =
+            Number.isFinite(rt.video.duration) && rt.video.duration > 0
+              ? rt.video.duration
+              : rt.streamData?.duration || 0;
+          if (!Number.isFinite(dur) || dur <= 0) return;
+
+          e.preventDefault();
+          e.stopPropagation();
+
+          const step = e.shiftKey ? 15 : 5;
+          const delta = e.key === "ArrowRight" ? step : -step;
+          const now = Date.now();
+          const baseTime =
+            rt._pendingSeekTarget !== null && now - rt._pendingSeekAt < 400
+              ? rt._pendingSeekTarget
+              : rt.video.currentTime || 0;
+
+          const targetTime = Math.max(0, Math.min(dur - 0.2, baseTime + delta));
+          rt._pendingSeekTarget = targetTime;
+          rt._pendingSeekAt = now;
+
+          if (rt.dashPlayer && typeof rt.dashPlayer.seek === "function") {
+            rt.dashPlayer.seek(targetTime);
+          } else {
+            rt.video.currentTime = targetTime;
+          }
+
+          if (rt.seekEl && !rt.seekEl.dataset.dragging) {
+            rt.seekEl.value = String(
+              Math.min(1000, Math.round((targetTime / dur) * 1000)),
+            );
+          }
+          if (rt.timeLabel) {
+            rt.timeLabel.textContent = `${formatDurationSec(targetTime)} /${formatDurationSec(dur)}`;
+          }
+
+          const arrowIcon = delta > 0 ? "⏩" : "⏪";
+          const sign = delta > 0 ? `+${delta}s` : `${delta}s`;
+          showSeekOsd(rt, `${arrowIcon} ${sign}  (${formatDurationSec(targetTime)})`);
+        },
+        true,
+      );
+    }
+
     try {
+      const dashLib =
+        typeof dashjs !== "undefined"
+          ? dashjs
+          : typeof unsafeWindow !== "undefined" && unsafeWindow.dashjs
+            ? unsafeWindow.dashjs
+            : window.dashjs;
+      if (!dashLib || !dashLib.MediaPlayer) {
+        throw new Error("dash.js 未加载，请检查脚本头部 @require 并刷新页面");
+      }
+
       const streamData = await fetchVodDashAndSubtitles(vod, state.vodQn);
       if (runtime.aborted) return;
+      const savedSec = loadVodProgressSec(vod, streamData);
+      upsertVodHistory(vod, streamData, savedSec, Number(streamData?.duration) || 0);
+      const effectiveResumeSec =
+        resumeTimeSec > 0 && Number.isFinite(resumeTimeSec)
+          ? resumeTimeSec
+          : savedSec;
+
+      let lastProgressSaveAt = 0;
+      runtime.flushProgress = () => {
+        const cur = Number(videoEl?.currentTime) || 0;
+        const dur =
+          Number.isFinite(videoEl?.duration) && videoEl.duration > 0
+            ? videoEl.duration
+            : Number(streamData?.duration) || 0;
+        if (cur > 0) {
+          saveVodProgressSec(vod, streamData, cur, dur);
+        }
+      };
+
+      if (!startVodDashPlayback._unloadHookInstalled) {
+        startVodDashPlayback._unloadHookInstalled = true;
+        window.addEventListener("beforeunload", () => {
+          try {
+            vodPlayerRuntime?.flushProgress?.();
+          } catch (_) {}
+        });
+      }
 
       if (qnSel) {
         qnSel.innerHTML = streamData.acceptQuality
@@ -1764,263 +2506,164 @@
         }
       }
 
-      // 【替换起点】以下为“边下边看 + Blob 渐进回退（绕开 MediaSource buffer not sufficient）”逻辑
-      const vUrls = [
-        streamData.videoTrack.url,
-        ...(streamData.videoTrack.backupUrls || []),
-      ].filter(Boolean);
-      const aUrls = streamData.audioTrack
-        ? [
-            streamData.audioTrack.url,
-            ...(streamData.audioTrack.backupUrls || []),
-          ].filter(Boolean)
-        : [];
+      if (subTipEl) subTipEl.textContent = "正在探测可用 CDN 与关键帧索引…";
 
-      const STREAM_CHUNK_SIZE = 8 * 1024 * 1024; // 8MB 分块边下边看
-      let useBlobFallback = false;
-      const blobChunks = [];
-      let blobUrl = "";
-      let blobStarted = false;
+      const vTrack = streamData.videoTrack;
+      const aTrack = streamData.audioTrack || null;
 
-      const refreshBlobView = async (forcePlay = false) => {
-        if (runtime.aborted || blobChunks.length === 0) return;
-        const curT = videoEl.currentTime || resumeTimeSec || 0;
-        const wasPaused = videoEl.paused;
-        const mimeType =
-          (streamData.videoTrack.mimeCodec || "video/mp4").split(";")[0] ||
-          "video/mp4";
-
-        const nextUrl = URL.createObjectURL(
-          new Blob(blobChunks, { type: mimeType }),
-        );
-        runtime.objectUrl = nextUrl;
-        videoEl.src = nextUrl;
-
-        await new Promise((resolve) => {
-          const onLoaded = () => {
-            videoEl.removeEventListener("loadedmetadata", onLoaded);
-            resolve();
-          };
-          videoEl.addEventListener("loadedmetadata", onLoaded, { once: true });
-          setTimeout(resolve, 500);
-        });
-
-        if (
-          curT > 0 &&
-          Number.isFinite(curT) &&
-          curT < (videoEl.duration || Infinity)
-        ) {
-          try {
-            videoEl.currentTime = curT;
-          } catch (_) {}
-        }
-        if (blobUrl) {
-          try {
-            URL.revokeObjectURL(blobUrl);
-          } catch (_) {}
-        }
-        blobUrl = nextUrl;
-
-        applyRoomAudioState(VOD_SLOT_ID);
-        if (forcePlay || !blobStarted || !wasPaused) {
-          await videoEl.play().catch(() => {});
-          blobStarted = true;
-        }
-        if (tipEl && !state.vodAudioOnly) {
-          tipEl.style.display = "none";
-        }
-      };
-
-      const ms = new MediaSource();
-      runtime.mediaSource = ms;
-      const msUrl = URL.createObjectURL(ms);
-      runtime.objectUrl = msUrl;
-      videoEl.src = msUrl;
-
-      await new Promise((resolve) => {
-        ms.addEventListener("sourceopen", resolve, { once: true });
-      });
-      if (runtime.aborted) return;
-
-      let vSb = null;
-      let aSb = null;
-      try {
-        vSb = ms.addSourceBuffer(streamData.videoTrack.mimeCodec);
-        aSb = streamData.audioTrack
-          ? ms.addSourceBuffer(streamData.audioTrack.mimeCodec)
-          : null;
-      } catch (_) {
-        useBlobFallback = true;
-      }
-
-      const createTrack = (urls, sb) => ({
-        urls,
-        sb,
-        offset: 0,
-        total: 0,
-        done: false,
-        loading: false,
-        activeIdx: 0,
-      });
-
-      const vTr = createTrack(vUrls, vSb);
-      const aTr = aSb ? createTrack(aUrls, aSb) : null;
-
-      const pullNextChunk = async (tr, isVideo = false) => {
-        if (runtime.aborted || tr.done || tr.loading) return;
-        if (tr.total > 0 && tr.offset >= tr.total) {
-          tr.done = true;
-          return;
-        }
-
-        if (!useBlobFallback && tr.sb && !tr.sb.updating) {
-          const curT = videoEl.currentTime || 0;
-          for (let i = 0; i < tr.sb.buffered.length; i++) {
-            if (
-              curT >= tr.sb.buffered.start(i) - 1 &&
-              curT <= tr.sb.buffered.end(i)
-            ) {
-              if (
-                tr.sb.buffered.end(i) - curT > 30 &&
-                tr.offset > STREAM_CHUNK_SIZE
-              )
-                return;
-              break;
-            }
-          }
-        }
-
-        tr.loading = true;
-        try {
-          const start = tr.offset;
-          const end =
-            tr.total > 0
-              ? Math.min(start + STREAM_CHUNK_SIZE - 1, tr.total - 1)
-              : start + STREAM_CHUNK_SIZE - 1;
-
-          let lastErr = null;
-          for (let i = 0; i < tr.urls.length; i++) {
-            const url = tr.urls[(tr.activeIdx + i) % tr.urls.length];
-            if (!url) continue;
-            try {
-              const res = await gmFetchBuffer(url, {
-                Range: `bytes=${start}-${end}`,
-              });
-              const m = (res.responseHeaders || "").match(
-                /content-range:\s*bytes\s+\d+-\d+\/(\d+|\*)/i,
-              );
-              if (m && m[1] !== "*") tr.total = Number(m[1]);
-
-              const buf = res.buffer;
-              if (!buf || buf.byteLength === 0) {
-                tr.done = true;
-                return;
-              }
-
-              tr.offset += buf.byteLength;
-              tr.activeIdx = (tr.activeIdx + i) % tr.urls.length;
-              if (
-                (tr.total > 0 && tr.offset >= tr.total) ||
-                buf.byteLength < STREAM_CHUNK_SIZE
-              ) {
-                tr.done = true;
-              }
-
-              if (isVideo) {
-                blobChunks.push(buf);
-              }
-
-              if (!useBlobFallback && tr.sb) {
-                try {
-                  while (tr.sb.updating) await sleep(25);
-                  await appendBufferAsync(tr.sb, buf);
-                } catch (sbErr) {
-                  // 一旦遇到 MediaSource buffer not sufficient / QuotaExceeded，切换到 Blob 边下边看
-                  if (
-                    isVideo &&
-                    /buffer|quota|not supported/i.test(
-                      String(sbErr?.message || ""),
-                    )
-                  ) {
-                    useBlobFallback = true;
-                    await refreshBlobView(true);
-                  } else if (!isVideo) {
-                    tr.done = true;
-                  }
-                }
-              } else if (isVideo) {
-                await refreshBlobView(!blobStarted);
-              }
-              return;
-            } catch (err) {
-              lastErr = err;
-              if (String(err?.message || "").includes("416")) {
-                tr.done = true;
-                return;
-              }
-            }
-          }
-          if (tr.offset === 0 && lastErr) throw lastErr;
-        } finally {
-          tr.loading = false;
-        }
-      };
-      Object.assign(runtime, {
-        streamData,
-        vSb,
-        aSb,
-        vTr,
-        aTr,
-        STREAM_CHUNK_SIZE,
-        getUseBlobFallback: () => useBlobFallback,
-        pullNextChunk,
-        refreshBlobView,
-      });
-
-      if (subTipEl) subTipEl.textContent = "正在缓冲首段音视频，准备边下边看…";
-      await Promise.all([
-        pullNextChunk(vTr, true),
-        aTr ? pullNextChunk(aTr, false) : Promise.resolve(),
+      const [vSeg, aSeg] = await Promise.all([
+        probeMp4SegmentBaseWithFallback(vTrack),
+        aTrack ? probeMp4SegmentBaseWithFallback(aTrack) : Promise.resolve(null),
       ]);
       if (runtime.aborted) return;
 
-      if (useBlobFallback) {
-        await refreshBlobView(true);
-      } else {
-        if (resumeTimeSec > 0 && Number.isFinite(resumeTimeSec)) {
+      const vUrl = vSeg.url;
+      const aUrl = aSeg ? aSeg.url : "";
+
+      startVodDashPlayback._activeVodUrls.clear();
+      if (vUrl) startVodDashPlayback._activeVodUrls.add(vUrl);
+      if (aUrl) startVodDashPlayback._activeVodUrls.add(aUrl);
+
+      const durSec = Math.max(1, Number(streamData.duration) || 1);
+      const vMeta = parseMimeCodec(vTrack.mimeCodec, "video/mp4");
+      const vBandwidth = Number(vTrack.bandwidth) || 2500000;
+      const vWidth = Number(vTrack.width) || 1920;
+      const vHeight = Number(vTrack.height) || 1080;
+      const vFps = escapeXml(vTrack.frameRate || "30");
+
+      const vSegXml =
+        vSeg.indexRange && vSeg.initRange
+          ? `<SegmentBase indexRange="${escapeXml(vSeg.indexRange)}" indexRangeExact="true"><Initialization range="${escapeXml(vSeg.initRange)}"/></SegmentBase>`
+          : vSeg.initRange
+            ? `<SegmentBase><Initialization range="${escapeXml(vSeg.initRange)}"/></SegmentBase>`
+            : "";
+
+      let audioSetXml = "";
+      if (aTrack && aUrl) {
+        const aMeta = parseMimeCodec(aTrack.mimeCodec, "audio/mp4");
+        const aBandwidth = Number(aTrack.bandwidth) || 128000;
+        const aSegXml =
+          aSeg && aSeg.indexRange && aSeg.initRange
+            ? `<SegmentBase indexRange="${escapeXml(aSeg.indexRange)}" indexRangeExact="true"><Initialization range="${escapeXml(aSeg.initRange)}"/></SegmentBase>`
+            : aSeg && aSeg.initRange
+              ? `<SegmentBase><Initialization range="${escapeXml(aSeg.initRange)}"/></SegmentBase>`
+              : "";
+        audioSetXml = `
+    <AdaptationSet id="1" contentType="audio" mimeType="${escapeXml(aMeta.mimeType)}" ${aMeta.codecs ? `codecs="${escapeXml(aMeta.codecs)}"` : ""} subsegmentAlignment="true" startWithSAP="1">
+      <Representation id="a0" bandwidth="${aBandwidth}">
+        <BaseURL>${escapeXml(aUrl)}</BaseURL>
+        ${aSegXml}
+      </Representation>
+    </AdaptationSet>`;
+      }
+
+      const mpdXml = `<?xml version="1.0" encoding="UTF-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" profiles="urn:mpeg:dash:profile:isoff-on-demand:2011" type="static" mediaPresentationDuration="PT${durSec.toFixed(3)}S" minBufferTime="PT2S">
+  <Period id="0" start="PT0S">
+    <AdaptationSet id="0" contentType="video" mimeType="${escapeXml(vMeta.mimeType)}" ${vMeta.codecs ? `codecs="${escapeXml(vMeta.codecs)}"` : ""} subsegmentAlignment="true" startWithSAP="1">
+      <Representation id="v0" bandwidth="${vBandwidth}" width="${vWidth}" height="${vHeight}" frameRate="${vFps}">
+        <BaseURL>${escapeXml(vUrl)}</BaseURL>
+        ${vSegXml}
+      </Representation>
+    </AdaptationSet>${audioSetXml}
+  </Period>
+</MPD>`;
+
+      const mpdBlob = new Blob([mpdXml], { type: "application/dash+xml" });
+      const mpdUrl = URL.createObjectURL(mpdBlob);
+      runtime.objectUrl = mpdUrl;
+
+      const player = dashLib.MediaPlayer().create();
+      runtime.dashPlayer = player;
+      runtime.streamData = streamData;
+
+      player.updateSettings({
+        debug: {
+          logLevel: dashLib.Debug.LOG_LEVEL_NONE,
+        },
+        streaming: {
+          buffer: {
+            fastSwitchEnabled: true,
+            bufferTimeAtTopQuality: 20,
+            bufferTimeAtTopQualityLongForm: 20,
+            longFormContentDurationThreshold: 600,
+            bufferToKeep: 15,
+            bufferPruningInterval: 5,
+            stableBufferTime: 15,
+          },
+          abr: {
+            autoSwitchBitrate: {
+              video: false,
+              audio: false,
+            },
+          },
+        },
+      });
+
+      const cleanupDash = () => {
+        startVodDashPlayback._activeVodUrls?.clear();
+        try {
+          player.reset();
+        } catch (_) {}
+        try {
+          URL.revokeObjectURL(mpdUrl);
+        } catch (_) {}
+      };
+      startVodDashPlayback._cleanupDash = cleanupDash;
+
+      player.on(dashLib.MediaPlayer.events.STREAM_INITIALIZED, () => {
+        if (runtime.aborted) return;
+        videoEl.playbackRate = Number(state.vodSpeed || 1.0);
+        if (
+          effectiveResumeSec > 0 &&
+          Number.isFinite(effectiveResumeSec) &&
+          effectiveResumeSec < durSec - 1
+        ) {
           try {
-            videoEl.currentTime = resumeTimeSec;
+            player.seek(effectiveResumeSec);
           } catch (_) {}
         }
         applyRoomAudioState(VOD_SLOT_ID);
-        await videoEl.play().catch(() => {});
+        videoEl.play().catch(() => {});
         if (tipEl && !state.vodAudioOnly) {
           tipEl.style.display = "none";
         }
-      }
+      });
 
-      runtime.pumpTimer = setInterval(async () => {
+      player.on(dashLib.MediaPlayer.events.ERROR, (ev) => {
         if (runtime.aborted) return;
-        try {
-          await pullNextChunk(vTr, true);
-          if (aTr && !useBlobFallback) await pullNextChunk(aTr, false);
-          if (vTr.done && (useBlobFallback || !aTr || aTr.done)) {
-            if (
-              !useBlobFallback &&
-              ms.readyState === "open" &&
-              !vSb?.updating &&
-              (!aSb || !aSb.updating)
-            ) {
-              try {
-                ms.endOfStream();
-              } catch (_) {}
-            }
-            clearInterval(runtime.pumpTimer);
-            runtime.pumpTimer = null;
-          }
-        } catch (_) {}
-      }, 450);
-      // 【替换终点】
+        const msg =
+          ev?.error?.message ||
+          (typeof ev?.error === "string" ? ev.error : "DASH 流加载或解码异常");
+        if (tipEl && subTipEl) {
+          tipEl.style.display = "flex";
+          subTipEl.innerHTML = `
+          <div>${escapeHtml(msg)}</div>
+          <div style="margin-top:8px;display:flex;gap:6px;justify-content:center;">
+            <button type="button" class="bw-mini-btn" id="bw-vod-retry-dash">重试直连</button>
+            <button type="button" class="bw-mini-btn active" id="bw-vod-fallback-embed">切换官方嵌入播放器</button>
+          </div>
+        `;
+          subTipEl
+            .querySelector("#bw-vod-retry-dash")
+            ?.addEventListener("click", () => {
+              startVodDashPlayback(
+                vodTile,
+                state.activeVod,
+                videoEl.currentTime || 0,
+              );
+            });
+          subTipEl
+            .querySelector("#bw-vod-fallback-embed")
+            ?.addEventListener("click", () => {
+              state.vodUseEmbed = true;
+              saveState();
+              syncGridSlots();
+            });
+        }
+      });
+
+      player.initialize(videoEl, mpdUrl, true);
 
       videoEl.ontimeupdate = () => {
         const cur = videoEl.currentTime || 0;
@@ -2033,6 +2676,13 @@
         }
         if (timeLabel) {
           timeLabel.textContent = `${formatDurationSec(cur)} /${formatDurationSec(dur)}`;
+        }
+        if (!videoEl.paused && cur > 3) {
+          const now = Date.now();
+          if (now - lastProgressSaveAt >= 3000) {
+            lastProgressSaveAt = now;
+            saveVodProgressSec(vod, streamData, cur, dur);
+          }
         }
         if (subOverlay) {
           if (!runtime.subtitlesEnabled || runtime.cues.length === 0) {
@@ -2054,6 +2704,7 @@
       };
       videoEl.onpause = () => {
         if (playBtn) playBtn.textContent = "▶";
+        runtime.flushProgress?.();
       };
     } catch (err) {
       if (runtime.aborted) return;
@@ -2251,81 +2902,24 @@
         seekEl.dataset.dragging = "1";
       });
 
-      seekEl?.addEventListener("change", async (e) => {
-        e.stopPropagation();
-        delete seekEl.dataset.dragging;
-        const rt = vodPlayerRuntime;
-        const curStreamData = rt?.streamData;
-        const dur =
-          Number.isFinite(videoEl.duration) && videoEl.duration > 0
-            ? videoEl.duration
-            : curStreamData?.duration || 0;
-        if (!rt || rt.aborted || !Number.isFinite(dur) || dur <= 0) return;
+      seekEl?.addEventListener('change', async (e) => {
+            e.stopPropagation();
+            delete seekEl.dataset.dragging;
+            seekEl.blur();
+            const rt = vodPlayerRuntime;
+            const dur = Number.isFinite(videoEl.duration) && videoEl.duration > 0
+                ? videoEl.duration
+                : (rt?.streamData?.duration || 0);
+            if (!rt || rt.aborted || !Number.isFinite(dur) || dur <= 0) return;
 
-        const targetTime = (Number(seekEl.value) / 1000) * dur;
-        const ratio = Math.max(0, Math.min(0.99, targetTime / dur));
-        const isBlobMode =
-          typeof rt.getUseBlobFallback === "function"
-            ? rt.getUseBlobFallback()
-            : false;
-        const chunkSize = rt.STREAM_CHUNK_SIZE || 8 * 1024 * 1024;
-        const vTrack = rt.vTr;
-        const aTrack = rt.aTr;
-
-        const curTipEl =
-          videoEl.parentElement?.querySelector(".bw-vod-tip") || null;
-        const curSubTipEl = curTipEl?.querySelector(".bw-tip-box") || null;
-
-        if (curTipEl && curSubTipEl && !state.vodAudioOnly) {
-          curTipEl.style.display = "flex";
-          curSubTipEl.textContent = `正在跳转到 ${formatDurationSec(targetTime)}…`;
-        }
-
-        try {
-          if (!isBlobMode && vTrack && vTrack.total > 0) {
-            const alignedOffset =
-              Math.floor((vTrack.total * ratio) / chunkSize) * chunkSize;
-            if (alignedOffset > vTrack.offset || !rt.vSb?.buffered.length) {
-              vTrack.offset = alignedOffset;
-              vTrack.done = false;
+            const targetTime = Math.max(0, Math.min(dur - 0.5, (Number(seekEl.value) / 1000) * dur));
+            if (rt.dashPlayer && typeof rt.dashPlayer.seek === 'function') {
+                rt.dashPlayer.seek(targetTime);
+            } else {
+                videoEl.currentTime = targetTime;
             }
-            if (aTrack && aTrack.total > 0) {
-              const aAligned =
-                Math.floor((aTrack.total * ratio) / chunkSize) * chunkSize;
-              if (aAligned > aTrack.offset || !rt.aSb?.buffered.length) {
-                aTrack.offset = aAligned;
-                aTrack.done = false;
-              }
-            }
-            await Promise.all([
-              rt.pullNextChunk(vTrack, true),
-              aTrack ? rt.pullNextChunk(aTrack, false) : Promise.resolve(),
-            ]);
-          } else if (isBlobMode && vTrack && vTrack.total > 0) {
-            const targetByte = Math.floor(vTrack.total * ratio);
-            while (
-              !rt.aborted &&
-              !vTrack.done &&
-              vTrack.offset < targetByte + chunkSize
-            ) {
-              await rt.pullNextChunk(vTrack, true);
-            }
-            if (typeof rt.refreshBlobView === "function") {
-              await rt.refreshBlobView(true);
-            }
-          }
-
-          if (!rt.aborted) {
-            videoEl.currentTime = targetTime;
             await videoEl.play().catch(() => {});
-          }
-        } catch (_) {
-        } finally {
-          if (curTipEl && !state.vodAudioOnly) {
-            curTipEl.style.display = "none";
-          }
-        }
-      });
+        });
 
       muteBtn?.addEventListener("click", (e) => {
         e.stopPropagation();
