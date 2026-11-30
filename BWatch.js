@@ -1,0 +1,6444 @@
+// ==UserScript==
+// @name         BWatch Lite - B站多路直播导播台
+// @namespace    https://live.bilibili.com/
+// @version      3.9.0
+// @description  B站多路直播导播台（入口：https://live.bilibili.com/bwatch），支持主站视频DASH原生流播放（倍速/CC字幕/画质/主屏/纯音频/合集选集）与多路直播导播
+// @match        https://live.bilibili.com/*
+// @connect      api.bilibili.com
+// @connect      api.live.bilibili.com
+// @connect      bilivideo.com
+// @connect      *.bilivideo.com
+// @connect      *.*.bilivideo.com
+// @connect      bilivideo.cn
+// @connect      *.bilivideo.cn
+// @connect      *.*.bilivideo.cn
+// @connect      hdslb.com
+// @connect      *.hdslb.com
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_xmlhttpRequest
+// @grant        unsafeWindow
+// @run-at       document-start
+// ==/UserScript==
+
+/* global DecompressionStream */
+
+(function () {
+  "use strict";
+
+  const isStandalonePage = /^\/bwatch\/?$/.test(location.pathname);
+
+  if (!isStandalonePage) {
+    const mountLauncher = () => {
+      if (document.getElementById("bwatch-launcher")) return;
+      const link = document.createElement("a");
+      link.id = "bwatch-launcher";
+      link.href = "https://live.bilibili.com/bwatch";
+      link.target = "_blank";
+      link.rel = "noopener";
+      link.textContent = "Monitor 导播台 ↗";
+      Object.assign(link.style, {
+        position: "fixed",
+        right: "20px",
+        bottom: "80px",
+        zIndex: "99998",
+        background: "#1d4ed8",
+        color: "#fff",
+        textDecoration: "none",
+        borderRadius: "20px",
+        padding: "8px 16px",
+        fontSize: "13px",
+        fontWeight: "600",
+        border: "1px solid #3b82f6",
+        boxShadow: "0 4px 14px rgba(0, 0, 0, 0.35)",
+      });
+      document.body.appendChild(link);
+    };
+
+    if (document.body) mountLauncher();
+    else
+      window.addEventListener("DOMContentLoaded", mountLauncher, {
+        once: true,
+      });
+    return;
+  }
+
+  // ==================== 以下仅在 https://live.bilibili.com/bwatch 执行 ====================
+
+  window.stop();
+  document.documentElement.innerHTML = `
+    <head>
+      <meta charset="utf-8" />
+      <meta name="viewport" content="width=device-width, initial-scale=1" />
+      <link rel="preconnect" href="https://api.live.bilibili.com" crossorigin />
+      <link rel="preconnect" href="https://api.bilibili.com" crossorigin />
+      <link rel="preconnect" href="https://player.bilibili.com" crossorigin />
+      <link rel="preconnect" href="https://broadcastlv.chat.bilibili.com" />
+      <title>BWatch Monitor</title>
+    </head>
+    <body></body>
+  `;
+
+  const STORAGE_KEY = "bwatch_monitor_ui_v3";
+  const MAX_WATCHING = 12;
+  const VOD_SLOT_ID = "vod";
+
+  const QN_LABELS = {
+    30000: "杜比",
+    20000: "4K",
+    10000: "原画",
+    400: "蓝光",
+    250: "超清",
+    150: "高清",
+    80: "流畅",
+  };
+
+  const VOD_QN_LABELS = {
+    120: "4K",
+    116: "1080P60",
+    112: "1080P高码",
+    80: "1080P",
+    74: "720P60",
+    64: "720P",
+    32: "480P",
+    16: "360P",
+  };
+
+  const VOD_SPEED_OPTIONS = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0];
+
+  const QUICK_EMOJIS = [
+    "😀",
+    "😂",
+    "🤣",
+    "😍",
+    "🥰",
+    "😎",
+    "🤔",
+    "😭",
+    "😡",
+    "😱",
+    "👍",
+    "👏",
+    "🙏",
+    "🔥",
+    "❤️",
+    "🎉",
+    "💯",
+    "👀",
+    "🤝",
+    "💪",
+    "✨",
+    "🎵",
+    "💤",
+    "🥳",
+    "🥹",
+    "🫡",
+    "🫠",
+    "🤡",
+    "🐶",
+    "🐱",
+  ];
+
+  const EQUAL_PRESETS = [
+    {
+      id: "auto",
+      name: "智能等分",
+      mode: "equal",
+      cols: 0,
+      slots: 0,
+      boxes: [
+        [0, 0, 50, 50],
+        [50, 0, 50, 50],
+        [0, 50, 50, 50],
+        [50, 50, 50, 50],
+      ],
+    },
+    {
+      id: "eq-1x1",
+      name: "1×1 单屏",
+      mode: "equal",
+      cols: 1,
+      slots: 1,
+      boxes: [[0, 0, 100, 100]],
+    },
+    {
+      id: "eq-1x2",
+      name: "1×2 左右等分",
+      mode: "equal",
+      cols: 2,
+      slots: 2,
+      boxes: [
+        [0, 0, 50, 100],
+        [50, 0, 50, 100],
+      ],
+    },
+    {
+      id: "eq-2x1",
+      name: "2×1 上下等分",
+      mode: "equal",
+      cols: 1,
+      slots: 2,
+      boxes: [
+        [0, 0, 100, 50],
+        [0, 50, 100, 50],
+      ],
+    },
+    {
+      id: "eq-2x2",
+      name: "2×2 四分屏",
+      mode: "equal",
+      cols: 2,
+      slots: 4,
+      boxes: [
+        [0, 0, 50, 50],
+        [50, 0, 50, 50],
+        [0, 50, 50, 50],
+        [50, 50, 50, 50],
+      ],
+    },
+    {
+      id: "eq-2x3",
+      name: "2×3 六分屏",
+      mode: "equal",
+      cols: 3,
+      slots: 6,
+      boxes: [
+        [0, 0, 33.3, 50],
+        [33.3, 0, 33.3, 50],
+        [66.6, 0, 33.4, 50],
+        [0, 50, 33.3, 50],
+        [33.3, 50, 33.3, 50],
+        [66.6, 50, 33.4, 50],
+      ],
+    },
+    {
+      id: "eq-3x3",
+      name: "3×3 九分屏",
+      mode: "equal",
+      cols: 3,
+      slots: 9,
+      boxes: [
+        [0, 0, 33.3, 33.3],
+        [33.3, 0, 33.3, 33.3],
+        [66.6, 0, 33.4, 33.3],
+        [0, 33.3, 33.3, 33.3],
+        [33.3, 33.3, 33.3, 33.3],
+        [66.6, 33.3, 33.4, 33.3],
+        [0, 66.6, 33.3, 33.4],
+        [33.3, 66.6, 33.3, 33.4],
+        [66.6, 66.6, 33.4, 33.4],
+      ],
+    },
+    {
+      id: "eq-3x4",
+      name: "3×4 十二屏",
+      mode: "equal",
+      cols: 4,
+      slots: 12,
+      boxes: [
+        [0, 0, 25, 33.3],
+        [25, 0, 25, 33.3],
+        [50, 0, 25, 33.3],
+        [75, 0, 25, 33.3],
+        [0, 33.3, 25, 33.3],
+        [25, 33.3, 25, 33.3],
+        [50, 33.3, 25, 33.3],
+        [75, 33.3, 25, 33.3],
+        [0, 66.6, 25, 33.4],
+        [25, 66.6, 25, 33.4],
+        [50, 66.6, 25, 33.4],
+        [75, 66.6, 25, 33.4],
+      ],
+    },
+  ];
+
+  const FOCUS_PRESETS = [
+    {
+      id: "main-left-2",
+      name: "三画面 · 左主右二",
+      mode: "focus",
+      slots: 3,
+      gridCols: "2fr 1fr",
+      gridRows: "repeat(2, minmax(0, 1fr))",
+      areas: [
+        { col: "1 / 2", row: "1 / 3" },
+        { col: "2 / 3", row: "1 / 2" },
+        { col: "2 / 3", row: "2 / 3" },
+      ],
+      boxes: [
+        [0, 0, 66, 100],
+        [66, 0, 34, 50],
+        [66, 50, 34, 50],
+      ],
+    },
+    {
+      id: "main-top-2",
+      name: "三画面 · 上主下二",
+      mode: "focus",
+      slots: 3,
+      gridCols: "repeat(2, minmax(0, 1fr))",
+      gridRows: "2fr 1fr",
+      areas: [
+        { col: "1 / 3", row: "1 / 2" },
+        { col: "1 / 2", row: "2 / 3" },
+        { col: "2 / 3", row: "2 / 3" },
+      ],
+      boxes: [
+        [0, 0, 100, 66],
+        [0, 66, 50, 34],
+        [50, 66, 50, 34],
+      ],
+    },
+    {
+      id: "main-left-3",
+      name: "四画面 · 左主右三",
+      mode: "focus",
+      slots: 4,
+      gridCols: "2.2fr 1fr",
+      gridRows: "repeat(3, minmax(0, 1fr))",
+      areas: [
+        { col: "1 / 2", row: "1 / 4" },
+        { col: "2 / 3", row: "1 / 2" },
+        { col: "2 / 3", row: "2 / 3" },
+        { col: "2 / 3", row: "3 / 4" },
+      ],
+      boxes: [
+        [0, 0, 68, 100],
+        [68, 0, 32, 33.3],
+        [68, 33.3, 32, 33.3],
+        [68, 66.6, 32, 33.4],
+      ],
+    },
+    {
+      id: "main-top-3",
+      name: "四画面 · 上主下三",
+      mode: "focus",
+      slots: 4,
+      gridCols: "repeat(3, minmax(0, 1fr))",
+      gridRows: "2fr 1fr",
+      areas: [
+        { col: "1 / 4", row: "1 / 2" },
+        { col: "1 / 2", row: "2 / 3" },
+        { col: "2 / 3", row: "2 / 3" },
+        { col: "3 / 4", row: "2 / 3" },
+      ],
+      boxes: [
+        [0, 0, 100, 66],
+        [0, 66, 33.3, 34],
+        [33.3, 66, 33.3, 34],
+        [66.6, 66, 33.4, 34],
+      ],
+    },
+    {
+      id: "dual-left-3",
+      name: "五画面 · 左二右三",
+      mode: "focus",
+      slots: 5,
+      gridCols: "1.5fr 1fr",
+      gridRows: "repeat(6, minmax(0, 1fr))",
+      areas: [
+        { col: "1 / 2", row: "1 / 4" },
+        { col: "1 / 2", row: "4 / 7" },
+        { col: "2 / 3", row: "1 / 3" },
+        { col: "2 / 3", row: "3 / 5" },
+        { col: "2 / 3", row: "5 / 7" },
+      ],
+      boxes: [
+        [0, 0, 60, 50],
+        [0, 50, 60, 50],
+        [60, 0, 40, 33.3],
+        [60, 33.3, 40, 33.3],
+        [60, 66.6, 40, 33.4],
+      ],
+    },
+    {
+      id: "main-tl-5",
+      name: "六画面 · 大主副",
+      mode: "focus",
+      slots: 6,
+      gridCols: "repeat(3, minmax(0, 1fr))",
+      gridRows: "repeat(3, minmax(0, 1fr))",
+      areas: [
+        { col: "1 / 3", row: "1 / 3" },
+        { col: "3 / 4", row: "1 / 2" },
+        { col: "3 / 4", row: "2 / 3" },
+        { col: "1 / 2", row: "3 / 4" },
+        { col: "2 / 3", row: "3 / 4" },
+        { col: "3 / 4", row: "3 / 4" },
+      ],
+      boxes: [
+        [0, 0, 66.6, 66.6],
+        [66.6, 0, 33.4, 33.3],
+        [66.6, 33.3, 33.4, 33.3],
+        [0, 66.6, 33.3, 33.4],
+        [33.3, 66.6, 33.3, 33.4],
+        [66.6, 66.6, 33.4, 33.4],
+      ],
+    },
+    {
+      id: "main-center-6",
+      name: "七画面 · 居中大主屏",
+      mode: "focus",
+      slots: 7,
+      gridCols: "1fr 2fr 1fr",
+      gridRows: "repeat(3, minmax(0, 1fr))",
+      areas: [
+        { col: "2 / 3", row: "1 / 4" },
+        { col: "1 / 2", row: "1 / 2" },
+        { col: "3 / 4", row: "1 / 2" },
+        { col: "1 / 2", row: "2 / 3" },
+        { col: "3 / 4", row: "2 / 3" },
+        { col: "1 / 2", row: "3 / 4" },
+        { col: "3 / 4", row: "3 / 4" },
+      ],
+      boxes: [
+        [25, 0, 50, 100],
+        [0, 0, 25, 33.3],
+        [75, 0, 25, 33.3],
+        [0, 33.3, 25, 33.3],
+        [75, 33.3, 25, 33.3],
+        [0, 66.6, 25, 33.4],
+        [75, 66.6, 25, 33.4],
+      ],
+    },
+    {
+      id: "main-tl-8",
+      name: "九画面 · 大主屏",
+      mode: "focus",
+      slots: 9,
+      gridCols: "repeat(4, minmax(0, 1fr))",
+      gridRows: "repeat(3, minmax(0, 1fr))",
+      areas: [
+        { col: "1 / 3", row: "1 / 3" },
+        { col: "3 / 4", row: "1 / 2" },
+        { col: "4 / 5", row: "1 / 2" },
+        { col: "3 / 4", row: "2 / 3" },
+        { col: "4 / 5", row: "2 / 3" },
+        { col: "1 / 2", row: "3 / 4" },
+        { col: "2 / 3", row: "3 / 4" },
+        { col: "3 / 4", row: "3 / 4" },
+        { col: "4 / 5", row: "3 / 4" },
+      ],
+      boxes: [
+        [0, 0, 50, 66.6],
+        [50, 0, 25, 33.3],
+        [75, 0, 25, 33.3],
+        [50, 33.3, 25, 33.3],
+        [75, 33.3, 25, 33.3],
+        [0, 66.6, 25, 33.4],
+        [25, 66.6, 25, 33.4],
+        [50, 66.6, 25, 33.4],
+        [75, 66.6, 25, 33.4],
+      ],
+    },
+  ];
+
+  const ALL_PRESETS = [...EQUAL_PRESETS, ...FOCUS_PRESETS];
+
+  const defaultState = {
+    activeTab: "rooms",
+    roomSubTab: "saved",
+    quickSubTab: "rooms",
+    layoutSubTab: "equal",
+    layoutPreset: "auto",
+    lastFocusPreset: "main-left-2",
+    audioOccupyScreen: false,
+    mainRoomId: null,
+    sidebarDock: "left",
+    sidebarWidth: 376,
+    sidebarHeight: 248,
+    sidebarCollapsed: false,
+    cols: 2,
+    slots: 4,
+    audioOnly: false,
+    avoidMcdn: true,
+    keepDanmuBackground: false,
+    defaultQn: 10000,
+    dmScope: "current",
+    dmType: "normal",
+    focusedRoomId: null,
+    notifyEnabled: true,
+    notifyDesktop: true,
+    notifySound: true,
+    notifyAllFollowing: false,
+    notifyIntervalSec: 30,
+    savedRooms: [],
+    watchingIds: [],
+    audioPrefs: {},
+    streamPrefs: {},
+    vodKeyword: "",
+    activeVod: null,
+    vodAudioOnly: false,
+    vodSpeed: 1.0,
+    vodQn: 80,
+    vodSubtitleEnabled: true,
+    vodUseEmbed: false,
+  };
+
+  let state = Object.assign({}, defaultState, GM_getValue(STORAGE_KEY, {}));
+  if (!["left", "right", "top", "bottom"].includes(state.sidebarDock))
+    state.sidebarDock = "left";
+  if (!["rooms", "vod"].includes(state.quickSubTab))
+    state.quickSubTab = "rooms";
+  if (!Array.isArray(state.savedRooms)) state.savedRooms = [];
+  if (!Array.isArray(state.watchingIds)) state.watchingIds = [];
+  if (!state.audioPrefs || typeof state.audioPrefs !== "object")
+    state.audioPrefs = {};
+  if (!state.streamPrefs || typeof state.streamPrefs !== "object")
+    state.streamPrefs = {};
+
+  function normalizeSavedRooms(rooms) {
+    const mergedMap = new Map();
+    const result = [];
+    for (const r of rooms || []) {
+      if (!r || typeof r !== "object") continue;
+      const rid = Number(r.room_id ?? r.roomid ?? r.id ?? 0);
+      const item = Object.assign({}, r, {
+        room_id: rid > 0 ? rid : r.room_id,
+        notify: typeof r.notify === "boolean" ? r.notify : true,
+        autoWatch: typeof r.autoWatch === "boolean" ? r.autoWatch : false,
+      });
+      if (rid > 0) {
+        if (!mergedMap.has(rid)) {
+          mergedMap.set(rid, item);
+          result.push(item);
+        } else {
+          const exist = mergedMap.get(rid);
+          exist.notify = Boolean(exist.notify || item.notify);
+          exist.autoWatch = Boolean(exist.autoWatch || item.autoWatch);
+          if (!exist.uname && item.uname) exist.uname = item.uname;
+          if (!exist.title && item.title) exist.title = item.title;
+          if (!exist.face && item.face) exist.face = item.face;
+          if (!exist.area_name && item.area_name)
+            exist.area_name = item.area_name;
+          if (Number(item.live_status) === 1) exist.live_status = 1;
+        }
+      } else {
+        result.push(item);
+      }
+    }
+    return result;
+  }
+
+  state.savedRooms = normalizeSavedRooms(state.savedRooms);
+
+  const activeInstances = new Map();
+  const realRoomIdCache = new Map();
+  const roomInfoFetchPending = new Set();
+  const danmakuHistory = [];
+  const scHistory = [];
+  let pendingDmBatch = [];
+  let dmRafScheduled = false;
+  let followingCache = [];
+  let followingCacheTs = 0;
+  let roomFilterKeyword = "";
+  let roomStatusFilter = "all";
+  let vodSearchResults = [];
+  let vodSearching = false;
+  let vodSearchError = "";
+  const vodDetailCache = new Map();
+  let vodCollectionLoadingKey = "";
+  let activeSeasonSectionIdx = 0;
+  let vodPlayerRuntime = null;
+  let audioCtx = null;
+  let wbiCache = null;
+  let wbiPendingPromise = null;
+
+  const lastLiveStatusMap = new Map();
+  let liveBaselineReady = false;
+  let liveMonitorTimer = null;
+  const liveAlertLogs = [];
+
+  let activePopupType = null;
+  let activeEmoticonTab = "emoji";
+  let medalFilterKeyword = "";
+
+  const sharedTextDecoder = new TextDecoder("utf-8");
+  const libLoadPromises = new Map();
+
+  const medalsState = {
+    loaded: false,
+    loading: false,
+    ts: 0,
+    items: [],
+    wornMedal: null,
+  };
+  const emoticonsCache = new Map();
+
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  function stripHtmlTags(str) {
+    return String(str || "").replace(/<[^>]*>/g, "");
+  }
+
+  function formatDurationSec(sec) {
+    const n = Number(sec);
+    if (!Number.isFinite(n) || n <= 0) return "0:00";
+    const h = Math.floor(n / 3600);
+    const m = Math.floor((n % 3600) / 60);
+    const s = Math.floor(n % 60);
+    if (h > 0)
+      return `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+    return `${m}:${String(s).padStart(2, "0")}`;
+  }
+
+  function parseBvOrAid(input) {
+    const raw = String(input || "").trim();
+    const bvMatch = raw.match(/(BV[1-9A-HJ-NP-Za-km-z]{9,})/i);
+    if (bvMatch) return { bvid: bvMatch[1], aid: null };
+    const avMatch = raw.match(/(?:^|\b|av)(\d{1,12})(?:\b|$)/i);
+    if (avMatch) return { bvid: null, aid: Number(avMatch[1]) };
+    return null;
+  }
+
+  function hasActiveVod() {
+    return Boolean(
+      state.activeVod && (state.activeVod.bvid || state.activeVod.aid),
+    );
+  }
+
+  function isMainSlotMatch(slotId, mainVal) {
+    if (slotId === VOD_SLOT_ID) return String(mainVal) === VOD_SLOT_ID;
+    return Number(mainVal) > 0 && Number(slotId) === Number(mainVal);
+  }
+
+  // ==================== GM 跨域与安全 JSON 网络请求封装 ====================
+
+  function gmFetchBuffer(url, headers = {}) {
+    return new Promise((resolve, reject) => {
+      if (typeof GM_xmlhttpRequest !== "function") {
+        reject(new Error("当前脚本管理器未启用 GM_xmlhttpRequest"));
+        return;
+      }
+      const reqHeaders = Object.assign(
+        { Referer: "https://www.bilibili.com/" },
+        headers,
+      );
+      GM_xmlhttpRequest({
+        method: "GET",
+        url,
+        headers: reqHeaders,
+        timeout: 120000,
+        responseType: "arraybuffer",
+        onload: (res) => {
+          if (res.status >= 200 && res.status < 300 && res.response) {
+            resolve({
+              buffer: res.response,
+              status: res.status,
+              responseHeaders: res.responseHeaders || "",
+            });
+          } else {
+            reject(new Error(`媒体分片请求失败 (HTTP ${res.status})`));
+          }
+        },
+        onerror: (err) => {
+          const detail =
+            err?.error || err?.statusText || "连接被重置或跨域受限";
+          reject(new Error(`媒体分片网络连接失败 (${detail})`));
+        },
+        ontimeout: () => reject(new Error("媒体分片请求超时")),
+      });
+    });
+  }
+
+  function gmFetchText(url, headers = {}) {
+    return new Promise((resolve, reject) => {
+      if (typeof GM_xmlhttpRequest !== "function") {
+        reject(new Error("当前脚本管理器未启用 GM_xmlhttpRequest"));
+        return;
+      }
+      GM_xmlhttpRequest({
+        method: "GET",
+        url,
+        headers: Object.assign(
+          {
+            Referer: "https://www.bilibili.com/",
+            Origin: "https://www.bilibili.com",
+          },
+          headers,
+        ),
+        onload: (res) => {
+          if (res.status >= 200 && res.status < 300) {
+            resolve(res.responseText || "");
+          } else {
+            reject(new Error(`跨域请求失败 (HTTP ${res.status})`));
+          }
+        },
+        onerror: () => reject(new Error("跨域网络错误")),
+        ontimeout: () => reject(new Error("跨域请求超时")),
+      });
+    });
+  }
+
+  async function safeFetchJson(url, options = {}) {
+    const headers = Object.assign(
+      { Accept: "application/json, text/plain, */*" },
+      options.headers || {},
+    );
+    const fetchOpts = Object.assign({}, options, {
+      credentials: "include",
+      headers,
+    });
+
+    const shortPath = (() => {
+      try {
+        return new URL(url).pathname;
+      } catch (_) {
+        return String(url).slice(0, 60);
+      }
+    })();
+
+    const res = await fetch(url, fetchOpts);
+    const rawText = await res.text();
+    const trimmed = rawText.trim();
+
+    if (!trimmed) {
+      throw new Error(`[${shortPath}] 返回空内容 (HTTP ${res.status})`);
+    }
+
+    if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) {
+      if (res.status === 404) {
+        throw new Error(`接口不存在或已变更 [${shortPath}] (HTTP 404)`);
+      }
+      if (
+        res.status === 412 ||
+        trimmed.includes("412") ||
+        trimmed.includes("security")
+      ) {
+        throw new Error(
+          `触发 B站 安全风控 [${shortPath}] (HTTP 412)，请稍候重试`,
+        );
+      }
+      if (trimmed.startsWith("<!DOCTYPE") || trimmed.startsWith("<html")) {
+        throw new Error(
+          `[${shortPath}] 返回了网页而非数据 (HTTP ${res.status})，可能请求过快或登录已过期`,
+        );
+      }
+      throw new Error(`[${shortPath}] 响应格式异常 (HTTP ${res.status})`);
+    }
+
+    try {
+      return JSON.parse(trimmed);
+    } catch (_) {
+      throw new Error(`[${shortPath}] JSON 解析失败 (HTTP ${res.status})`);
+    }
+  }
+
+  let saveTimer = null;
+  function saveState() {
+    if (saveTimer) return;
+    saveTimer = setTimeout(() => {
+      saveTimer = null;
+      GM_setValue(STORAGE_KEY, state);
+    }, 150);
+  }
+
+  function getPageGlobal(name) {
+    if (window[name]) return window[name];
+    if (typeof unsafeWindow !== "undefined" && unsafeWindow[name])
+      return unsafeWindow[name];
+    return null;
+  }
+
+  function loadExternalLib(globalName, url) {
+    const existing = getPageGlobal(globalName);
+    if (existing) return Promise.resolve(existing);
+    if (libLoadPromises.has(globalName)) return libLoadPromises.get(globalName);
+
+    const promise = new Promise((resolve, reject) => {
+      const script = document.createElement("script");
+      script.src = url;
+      script.async = true;
+      script.onload = () => {
+        const lib = getPageGlobal(globalName);
+        if (lib) resolve(lib);
+        else {
+          libLoadPromises.delete(globalName);
+          reject(new Error(`${globalName} 加载异常`));
+        }
+      };
+      script.onerror = () => {
+        libLoadPromises.delete(globalName);
+        reject(new Error(`网络异常，无法加载 ${globalName}`));
+      };
+      document.head.appendChild(script);
+    });
+
+    libLoadPromises.set(globalName, promise);
+    return promise;
+  }
+
+  function getAudioPref(roomId) {
+    if (!state.audioPrefs[roomId]) {
+      state.audioPrefs[roomId] = { volume: 1.0, pan: 0, muted: false };
+    }
+    return state.audioPrefs[roomId];
+  }
+
+  function getStreamPref(roomId) {
+    if (!state.streamPrefs[roomId]) {
+      state.streamPrefs[roomId] = { qn: null, lineIdx: -1, audioOnly: null };
+    }
+    return state.streamPrefs[roomId];
+  }
+
+  function isRoomAudioOnly(roomId) {
+    if (roomId === VOD_SLOT_ID) return Boolean(state.vodAudioOnly);
+    const sPref = getStreamPref(roomId);
+    return typeof sPref.audioOnly === "boolean"
+      ? sPref.audioOnly
+      : Boolean(state.audioOnly);
+  }
+
+  function getActivePreset() {
+    if (state.layoutPreset === "custom") {
+      return {
+        id: "custom",
+        name: "自定义列数",
+        mode: "equal",
+        cols: state.cols,
+        slots: state.slots,
+      };
+    }
+    return (
+      ALL_PRESETS.find((p) => p.id === state.layoutPreset) || EQUAL_PRESETS[0]
+    );
+  }
+
+  function getVisibleStageItems() {
+    const items = [];
+    for (const id of state.watchingIds) {
+      const rid = Number(id);
+      if (!rid) continue;
+      if (state.audioOccupyScreen || !isRoomAudioOnly(rid)) {
+        items.push(rid);
+      }
+    }
+    if (hasActiveVod()) {
+      if (state.audioOccupyScreen || !isRoomAudioOnly(VOD_SLOT_ID)) {
+        items.push(VOD_SLOT_ID);
+      }
+    }
+
+    if (items.length === 0) return [];
+    const mainVal = state.mainRoomId;
+    const mainIdx = items.findIndex((x) => isMainSlotMatch(x, mainVal));
+    if (mainIdx > 0) {
+      const [mainItem] = items.splice(mainIdx, 1);
+      items.unshift(mainItem);
+    }
+    return items;
+  }
+
+  function getEffectiveMainSlotId(visibleItems = getVisibleStageItems()) {
+    if (visibleItems.length === 0) return null;
+    const mainVal = state.mainRoomId;
+    const found = visibleItems.find((x) => isMainSlotMatch(x, mainVal));
+    return found !== undefined ? found : visibleItems[0];
+  }
+
+  function setMainSlot(slotId, autoSwitchToFocusLayout = false) {
+    if (slotId === VOD_SLOT_ID) {
+      if (!hasActiveVod()) return;
+      state.mainRoomId = VOD_SLOT_ID;
+      if (state.vodAudioOnly && !state.audioOccupyScreen) {
+        state.vodAudioOnly = false;
+      }
+    } else {
+      const rid = Number(slotId);
+      if (!rid) return;
+      if (!state.watchingIds.includes(rid)) {
+        addWatchingRoom(rid);
+      }
+      state.mainRoomId = rid;
+      state.focusedRoomId = rid;
+      if (isRoomAudioOnly(rid) && !state.audioOccupyScreen) {
+        getStreamPref(rid).audioOnly = false;
+      }
+    }
+
+    if (
+      autoSwitchToFocusLayout &&
+      getActivePreset().mode === "equal" &&
+      getVisibleStageItems().length > 1
+    ) {
+      const targetFocusId = state.lastFocusPreset || "main-left-2";
+      state.layoutPreset = targetFocusId;
+      state.layoutSubTab = "focus";
+    }
+
+    saveState();
+    syncGridSlots();
+    if (
+      state.activeTab === "layout" ||
+      (state.activeTab === "rooms" && state.roomSubTab === "quick")
+    ) {
+      renderSidebarContent();
+    }
+    if (state.activeTab === "danmaku") renderDanmakuHeaderOnly();
+  }
+
+  function setMainRoom(roomId, autoSwitchToFocusLayout = false) {
+    setMainSlot(roomId, autoSwitchToFocusLayout);
+  }
+
+  function toggleVodAudioOnly() {
+    state.vodAudioOnly = !state.vodAudioOnly;
+    saveState();
+    syncGridSlots();
+    if (
+      state.activeTab === "mixer" ||
+      (state.activeTab === "rooms" && state.roomSubTab === "quick")
+    ) {
+      renderSidebarContent();
+    }
+  }
+
+  function ensureAudioContext() {
+    if (!audioCtx) {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      audioCtx = new Ctx();
+    }
+    if (audioCtx.state === "suspended") {
+      audioCtx.resume().catch(() => {});
+    }
+    return audioCtx;
+  }
+
+  function ensureWebAudioChain(instRecord, pref) {
+    if (instRecord.hasWebAudio || !instRecord.video) return;
+    const ctx = ensureAudioContext();
+    instRecord.video.volume = 1.0;
+    instRecord.video.muted = false;
+
+    const sourceNode = ctx.createMediaElementSource(instRecord.video);
+    const gainNode = ctx.createGain();
+    const compressorNode = ctx.createDynamicsCompressor();
+    const pannerNode = ctx.createStereoPanner();
+
+    gainNode.gain.value = pref.muted ? 0 : pref.volume;
+    compressorNode.threshold.value = -8;
+    compressorNode.knee.value = 6;
+    compressorNode.ratio.value = 16;
+    compressorNode.attack.value = 0.003;
+    compressorNode.release.value = 0.15;
+    pannerNode.pan.value = pref.pan;
+
+    sourceNode.connect(gainNode);
+    gainNode.connect(compressorNode);
+    compressorNode.connect(pannerNode);
+    pannerNode.connect(ctx.destination);
+
+    Object.assign(instRecord, {
+      hasWebAudio: true,
+      sourceNode,
+      gainNode,
+      compressorNode,
+      pannerNode,
+    });
+  }
+
+  function applyRoomAudioState(rid) {
+    if (rid === VOD_SLOT_ID) {
+      if (!vodPlayerRuntime || !vodPlayerRuntime.video) return;
+      const pref = getAudioPref(VOD_SLOT_ID);
+      if (
+        !vodPlayerRuntime.hasWebAudio &&
+        (pref.volume > 1.0 || pref.pan !== 0)
+      ) {
+        ensureWebAudioChain(vodPlayerRuntime, pref);
+      }
+      if (vodPlayerRuntime.hasWebAudio) {
+        if (vodPlayerRuntime.gainNode)
+          vodPlayerRuntime.gainNode.gain.value = pref.muted ? 0 : pref.volume;
+        if (vodPlayerRuntime.pannerNode)
+          vodPlayerRuntime.pannerNode.pan.value = pref.pan;
+      } else {
+        vodPlayerRuntime.video.muted = Boolean(pref.muted);
+        vodPlayerRuntime.video.volume = Math.max(
+          0,
+          Math.min(1, Number(pref.volume)),
+        );
+      }
+      return;
+    }
+
+    const inst = activeInstances.get(Number(rid));
+    if (!inst || !inst.video) return;
+    const pref = getAudioPref(rid);
+
+    if (!inst.hasWebAudio && (pref.volume > 1.0 || pref.pan !== 0)) {
+      ensureWebAudioChain(inst, pref);
+    }
+
+    if (inst.hasWebAudio) {
+      if (inst.gainNode)
+        inst.gainNode.gain.value = pref.muted ? 0 : pref.volume;
+      if (inst.pannerNode) inst.pannerNode.pan.value = pref.pan;
+    } else {
+      inst.video.muted = Boolean(pref.muted);
+      inst.video.volume = Math.max(0, Math.min(1, Number(pref.volume)));
+    }
+  }
+
+  function unlockAllMedia() {
+    if (audioCtx && audioCtx.state === "suspended") {
+      audioCtx.resume().catch(() => {});
+    }
+    for (const [rid, inst] of activeInstances) {
+      if (inst.video && inst.video.paused && (inst.player || inst.hls)) {
+        inst.video
+          .play()
+          .then(() => {
+            if (inst.tipEl && inst.tipEl.dataset.autoplayBlocked === "1") {
+              inst.tipEl.style.display = isRoomAudioOnly(rid) ? "flex" : "none";
+              inst.tipEl.dataset.autoplayBlocked = "0";
+            }
+          })
+          .catch(() => {});
+      }
+    }
+  }
+
+  function getCookie(name) {
+    const m = document.cookie.match(new RegExp(`(?:^|;\\s*)${name}=([^;]+)`));
+    return m ? decodeURIComponent(m[1]) : "";
+  }
+
+  function parseRoomId(input) {
+    const match = String(input)
+      .trim()
+      .match(/(?:live\.bilibili\.com\/)?(\d+)/);
+    return match ? Number(match[1]) : null;
+  }
+
+  function escapeHtml(str) {
+    return String(str || "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function formatAvatarUrl(url, size = 96) {
+    if (!url) return "https://i0.hdslb.com/bfs/face/member/noface.jpg";
+    const clean = String(url).replace(/^http:/, "https:");
+    if (clean.includes("hdslb.com") && !clean.includes("@")) {
+      return `${clean}@${size}w_${size}h_1c_1s.webp`;
+    }
+    return clean;
+  }
+
+  function formatCoverUrl(url) {
+    if (!url) return "https://i0.hdslb.com/bfs/archive/layer/noface.jpg";
+    const clean = String(url).replace(/^http:/, "https:");
+    if (clean.includes("hdslb.com") && !clean.includes("@")) {
+      return `${clean}@320w_200h_1c.webp`;
+    }
+    return clean;
+  }
+
+  function formatStickerUrl(url) {
+    if (!url) return "";
+    const clean = String(url).replace(/^http:/, "https:");
+    if (clean.includes("hdslb.com") && !clean.includes("@")) {
+      return `${clean}@96h.webp`;
+    }
+    return clean;
+  }
+
+  function formatHostLabel(hostUrl, idx) {
+    try {
+      const hostname = new URL(hostUrl).hostname;
+      const shortName = hostname.split(".")[0];
+      const tag =
+        shortName.length > 16 ? `${shortName.slice(0, 16)}…` : shortName;
+      return `线路 ${idx + 1} · ${tag}`;
+    } catch (_) {
+      return `线路 ${idx + 1}`;
+    }
+  }
+
+  function formatTimeShort(ts) {
+    const d = new Date(ts);
+    return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}:${String(d.getSeconds()).padStart(2, "0")}`;
+  }
+
+  function showToast(text, isError = false) {
+    let el = document.getElementById("bw-toast");
+    if (!el) {
+      el = document.createElement("div");
+      el.id = "bw-toast";
+      document.body.appendChild(el);
+    }
+    el.textContent = text;
+    el.className = isError ? "bw-toast error show" : "bw-toast show";
+    clearTimeout(el._timer);
+    el._timer = setTimeout(() => el.classList.remove("show"), 2500);
+  }
+
+  // ==================== MD5 & WBI 签名 ====================
+
+  function md5(str) {
+    function cmn(q, a, b, x, s, t) {
+      a = (((a + q) | 0) + ((x + t) | 0)) | 0;
+      return (((a << s) | (a >>> (32 - s))) + b) | 0;
+    }
+    function ff(a, b, c, d, x, s, t) {
+      return cmn((b & c) | (~b & d), a, b, x, s, t);
+    }
+    function gg(a, b, c, d, x, s, t) {
+      return cmn((b & d) | (c & ~d), a, b, x, s, t);
+    }
+    function hh(a, b, c, d, x, s, t) {
+      return cmn(b ^ c ^ d, a, b, x, s, t);
+    }
+    function ii(a, b, c, d, x, s, t) {
+      return cmn(c ^ (b | ~d), a, b, x, s, t);
+    }
+
+    const bytes = new TextEncoder().encode(str);
+    const n = bytes.length;
+    const words = new Int32Array((((n + 8) >>> 6) + 1) << 4);
+    for (let i = 0; i < n; i++) words[i >> 2] |= bytes[i] << ((i % 4) << 3);
+    words[n >> 2] |= 0x80 << ((n % 4) << 3);
+    words[words.length - 2] = n << 3;
+    words[words.length - 1] = n >>> 29;
+
+    let a = 1732584193,
+      b = -271733879,
+      c = -1732584194,
+      d = 271733878;
+    for (let i = 0; i < words.length; i += 16) {
+      const oa = a,
+        ob = b,
+        oc = c,
+        od = d;
+      a = ff(a, b, c, d, words[i], 7, -680876936);
+      d = ff(d, a, b, c, words[i + 1], 12, -389564586);
+      c = ff(c, d, a, b, words[i + 2], 17, 606105819);
+      b = ff(b, c, d, a, words[i + 3], 22, -1044525330);
+      a = ff(a, b, c, d, words[i + 4], 7, -176418897);
+      d = ff(d, a, b, c, words[i + 5], 12, 1200080426);
+      c = ff(c, d, a, b, words[i + 6], 17, -1473231341);
+      b = ff(b, c, d, a, words[i + 7], 22, -45705983);
+      a = ff(a, b, c, d, words[i + 8], 7, 1770035416);
+      d = ff(d, a, b, c, words[i + 9], 12, -1958414417);
+      c = ff(c, d, a, b, words[i + 10], 17, -42063);
+      b = ff(b, c, d, a, words[i + 11], 22, -1990404162);
+      a = ff(a, b, c, d, words[i + 12], 7, 1804603682);
+      d = ff(d, a, b, c, words[i + 13], 12, -40341101);
+      c = ff(c, d, a, b, words[i + 14], 17, -1502002290);
+      b = ff(b, c, d, a, words[i + 15], 22, 1236535329);
+
+      a = gg(a, b, c, d, words[i + 1], 5, -165796510);
+      d = gg(d, a, b, c, words[i + 6], 9, -1069501632);
+      c = gg(c, d, a, b, words[i + 11], 14, 643717713);
+      b = gg(b, c, d, a, words[i], 20, -373897302);
+      a = gg(a, b, c, d, words[i + 5], 5, -701558691);
+      d = gg(d, a, b, c, words[i + 10], 9, 38016083);
+      c = gg(c, d, a, b, words[i + 15], 14, -660478335);
+      b = gg(b, c, d, a, words[i + 4], 20, -405537848);
+      a = gg(a, b, c, d, words[i + 9], 5, 568446438);
+      d = gg(d, a, b, c, words[i + 14], 9, -1019803690);
+      c = gg(c, d, a, b, words[i + 3], 14, -187363961);
+      b = gg(b, c, d, a, words[i + 8], 20, 1163531501);
+      a = gg(a, b, c, d, words[i + 13], 5, -1444681467);
+      d = gg(d, a, b, c, words[i + 2], 9, -51403784);
+      c = gg(c, d, a, b, words[i + 7], 14, 1735328473);
+      b = gg(b, c, d, a, words[i + 12], 20, -1926607734);
+
+      a = hh(a, b, c, d, words[i + 5], 4, -378558);
+      d = hh(d, a, b, c, words[i + 8], 11, -2022574463);
+      c = hh(c, d, a, b, words[i + 11], 16, 1839030562);
+      b = hh(b, c, d, a, words[i + 14], 23, -35309556);
+      a = hh(a, b, c, d, words[i + 1], 4, -1530992060);
+      d = hh(d, a, b, c, words[i + 4], 11, 1272893353);
+      c = hh(c, d, a, b, words[i + 7], 16, -155497632);
+      b = hh(b, c, d, a, words[i + 10], 23, -1094730640);
+      a = hh(a, b, c, d, words[i + 13], 4, 681279174);
+      d = hh(d, a, b, c, words[i], 11, -358537222);
+      c = hh(c, d, a, b, words[i + 3], 16, -722521979);
+      b = hh(b, c, d, a, words[i + 6], 23, 76029189);
+      a = hh(a, b, c, d, words[i + 9], 4, -640364487);
+      d = hh(d, a, b, c, words[i + 12], 11, -421815835);
+      c = hh(c, d, a, b, words[i + 15], 16, 530742520);
+      b = hh(b, c, d, a, words[i + 2], 23, -995338651);
+
+      a = ii(a, b, c, d, words[i], 6, -198630844);
+      d = ii(d, a, b, c, words[i + 7], 10, 1126891415);
+      c = ii(c, d, a, b, words[i + 14], 15, -1416354905);
+      b = ii(b, c, d, a, words[i + 5], 21, -57434055);
+      a = ii(a, b, c, d, words[i + 12], 6, 1700485571);
+      d = ii(d, a, b, c, words[i + 3], 10, -1894986606);
+      c = ii(c, d, a, b, words[i + 10], 15, -1051523);
+      b = ii(b, c, d, a, words[i + 1], 21, -2054922799);
+      a = ii(a, b, c, d, words[i + 8], 6, 1873313359);
+      d = ii(d, a, b, c, words[i + 15], 10, -30611744);
+      c = ii(c, d, a, b, words[i + 6], 15, -1560198380);
+      b = ii(b, c, d, a, words[i + 13], 21, 1309151649);
+      a = ii(a, b, c, d, words[i + 4], 6, -145523070);
+      d = ii(d, a, b, c, words[i + 11], 10, -1120210379);
+      c = ii(c, d, a, b, words[i + 2], 15, 718787259);
+      b = ii(b, c, d, a, words[i + 9], 21, -343485551);
+
+      a = (a + oa) | 0;
+      b = (b + ob) | 0;
+      c = (c + oc) | 0;
+      d = (d + od) | 0;
+    }
+    return [a, b, c, d]
+      .map((x) => {
+        let s = "";
+        for (let j = 0; j < 4; j++)
+          s += ((x >>> (j * 8)) & 0xff).toString(16).padStart(2, "0");
+        return s;
+      })
+      .join("");
+  }
+
+  async function getNavAndWbi() {
+    if (wbiCache && Date.now() - wbiCache.ts < 10 * 60 * 1000) return wbiCache;
+    if (wbiPendingPromise) return wbiPendingPromise;
+
+    wbiPendingPromise = (async () => {
+      try {
+        const json = await safeFetchJson(
+          "https://api.bilibili.com/x/web-interface/nav",
+        );
+        const data = json.data || {};
+        const imgUrl = data.wbi_img?.img_url || "";
+        const subUrl = data.wbi_img?.sub_url || "";
+        const imgKey = imgUrl.slice(
+          imgUrl.lastIndexOf("/") + 1,
+          imgUrl.lastIndexOf("."),
+        );
+        const subKey = subUrl.slice(
+          subUrl.lastIndexOf("/") + 1,
+          subUrl.lastIndexOf("."),
+        );
+        const rawKey = imgKey + subKey;
+
+        const tab = [
+          46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43,
+          5, 49, 33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13, 37, 48, 7, 16,
+          24, 55, 40, 61, 26, 17, 0, 1, 60, 51, 30, 4, 22, 25, 54, 21, 56, 59,
+          6, 63, 57, 62, 11, 36, 20, 34, 44, 52,
+        ];
+        const mixinKey =
+          rawKey.length >= 64
+            ? tab
+                .map((n) => rawKey[n])
+                .join("")
+                .slice(0, 32)
+            : "";
+        wbiCache = {
+          ts: Date.now(),
+          mixinKey,
+          isLogin: Boolean(data.isLogin),
+          uname: data.uname || "",
+          face: data.face || "",
+        };
+        return wbiCache;
+      } finally {
+        wbiPendingPromise = null;
+      }
+    })();
+
+    return wbiPendingPromise;
+  }
+
+  async function encWbi(params) {
+    let mixinKey = "";
+    try {
+      const nav = await getNavAndWbi();
+      mixinKey = nav.mixinKey;
+    } catch (_) {}
+
+    const wts = Math.round(Date.now() / 1000);
+    const all = Object.assign({}, params, { wts });
+    const chrFilter = /[!'()*]/g;
+    const query = Object.keys(all)
+      .sort()
+      .map(
+        (k) =>
+          `${encodeURIComponent(k)}=${encodeURIComponent(String(all[k]).replace(chrFilter, ""))}`,
+      )
+      .join("&");
+    if (!mixinKey) return query;
+    const wRid = md5(query + mixinKey);
+    return `${query}&w_rid=${wRid}`;
+  }
+
+  // ==================== 主站视频 DASH 流、外挂 CC 字幕、倍速与合集选集 ====================
+
+  function getVodCacheKey(vod) {
+    if (!vod) return "";
+    return vod.bvid ? String(vod.bvid) : `av${Number(vod.aid || 0)}`;
+  }
+
+  function parseCollectionFromViewData(d) {
+    if (!d || typeof d !== "object") return null;
+
+    const season = d.ugc_season;
+    if (
+      season &&
+      Array.isArray(season.sections) &&
+      season.sections.length > 0
+    ) {
+      const sections = season.sections.map((sec, sIdx) => {
+        const episodes = Array.isArray(sec.episodes) ? sec.episodes : [];
+        return {
+          index: sIdx,
+          title: sec.title || `第 ${sIdx + 1} 部分`,
+          episodes: episodes.map((ep, eIdx) => {
+            const arc = ep.arc || {};
+            const pageObj = ep.page || {};
+            return {
+              index: eIdx,
+              bvid: ep.bvid || arc.bvid || "",
+              aid: Number(ep.aid || arc.aid || 0),
+              cid: Number(ep.cid || pageObj.cid || 0),
+              title: ep.title || arc.title || `第 ${eIdx + 1} 集`,
+              duration: formatDurationSec(
+                arc.duration || pageObj.duration || 0,
+              ),
+              page: Number(pageObj.page || 1),
+            };
+          }),
+        };
+      });
+
+      const totalEpisodes = Number(
+        season.ep_count ||
+          sections.reduce((sum, s) => sum + s.episodes.length, 0),
+      );
+      const curAid = Number(d.aid || 0);
+      const curBvid = String(d.bvid || "");
+      let matchedSectionIdx = 0;
+      let matchedEpPos = 0;
+
+      sections.forEach((sec, sIdx) => {
+        sec.episodes.forEach((ep, eIdx) => {
+          if (
+            (curBvid && ep.bvid === curBvid) ||
+            (curAid && ep.aid === curAid)
+          ) {
+            matchedSectionIdx = sIdx;
+            matchedEpPos = eIdx + 1;
+          }
+        });
+      });
+
+      return {
+        kind: "season",
+        title: season.title || d.title || "合集",
+        totalCount: totalEpisodes,
+        currentPos: matchedEpPos,
+        defaultSectionIdx: matchedSectionIdx,
+        sections,
+      };
+    }
+
+    const pages = Array.isArray(d.pages) ? d.pages : [];
+    if (pages.length > 1) {
+      return {
+        kind: "pages",
+        title: d.title || "分P视频",
+        totalCount: pages.length,
+        currentPos: 1,
+        defaultSectionIdx: 0,
+        sections: [
+          {
+            index: 0,
+            title: "分P列表",
+            episodes: pages.map((p, idx) => ({
+              index: idx,
+              bvid: d.bvid || "",
+              aid: Number(d.aid || 0),
+              cid: Number(p.cid || 0),
+              title: p.part || `P${idx + 1}`,
+              duration: formatDurationSec(p.duration || 0),
+              page: Number(p.page || idx + 1),
+            })),
+          },
+        ],
+      };
+    }
+
+    return null;
+  }
+
+  async function fetchVodViewRaw(vod) {
+    const qs = vod.bvid
+      ? `bvid=${encodeURIComponent(vod.bvid)}`
+      : `aid=${encodeURIComponent(String(vod.aid))}`;
+    const json = await safeFetchJson(
+      `https://api.bilibili.com/x/web-interface/view?${qs}`,
+    );
+    if (json.code !== 0 || !json.data) {
+      throw new Error(json.message || "未找到该主站视频");
+    }
+    return json.data;
+  }
+
+  async function ensureActiveVodCollectionLoaded() {
+    if (!hasActiveVod()) return;
+    const key = getVodCacheKey(state.activeVod);
+    if (!key || vodDetailCache.has(key) || vodCollectionLoadingKey === key)
+      return;
+
+    vodCollectionLoadingKey = key;
+    try {
+      const d = await fetchVodViewRaw(state.activeVod);
+      const parsed = parseCollectionFromViewData(d);
+      vodDetailCache.set(key, parsed);
+      if (parsed) {
+        activeSeasonSectionIdx = parsed.defaultSectionIdx || 0;
+      }
+    } catch (_) {
+      vodDetailCache.set(key, null);
+    } finally {
+      if (vodCollectionLoadingKey === key) {
+        vodCollectionLoadingKey = "";
+      }
+      if (
+        state.activeTab === "rooms" &&
+        state.roomSubTab === "quick" &&
+        state.quickSubTab === "vod"
+      ) {
+        renderSidebarContent();
+      }
+    }
+  }
+
+  async function fetchVodById(idObj) {
+    const d = await fetchVodViewRaw(idObj);
+    const item = {
+      bvid: d.bvid || "",
+      aid: Number(d.aid || 0),
+      cid: Number(d.cid || d.pages?.[0]?.cid || 0),
+      title: d.title || "",
+      author: d.owner?.name || "",
+      pic: d.pic || "",
+      duration: formatDurationSec(d.duration),
+      page: 1,
+    };
+    const key = getVodCacheKey(item);
+    if (key) {
+      vodDetailCache.set(key, parseCollectionFromViewData(d));
+    }
+    return item;
+  }
+
+  async function searchMainSiteVideos(keyword) {
+    const q = String(keyword || "").trim();
+    if (!q) return [];
+
+    const parsedId = parseBvOrAid(q);
+    if (parsedId && (parsedId.bvid || /^av\d+$/i.test(q) || /^\d+$/.test(q))) {
+      try {
+        const single = await fetchVodById(parsedId);
+        return [single];
+      } catch (_) {}
+    }
+
+    const qs = await encWbi({
+      search_type: "video",
+      keyword: q,
+      page: 1,
+      page_size: 16,
+    });
+    const json = await safeFetchJson(
+      `https://api.bilibili.com/x/web-interface/wbi/search/type?${qs}`,
+    );
+    if (json.code !== 0) {
+      throw new Error(json.message || "主站视频搜索失败");
+    }
+    const list = Array.isArray(json.data?.result) ? json.data.result : [];
+    return list
+      .filter((item) => item && (item.bvid || item.aid))
+      .map((item) => ({
+        bvid: item.bvid || "",
+        aid: Number(item.aid || 0),
+        cid: 0,
+        title: stripHtmlTags(item.title || ""),
+        author: item.author || item.uname || "",
+        pic: item.pic || "",
+        duration: String(item.duration || ""),
+        page: 1,
+      }));
+  }
+
+  async function fetchVodDashAndSubtitles(vod, targetQn) {
+    const viewData = await fetchVodViewRaw(vod);
+    const pages = Array.isArray(viewData.pages) ? viewData.pages : [];
+    const pageIdx = Math.max(0, Number(vod.page || 1) - 1);
+    const targetPage = pages[pageIdx] || pages[0] || {};
+    const cid = Number(vod.cid || targetPage.cid || viewData.cid || 0);
+    const aid = Number(viewData.aid || vod.aid || 0);
+    const bvid = viewData.bvid || vod.bvid || "";
+
+    if (!cid) throw new Error("无法获取视频分P编号 (cid)");
+
+    const qn = Number(targetQn || state.vodQn || 80);
+    const playParams = {
+      cid,
+      qn,
+      fnval: 16,
+      fnver: 0,
+      fourk: 1,
+    };
+    if (bvid) playParams.bvid = bvid;
+    else playParams.avid = aid;
+
+    const qs = await encWbi(playParams);
+    const playJson = await safeFetchJson(
+      `https://api.bilibili.com/x/player/wbi/playurl?${qs}`,
+    );
+    if (playJson.code !== 0 || !playJson.data) {
+      throw new Error(playJson.message || "获取主站视频流地址失败");
+    }
+
+    const dash = playJson.data.dash;
+    if (!dash || !Array.isArray(dash.video) || dash.video.length === 0) {
+      throw new Error("该视频未返回 DASH 流，可点击右上角「嵌入」播放");
+    }
+
+    const acceptQuality = Array.isArray(playJson.data.accept_quality)
+      ? playJson.data.accept_quality.filter((q) => Number(q) <= 120)
+      : [...new Set(dash.video.map((v) => Number(v.id)))].sort((a, b) => b - a);
+
+    // 优先选择 H.264 (codecid === 7) 以确保所有浏览器 MSE 兼容性
+    const sortedVideos = [...dash.video].sort((a, b) => {
+      const aAvc = Number(a.codecid) === 7 ? 0 : 1;
+      const bAvc = Number(b.codecid) === 7 ? 0 : 1;
+      if (aAvc !== bAvc) return aAvc - bAvc;
+      return Number(b.id) - Number(a.id);
+    });
+
+    let chosenVideo =
+      sortedVideos.find(
+        (v) => Number(v.id) === qn && Number(v.codecid) === 7,
+      ) ||
+      sortedVideos.find((v) => Number(v.id) === qn) ||
+      sortedVideos.find((v) => Number(v.id) <= qn && Number(v.codecid) === 7) ||
+      sortedVideos[0];
+
+    const sortedAudios = Array.isArray(dash.audio)
+      ? [...dash.audio].sort(
+          (a, b) => Number(b.bandwidth || 0) - Number(a.bandwidth || 0),
+        )
+      : [];
+    const chosenAudio = sortedAudios[0] || null;
+
+    // 获取 CC 字幕列表
+    let subtitleTracks = [];
+    try {
+      const subQs = await encWbi({ aid, cid });
+      const subJson = await safeFetchJson(
+        `https://api.bilibili.com/x/player/wbi/v2?${subQs}`,
+      );
+      const rawSubs =
+        subJson.data?.subtitle?.subtitles || viewData.subtitle?.list || [];
+      subtitleTracks = rawSubs
+        .filter((s) => s && s.subtitle_url)
+        .map((s) => ({
+          id: String(s.id || s.lan),
+          lan: s.lan || "",
+          lanDoc: s.lan_doc || s.lan || "中文字幕",
+          url: String(s.subtitle_url).replace(/^http:/, "https:"),
+        }));
+    } catch (_) {}
+
+    return {
+      aid,
+      bvid,
+      cid,
+      duration: Number(dash.duration || viewData.duration || 0),
+      currentQn: Number(chosenVideo.id || qn),
+      acceptQuality,
+      videoTrack: {
+        url: chosenVideo.baseUrl || chosenVideo.base_url,
+        backupUrls: chosenVideo.backupUrl || chosenVideo.backup_url || [],
+        mimeCodec: `${chosenVideo.mimeType || chosenVideo.mime_type || "video/mp4"}; codecs="${chosenVideo.codecs || "avc1.640028"}"`,
+      },
+      audioTrack: chosenAudio
+        ? {
+            url: chosenAudio.baseUrl || chosenAudio.base_url,
+            backupUrls: chosenAudio.backupUrl || chosenAudio.backup_url || [],
+            mimeCodec: `${chosenAudio.mimeType || chosenAudio.mime_type || "audio/mp4"}; codecs="${chosenAudio.codecs || "mp4a.40.2"}"`,
+          }
+        : null,
+      subtitleTracks,
+    };
+  }
+
+  async function fetchSubtitleCueBody(subUrl) {
+    const cleanUrl = String(subUrl).startsWith("//")
+      ? `https:${subUrl}`
+      : subUrl;
+    const rawText = await gmFetchText(cleanUrl);
+    const json = JSON.parse(rawText);
+    const body = Array.isArray(json.body) ? json.body : [];
+    return body.map((c) => ({
+      from: Number(c.from || 0),
+      to: Number(c.to || 0),
+      content: String(c.content || "").trim(),
+    }));
+  }
+
+  function destroyVodPlayerRuntime() {
+    document
+      .querySelectorAll(".bw-vod-seek-preview")
+      .forEach((el) => el.remove());
+    if (!vodPlayerRuntime) return;
+    vodPlayerRuntime.aborted = true;
+    if (vodPlayerRuntime.pumpTimer) {
+      clearInterval(vodPlayerRuntime.pumpTimer);
+      vodPlayerRuntime.pumpTimer = null;
+    }
+    if (
+      vodPlayerRuntime.mediaSource &&
+      vodPlayerRuntime.mediaSource.readyState === "open"
+    ) {
+      try {
+        vodPlayerRuntime.mediaSource.endOfStream();
+      } catch (_) {}
+    }
+    if (vodPlayerRuntime.objectUrl) {
+      try {
+        URL.revokeObjectURL(vodPlayerRuntime.objectUrl);
+      } catch (_) {}
+    }
+    if (vodPlayerRuntime.video) {
+      try {
+        vodPlayerRuntime.video.pause();
+        vodPlayerRuntime.video.removeAttribute("src");
+        vodPlayerRuntime.video.load();
+      } catch (_) {}
+    }
+    vodPlayerRuntime = null;
+  }
+
+  function appendBufferAsync(sb, arrayBuffer) {
+    return new Promise((resolve, reject) => {
+      if (!sb) return reject(new Error("SourceBuffer 已销毁"));
+      const onDone = () => {
+        sb.removeEventListener("updateend", onDone);
+        sb.removeEventListener("error", onErr);
+        resolve();
+      };
+      const onErr = (e) => {
+        sb.removeEventListener("updateend", onDone);
+        sb.removeEventListener("error", onErr);
+        reject(e);
+      };
+      sb.addEventListener("updateend", onDone);
+      sb.addEventListener("error", onErr);
+      try {
+        sb.appendBuffer(arrayBuffer);
+      } catch (err) {
+        sb.removeEventListener("updateend", onDone);
+        sb.removeEventListener("error", onErr);
+        reject(err);
+      }
+    });
+  }
+
+  async function fetchRangeWithFallback(urls, startByte, endByte) {
+    const rangeHeader =
+      endByte !== null
+        ? `bytes=${startByte}-${endByte}`
+        : `bytes=${startByte}-`;
+    let lastErr = null;
+    for (const u of urls) {
+      if (!u) continue;
+      try {
+        const res = await gmFetchBuffer(u, { Range: rangeHeader });
+        const totalMatch = res.responseHeaders.match(
+          /content-range:\s*bytes\s+\d+-\d+\/(\d+|\*)/i,
+        );
+        const totalBytes =
+          totalMatch && totalMatch[1] !== "*" ? Number(totalMatch[1]) : 0;
+        return { buffer: res.buffer, totalBytes };
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    throw lastErr || new Error("所有视频分片节点均无法连接");
+  }
+
+  async function startVodDashPlayback(vodTile, vod, resumeTimeSec = 0) {
+    destroyVodPlayerRuntime();
+
+    const videoEl = vodTile.querySelector(".bw-vod-video");
+    const tipEl = vodTile.querySelector(".bw-vod-tip");
+    const subTipEl = tipEl?.querySelector(".bw-tip-box");
+    const qnSel = vodTile.querySelector(".bw-vod-qn");
+    const speedSel = vodTile.querySelector(".bw-vod-speed");
+    const ccSel = vodTile.querySelector(".bw-vod-cc");
+    const subOverlay = vodTile.querySelector(".bw-vod-subtitle");
+    const seekEl = vodTile.querySelector(".bw-vod-seek");
+    const timeLabel = vodTile.querySelector(".bw-vod-time");
+    const playBtn = vodTile.querySelector(".bw-vod-playbtn");
+
+    const runtime = {
+      aborted: false,
+      video: videoEl,
+      mediaSource: null,
+      objectUrl: "",
+      pumpTimer: null,
+      cues: [],
+      subtitlesEnabled: Boolean(state.vodSubtitleEnabled),
+      hasWebAudio: false,
+    };
+    vodPlayerRuntime = runtime;
+
+    if (tipEl && subTipEl) {
+      tipEl.style.display = "flex";
+      subTipEl.textContent = "正在解析主站视频流与 CC 字幕…";
+    }
+
+    try {
+      const streamData = await fetchVodDashAndSubtitles(vod, state.vodQn);
+      if (runtime.aborted) return;
+
+      if (qnSel) {
+        qnSel.innerHTML = streamData.acceptQuality
+          .map(
+            (q) =>
+              `<option value="${q}" ${Number(q) === streamData.currentQn ? "selected" : ""}>${VOD_QN_LABELS[q] || `${q}P`}</option>`,
+          )
+          .join("");
+      }
+
+      const initSpeed = Number(state.vodSpeed || 1.0);
+      if (speedSel) {
+        speedSel.innerHTML = VOD_SPEED_OPTIONS.map(
+          (sp) =>
+            `<option value="${sp}" ${sp === initSpeed ? "selected" : ""}>${sp.toFixed(sp % 1 === 0 ? 1 : 2)}x</option>`,
+        ).join("");
+      }
+      videoEl.playbackRate = initSpeed;
+
+      if (ccSel) {
+        if (streamData.subtitleTracks.length === 0) {
+          ccSel.innerHTML = `<option value="off">无CC字幕</option>`;
+        } else {
+          ccSel.innerHTML = [
+            `<option value="off" ${!runtime.subtitlesEnabled ? "selected" : ""}>关闭字幕</option>`,
+            ...streamData.subtitleTracks.map(
+              (t, idx) =>
+                `<option value="${idx}" ${runtime.subtitlesEnabled && idx === 0 ? "selected" : ""}>${escapeHtml(t.lanDoc)}</option>`,
+            ),
+          ].join("");
+
+          if (runtime.subtitlesEnabled) {
+            fetchSubtitleCueBody(streamData.subtitleTracks[0].url)
+              .then((cues) => {
+                if (!runtime.aborted) runtime.cues = cues;
+              })
+              .catch(() => {});
+          }
+
+          ccSel.onchange = async () => {
+            if (ccSel.value === "off") {
+              runtime.subtitlesEnabled = false;
+              state.vodSubtitleEnabled = false;
+              if (subOverlay) subOverlay.style.display = "none";
+            } else {
+              runtime.subtitlesEnabled = true;
+              state.vodSubtitleEnabled = true;
+              const track = streamData.subtitleTracks[Number(ccSel.value)];
+              if (track) {
+                try {
+                  runtime.cues = await fetchSubtitleCueBody(track.url);
+                } catch (_) {
+                  showToast("字幕加载失败", true);
+                }
+              }
+            }
+            saveState();
+          };
+        }
+      }
+
+      // 【替换起点】以下为“边下边看 + Blob 渐进回退（绕开 MediaSource buffer not sufficient）”逻辑
+      const vUrls = [
+        streamData.videoTrack.url,
+        ...(streamData.videoTrack.backupUrls || []),
+      ].filter(Boolean);
+      const aUrls = streamData.audioTrack
+        ? [
+            streamData.audioTrack.url,
+            ...(streamData.audioTrack.backupUrls || []),
+          ].filter(Boolean)
+        : [];
+
+      const STREAM_CHUNK_SIZE = 8 * 1024 * 1024; // 8MB 分块边下边看
+      let useBlobFallback = false;
+      const blobChunks = [];
+      let blobUrl = "";
+      let blobStarted = false;
+
+      const refreshBlobView = async (forcePlay = false) => {
+        if (runtime.aborted || blobChunks.length === 0) return;
+        const curT = videoEl.currentTime || resumeTimeSec || 0;
+        const wasPaused = videoEl.paused;
+        const mimeType =
+          (streamData.videoTrack.mimeCodec || "video/mp4").split(";")[0] ||
+          "video/mp4";
+
+        const nextUrl = URL.createObjectURL(
+          new Blob(blobChunks, { type: mimeType }),
+        );
+        runtime.objectUrl = nextUrl;
+        videoEl.src = nextUrl;
+
+        await new Promise((resolve) => {
+          const onLoaded = () => {
+            videoEl.removeEventListener("loadedmetadata", onLoaded);
+            resolve();
+          };
+          videoEl.addEventListener("loadedmetadata", onLoaded, { once: true });
+          setTimeout(resolve, 500);
+        });
+
+        if (
+          curT > 0 &&
+          Number.isFinite(curT) &&
+          curT < (videoEl.duration || Infinity)
+        ) {
+          try {
+            videoEl.currentTime = curT;
+          } catch (_) {}
+        }
+        if (blobUrl) {
+          try {
+            URL.revokeObjectURL(blobUrl);
+          } catch (_) {}
+        }
+        blobUrl = nextUrl;
+
+        applyRoomAudioState(VOD_SLOT_ID);
+        if (forcePlay || !blobStarted || !wasPaused) {
+          await videoEl.play().catch(() => {});
+          blobStarted = true;
+        }
+        if (tipEl && !state.vodAudioOnly) {
+          tipEl.style.display = "none";
+        }
+      };
+
+      const ms = new MediaSource();
+      runtime.mediaSource = ms;
+      const msUrl = URL.createObjectURL(ms);
+      runtime.objectUrl = msUrl;
+      videoEl.src = msUrl;
+
+      await new Promise((resolve) => {
+        ms.addEventListener("sourceopen", resolve, { once: true });
+      });
+      if (runtime.aborted) return;
+
+      let vSb = null;
+      let aSb = null;
+      try {
+        vSb = ms.addSourceBuffer(streamData.videoTrack.mimeCodec);
+        aSb = streamData.audioTrack
+          ? ms.addSourceBuffer(streamData.audioTrack.mimeCodec)
+          : null;
+      } catch (_) {
+        useBlobFallback = true;
+      }
+
+      const createTrack = (urls, sb) => ({
+        urls,
+        sb,
+        offset: 0,
+        total: 0,
+        done: false,
+        loading: false,
+        activeIdx: 0,
+      });
+
+      const vTr = createTrack(vUrls, vSb);
+      const aTr = aSb ? createTrack(aUrls, aSb) : null;
+
+      const pullNextChunk = async (tr, isVideo = false) => {
+        if (runtime.aborted || tr.done || tr.loading) return;
+        if (tr.total > 0 && tr.offset >= tr.total) {
+          tr.done = true;
+          return;
+        }
+
+        if (!useBlobFallback && tr.sb && !tr.sb.updating) {
+          const curT = videoEl.currentTime || 0;
+          for (let i = 0; i < tr.sb.buffered.length; i++) {
+            if (
+              curT >= tr.sb.buffered.start(i) - 1 &&
+              curT <= tr.sb.buffered.end(i)
+            ) {
+              if (
+                tr.sb.buffered.end(i) - curT > 30 &&
+                tr.offset > STREAM_CHUNK_SIZE
+              )
+                return;
+              break;
+            }
+          }
+        }
+
+        tr.loading = true;
+        try {
+          const start = tr.offset;
+          const end =
+            tr.total > 0
+              ? Math.min(start + STREAM_CHUNK_SIZE - 1, tr.total - 1)
+              : start + STREAM_CHUNK_SIZE - 1;
+
+          let lastErr = null;
+          for (let i = 0; i < tr.urls.length; i++) {
+            const url = tr.urls[(tr.activeIdx + i) % tr.urls.length];
+            if (!url) continue;
+            try {
+              const res = await gmFetchBuffer(url, {
+                Range: `bytes=${start}-${end}`,
+              });
+              const m = (res.responseHeaders || "").match(
+                /content-range:\s*bytes\s+\d+-\d+\/(\d+|\*)/i,
+              );
+              if (m && m[1] !== "*") tr.total = Number(m[1]);
+
+              const buf = res.buffer;
+              if (!buf || buf.byteLength === 0) {
+                tr.done = true;
+                return;
+              }
+
+              tr.offset += buf.byteLength;
+              tr.activeIdx = (tr.activeIdx + i) % tr.urls.length;
+              if (
+                (tr.total > 0 && tr.offset >= tr.total) ||
+                buf.byteLength < STREAM_CHUNK_SIZE
+              ) {
+                tr.done = true;
+              }
+
+              if (isVideo) {
+                blobChunks.push(buf);
+              }
+
+              if (!useBlobFallback && tr.sb) {
+                try {
+                  while (tr.sb.updating) await sleep(25);
+                  await appendBufferAsync(tr.sb, buf);
+                } catch (sbErr) {
+                  // 一旦遇到 MediaSource buffer not sufficient / QuotaExceeded，切换到 Blob 边下边看
+                  if (
+                    isVideo &&
+                    /buffer|quota|not supported/i.test(
+                      String(sbErr?.message || ""),
+                    )
+                  ) {
+                    useBlobFallback = true;
+                    await refreshBlobView(true);
+                  } else if (!isVideo) {
+                    tr.done = true;
+                  }
+                }
+              } else if (isVideo) {
+                await refreshBlobView(!blobStarted);
+              }
+              return;
+            } catch (err) {
+              lastErr = err;
+              if (String(err?.message || "").includes("416")) {
+                tr.done = true;
+                return;
+              }
+            }
+          }
+          if (tr.offset === 0 && lastErr) throw lastErr;
+        } finally {
+          tr.loading = false;
+        }
+      };
+      Object.assign(runtime, {
+        streamData,
+        vSb,
+        aSb,
+        vTr,
+        aTr,
+        STREAM_CHUNK_SIZE,
+        getUseBlobFallback: () => useBlobFallback,
+        pullNextChunk,
+        refreshBlobView,
+      });
+
+      if (subTipEl) subTipEl.textContent = "正在缓冲首段音视频，准备边下边看…";
+      await Promise.all([
+        pullNextChunk(vTr, true),
+        aTr ? pullNextChunk(aTr, false) : Promise.resolve(),
+      ]);
+      if (runtime.aborted) return;
+
+      if (useBlobFallback) {
+        await refreshBlobView(true);
+      } else {
+        if (resumeTimeSec > 0 && Number.isFinite(resumeTimeSec)) {
+          try {
+            videoEl.currentTime = resumeTimeSec;
+          } catch (_) {}
+        }
+        applyRoomAudioState(VOD_SLOT_ID);
+        await videoEl.play().catch(() => {});
+        if (tipEl && !state.vodAudioOnly) {
+          tipEl.style.display = "none";
+        }
+      }
+
+      runtime.pumpTimer = setInterval(async () => {
+        if (runtime.aborted) return;
+        try {
+          await pullNextChunk(vTr, true);
+          if (aTr && !useBlobFallback) await pullNextChunk(aTr, false);
+          if (vTr.done && (useBlobFallback || !aTr || aTr.done)) {
+            if (
+              !useBlobFallback &&
+              ms.readyState === "open" &&
+              !vSb?.updating &&
+              (!aSb || !aSb.updating)
+            ) {
+              try {
+                ms.endOfStream();
+              } catch (_) {}
+            }
+            clearInterval(runtime.pumpTimer);
+            runtime.pumpTimer = null;
+          }
+        } catch (_) {}
+      }, 450);
+      // 【替换终点】
+
+      videoEl.ontimeupdate = () => {
+        const cur = videoEl.currentTime || 0;
+        const dur =
+          Number.isFinite(videoEl.duration) && videoEl.duration > 0
+            ? videoEl.duration
+            : streamData.duration;
+        if (seekEl && dur > 0 && !seekEl.dataset.dragging) {
+          seekEl.value = String(Math.min(1000, Math.round((cur / dur) * 1000)));
+        }
+        if (timeLabel) {
+          timeLabel.textContent = `${formatDurationSec(cur)} /${formatDurationSec(dur)}`;
+        }
+        if (subOverlay) {
+          if (!runtime.subtitlesEnabled || runtime.cues.length === 0) {
+            subOverlay.style.display = "none";
+          } else {
+            const cue = runtime.cues.find((c) => cur >= c.from && cur <= c.to);
+            if (cue && cue.content) {
+              subOverlay.textContent = cue.content;
+              subOverlay.style.display = "block";
+            } else {
+              subOverlay.style.display = "none";
+            }
+          }
+        }
+      };
+
+      videoEl.onplay = () => {
+        if (playBtn) playBtn.textContent = "⏸";
+      };
+      videoEl.onpause = () => {
+        if (playBtn) playBtn.textContent = "▶";
+      };
+    } catch (err) {
+      if (runtime.aborted) return;
+      if (tipEl && subTipEl) {
+        tipEl.style.display = "flex";
+        subTipEl.innerHTML = `
+        <div>${escapeHtml(err.message || "直连加载失败")}</div>
+        <div style="margin-top:8px;display:flex;gap:6px;justify-content:center;">
+          <button type="button" class="bw-mini-btn" id="bw-vod-retry-dash">重试直连</button>
+          <button type="button" class="bw-mini-btn active" id="bw-vod-fallback-embed">切换官方嵌入播放器</button>
+        </div>
+      `;
+        subTipEl
+          .querySelector("#bw-vod-retry-dash")
+          ?.addEventListener("click", () => {
+            startVodDashPlayback(
+              vodTile,
+              state.activeVod,
+              videoEl.currentTime || 0,
+            );
+          });
+        subTipEl
+          .querySelector("#bw-vod-fallback-embed")
+          ?.addEventListener("click", () => {
+            state.vodUseEmbed = true;
+            saveState();
+            syncGridSlots();
+          });
+      }
+    }
+  }
+
+  function playVodSideBySide(vod, options = {}) {
+    if (!vod || (!vod.bvid && !vod.aid)) return;
+    const prevKey = getVodCacheKey(state.activeVod);
+    const nextVod = {
+      bvid: vod.bvid || "",
+      aid: Number(vod.aid || 0),
+      cid: Number(vod.cid || 0),
+      title: vod.title || vod.bvid || `av${vod.aid}`,
+      author: vod.author || state.activeVod?.author || "",
+      pic: vod.pic || state.activeVod?.pic || "",
+      page: Number(vod.page || 1),
+    };
+    const nextKey = getVodCacheKey(nextVod);
+
+    state.activeVod = nextVod;
+    if (prevKey !== nextKey && !options.keepSectionIdx) {
+      const cached = vodDetailCache.get(nextKey);
+      activeSeasonSectionIdx = cached ? cached.defaultSectionIdx || 0 : 0;
+    }
+
+    saveState();
+    syncGridSlots();
+    if (state.activeTab === "rooms" && state.roomSubTab === "quick") {
+      renderSidebarContent();
+    }
+    ensureActiveVodCollectionLoaded();
+    if (!options.silentToast) {
+      showToast(`已同屏打开主站视频：${state.activeVod.title}`);
+    }
+  }
+
+  function closeVodSideBySide() {
+    destroyVodPlayerRuntime();
+    state.activeVod = null;
+    state.vodAudioOnly = false;
+    activeSeasonSectionIdx = 0;
+    if (state.mainRoomId === VOD_SLOT_ID) {
+      state.mainRoomId = state.watchingIds[0] || null;
+    }
+    saveState();
+    syncGridSlots();
+    if (state.activeTab === "rooms" && state.roomSubTab === "quick") {
+      renderSidebarContent();
+    }
+  }
+
+  function createVodTileWrapper(vod) {
+    const wrapper = document.createElement("div");
+    wrapper.className = "bw-tile bw-vod-tile";
+    wrapper.dataset.vodTile = "1";
+
+    const watchUrl = vod.bvid
+      ? `https://www.bilibili.com/video/${encodeURIComponent(vod.bvid)}/`
+      : `https://www.bilibili.com/video/av${Number(vod.aid)}/`;
+
+    if (state.vodUseEmbed) {
+      const params = new URLSearchParams({
+        is_outside: "true",
+        autoplay: "1",
+        muted: "0",
+        p: String(vod.page || 1),
+      });
+      if (vod.bvid) params.set("bvid", vod.bvid);
+      else if (vod.aid) params.set("aid", String(vod.aid));
+      const embedSrc = `https://player.bilibili.com/player.html?${params.toString()}`;
+
+      wrapper.innerHTML = `
+      <iframe
+        class="bw-vod-iframe"
+        src="${escapeHtml(embedSrc)}"
+        scrolling="no"
+        border="0"
+        frameborder="no"
+        framespacing="0"
+        allowfullscreen="true"
+        allow="autoplay; fullscreen; picture-in-picture"
+      ></iframe>
+      <div class="bw-tile-tip bw-vod-tip" style="display:none;"><div class="bw-tip-box"></div></div>
+      <div class="bw-tile-hud">
+        <div class="bw-tile-top">
+          <div class="bw-tile-meta">
+            <button type="button" class="bw-hud-btn bw-btn-vod-main" title="设为主看大屏">★ 主屏</button>
+            <span class="bw-badge-vod">主站视频 · 嵌入</span>
+            <span class="bw-tile-title" title="${escapeHtml(vod.title)}">${escapeHtml(vod.title)}</span>
+          </div>
+          <div class="bw-tile-actions">
+            <button type="button" class="bw-hud-btn bw-btn-vod-mode" title="切回原生播放器（支持自定义倍速/CC字幕）">原生</button>
+            <button type="button" class="bw-hud-btn bw-btn-vod-audio" title="切换纯音频/画面">纯音频</button>
+            <a class="bw-hud-btn bw-vod-link" href="${escapeHtml(watchUrl)}" target="_blank" rel="noopener">主站 ↗</a>
+            <button type="button" class="bw-hud-btn danger bw-btn-vod-close" title="关闭视频同屏">✕</button>
+          </div>
+        </div>
+      </div>
+    `;
+    } else {
+      wrapper.innerHTML = `
+      <video class="bw-vod-video" playsinline autoplay></video>
+      <div class="bw-vod-subtitle" style="display:none;"></div>
+      <div class="bw-tile-tip bw-vod-tip" style="display:none;"><div class="bw-tip-box"></div></div>
+      <div class="bw-tile-hud">
+        <div class="bw-tile-top">
+          <div class="bw-tile-meta">
+            <button type="button" class="bw-hud-btn bw-btn-vod-main" title="设为主看大屏">★ 主屏</button>
+            <span class="bw-badge-vod">主站视频</span>
+            <span class="bw-tile-title" title="${escapeHtml(vod.title)}">${escapeHtml(vod.title)}</span>
+            <span class="bw-tile-up">${escapeHtml(vod.author)}</span>
+          </div>
+          <div class="bw-tile-actions">
+            <select class="bw-hud-select bw-vod-qn" title="切换视频画质"></select>
+            <select class="bw-hud-select bw-vod-speed" title="播放倍速"></select>
+            <select class="bw-hud-select bw-vod-cc" title="CC字幕开关与语言"></select>
+            <button type="button" class="bw-hud-btn bw-btn-vod-audio" title="切换纯音频/画面">纯音频</button>
+            <button type="button" class="bw-hud-btn bw-btn-vod-mode" title="切换官方嵌入播放器">嵌入</button>
+            <a class="bw-hud-btn bw-vod-link" href="${escapeHtml(watchUrl)}" target="_blank" rel="noopener">主站 ↗</a>
+            <button type="button" class="bw-hud-btn danger bw-btn-vod-close" title="关闭视频同屏">✕</button>
+          </div>
+        </div>
+        <div class="bw-vod-bottom">
+          <button type="button" class="bw-hud-btn bw-vod-playbtn" title="播放/暂停">⏸</button>
+          <input type="range" class="bw-vod-seek" min="0" max="1000" value="0" />
+          <span class="bw-vod-time">0:00 / 0:00</span>
+          <button type="button" class="bw-hud-btn bw-vod-mutebtn" title="静音/取消静音">🔊</button>
+        </div>
+      </div>
+    `;
+
+      const videoEl = wrapper.querySelector(".bw-vod-video");
+      const qnSel = wrapper.querySelector(".bw-vod-qn");
+      const speedSel = wrapper.querySelector(".bw-vod-speed");
+      const playBtn = wrapper.querySelector(".bw-vod-playbtn");
+      const seekEl = wrapper.querySelector(".bw-vod-seek");
+      const muteBtn = wrapper.querySelector(".bw-vod-mutebtn");
+
+      videoEl.addEventListener("click", () => {
+        if (videoEl.paused) videoEl.play().catch(() => {});
+        else videoEl.pause();
+      });
+
+      playBtn?.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (videoEl.paused) videoEl.play().catch(() => {});
+        else videoEl.pause();
+      });
+
+      qnSel?.addEventListener("change", (e) => {
+        e.stopPropagation();
+        state.vodQn = Number(qnSel.value);
+        saveState();
+        const curPos = videoEl.currentTime || 0;
+        startVodDashPlayback(wrapper, state.activeVod, curPos);
+      });
+
+      speedSel?.addEventListener("change", (e) => {
+        e.stopPropagation();
+        const sp = Number(speedSel.value || 1.0);
+        state.vodSpeed = sp;
+        videoEl.playbackRate = sp;
+        saveState();
+      });
+
+      seekEl?.addEventListener("pointerdown", (e) => {
+        e.stopPropagation();
+        seekEl.dataset.dragging = "1";
+      });
+
+      seekEl?.addEventListener("change", async (e) => {
+        e.stopPropagation();
+        delete seekEl.dataset.dragging;
+        const rt = vodPlayerRuntime;
+        const curStreamData = rt?.streamData;
+        const dur =
+          Number.isFinite(videoEl.duration) && videoEl.duration > 0
+            ? videoEl.duration
+            : curStreamData?.duration || 0;
+        if (!rt || rt.aborted || !Number.isFinite(dur) || dur <= 0) return;
+
+        const targetTime = (Number(seekEl.value) / 1000) * dur;
+        const ratio = Math.max(0, Math.min(0.99, targetTime / dur));
+        const isBlobMode =
+          typeof rt.getUseBlobFallback === "function"
+            ? rt.getUseBlobFallback()
+            : false;
+        const chunkSize = rt.STREAM_CHUNK_SIZE || 8 * 1024 * 1024;
+        const vTrack = rt.vTr;
+        const aTrack = rt.aTr;
+
+        const curTipEl =
+          videoEl.parentElement?.querySelector(".bw-vod-tip") || null;
+        const curSubTipEl = curTipEl?.querySelector(".bw-tip-box") || null;
+
+        if (curTipEl && curSubTipEl && !state.vodAudioOnly) {
+          curTipEl.style.display = "flex";
+          curSubTipEl.textContent = `正在跳转到 ${formatDurationSec(targetTime)}…`;
+        }
+
+        try {
+          if (!isBlobMode && vTrack && vTrack.total > 0) {
+            const alignedOffset =
+              Math.floor((vTrack.total * ratio) / chunkSize) * chunkSize;
+            if (alignedOffset > vTrack.offset || !rt.vSb?.buffered.length) {
+              vTrack.offset = alignedOffset;
+              vTrack.done = false;
+            }
+            if (aTrack && aTrack.total > 0) {
+              const aAligned =
+                Math.floor((aTrack.total * ratio) / chunkSize) * chunkSize;
+              if (aAligned > aTrack.offset || !rt.aSb?.buffered.length) {
+                aTrack.offset = aAligned;
+                aTrack.done = false;
+              }
+            }
+            await Promise.all([
+              rt.pullNextChunk(vTrack, true),
+              aTrack ? rt.pullNextChunk(aTrack, false) : Promise.resolve(),
+            ]);
+          } else if (isBlobMode && vTrack && vTrack.total > 0) {
+            const targetByte = Math.floor(vTrack.total * ratio);
+            while (
+              !rt.aborted &&
+              !vTrack.done &&
+              vTrack.offset < targetByte + chunkSize
+            ) {
+              await rt.pullNextChunk(vTrack, true);
+            }
+            if (typeof rt.refreshBlobView === "function") {
+              await rt.refreshBlobView(true);
+            }
+          }
+
+          if (!rt.aborted) {
+            videoEl.currentTime = targetTime;
+            await videoEl.play().catch(() => {});
+          }
+        } catch (_) {
+        } finally {
+          if (curTipEl && !state.vodAudioOnly) {
+            curTipEl.style.display = "none";
+          }
+        }
+      });
+
+      muteBtn?.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const pref = getAudioPref(VOD_SLOT_ID);
+        pref.muted = !pref.muted;
+        saveState();
+        applyRoomAudioState(VOD_SLOT_ID);
+        muteBtn.textContent = pref.muted ? "🔇" : "🔊";
+      });
+
+      if (seekEl && videoEl) {
+        document.getElementById("bw-vod-seek-preview-box")?.remove();
+        const seekPreviewBox = document.createElement("div");
+        seekPreviewBox.id = "bw-vod-seek-preview-box";
+        seekPreviewBox.style.cssText =
+          "position:fixed;transform:translate(-50%,-100%);padding:3px 8px;border-radius:4px;background:#11151f;border:1px solid #4ea8de;color:#fff;font-size:12px;font-weight:700;pointer-events:none;display:none;z-index:2147483647;";
+        document.body.appendChild(seekPreviewBox);
+
+        window.addEventListener(
+          "mousemove",
+          (e) => {
+            if (!seekEl.isConnected) {
+              seekPreviewBox.style.display = "none";
+              return;
+            }
+            const r = seekEl.getBoundingClientRect();
+            if (
+              e.clientX >= r.left - 4 &&
+              e.clientX <= r.right + 4 &&
+              e.clientY >= r.top - 16 &&
+              e.clientY <= r.bottom + 12
+            ) {
+              const dur =
+                Number.isFinite(videoEl.duration) && videoEl.duration > 0
+                  ? videoEl.duration
+                  : 0;
+              const ratio = Math.max(
+                0,
+                Math.min(1, (e.clientX - r.left) / r.width),
+              );
+              const sec = Math.floor(ratio * dur);
+              const mm = Math.floor(sec / 60);
+              const ss = String(sec % 60).padStart(2, "0");
+              seekPreviewBox.textContent = `${mm}:${ss}`;
+              seekPreviewBox.style.left = `${Math.max(r.left + 24, Math.min(r.right - 24, e.clientX))}px`;
+              seekPreviewBox.style.top = `${r.top - 8}px`;
+              seekPreviewBox.style.display = "block";
+            } else {
+              seekPreviewBox.style.display = "none";
+            }
+          },
+          { passive: true },
+        );
+      }
+
+      startVodDashPlayback(wrapper, vod, 0);
+    }
+
+    wrapper
+      .querySelector(".bw-btn-vod-main")
+      ?.addEventListener("click", (e) => {
+        e.stopPropagation();
+        setMainSlot(VOD_SLOT_ID, true);
+      });
+
+    wrapper
+      .querySelector(".bw-btn-vod-audio")
+      ?.addEventListener("click", (e) => {
+        e.stopPropagation();
+        toggleVodAudioOnly();
+      });
+
+    wrapper
+      .querySelector(".bw-btn-vod-mode")
+      ?.addEventListener("click", (e) => {
+        e.stopPropagation();
+        destroyVodPlayerRuntime();
+        state.vodUseEmbed = !state.vodUseEmbed;
+        saveState();
+        syncGridSlots();
+      });
+
+    wrapper
+      .querySelector(".bw-btn-vod-close")
+      ?.addEventListener("click", (e) => {
+        e.stopPropagation();
+        closeVodSideBySide();
+      });
+
+    return wrapper;
+  }
+
+  function updateVodTileVisual(vodTile) {
+    if (!vodTile || !state.activeVod) return;
+    const ao = Boolean(state.vodAudioOnly);
+    const btnAudio = vodTile.querySelector(".bw-btn-vod-audio");
+    if (btnAudio) {
+      btnAudio.classList.toggle("active", ao);
+      btnAudio.textContent = ao ? "恢复画面" : "纯音频";
+    }
+    const tipEl = vodTile.querySelector(".bw-vod-tip");
+    const subEl = tipEl?.querySelector(".bw-tip-box");
+    if (tipEl && subEl) {
+      if (ao) {
+        tipEl.style.display = "flex";
+        subEl.textContent = `🎧 纯音频后台播放中 · ${state.activeVod.title}`;
+      } else if (
+        !vodPlayerRuntime ||
+        vodPlayerRuntime.video?.readyState >= 2 ||
+        state.vodUseEmbed
+      ) {
+        tipEl.style.display = "none";
+      }
+    }
+  }
+
+  // ==================== B站直播接口封装 ====================
+
+  async function resolveRealRoomId(roomId) {
+    const rid = Number(roomId);
+    if (!rid) return rid;
+    if (realRoomIdCache.has(rid)) return realRoomIdCache.get(rid);
+
+    try {
+      const json = await safeFetchJson(
+        `https://api.bilibili.com/room/v1/Room/room_init?id=${rid}`,
+      );
+      const realId = Number(json.data?.room_id || rid);
+      realRoomIdCache.set(rid, realId);
+      realRoomIdCache.set(realId, realId);
+      return realId;
+    } catch (_) {
+      return rid;
+    }
+  }
+
+  async function fetchRoomInfo(roomId) {
+    const json = await safeFetchJson(
+      `https://api.live.bilibili.com/xlive/web-room/v1/index/getInfoByRoom?room_id=${roomId}`,
+    );
+    if (json.code !== 0 || !json.data)
+      throw new Error(json.message || "获取直播间信息失败");
+
+    const r = json.data.room_info || {};
+    const a = json.data.anchor_info?.base_info || {};
+    const realId = Number(r.room_id || roomId);
+    realRoomIdCache.set(Number(roomId), realId);
+    realRoomIdCache.set(realId, realId);
+    if (r.short_id) realRoomIdCache.set(Number(r.short_id), realId);
+
+    return {
+      room_id: realId,
+      short_id: Number(r.short_id || 0),
+      uid: Number(r.uid || 0),
+      uname: a.uname || `主播_${realId}`,
+      face: a.face || "",
+      title: r.title || `直播间 ${realId}`,
+      area_name: r.area_name || "",
+      live_status: Number(r.live_status || 0),
+      online: Number(r.online || 0),
+      cover: r.cover || r.keyframe || "",
+      notify: true,
+      autoWatch: false,
+    };
+  }
+
+  function getRoomDisplayName(roomId) {
+    const rid = Number(roomId);
+    const saved = state.savedRooms.find(
+      (r) => Number(r.room_id) === rid || Number(r.short_id) === rid,
+    );
+    if (saved && saved.uname && !/^主播_\d+$/.test(saved.uname)) {
+      return saved.uname;
+    }
+    if (!roomInfoFetchPending.has(rid)) {
+      roomInfoFetchPending.add(rid);
+      fetchRoomInfo(rid)
+        .then((info) => {
+          roomInfoFetchPending.delete(rid);
+          if (!info || !info.uname || /^主播_\d+$/.test(info.uname)) return;
+          const idx = state.savedRooms.findIndex(
+            (r) =>
+              Number(r.room_id) === info.room_id || Number(r.short_id) === rid,
+          );
+          if (idx >= 0) {
+            state.savedRooms[idx] = Object.assign(
+              {},
+              state.savedRooms[idx],
+              info,
+            );
+          } else {
+            state.savedRooms.push(info);
+          }
+          state.savedRooms = normalizeSavedRooms(state.savedRooms);
+          saveState();
+          renderDanmakuHeaderOnly();
+          if (
+            state.activeTab === "mixer" ||
+            (state.activeTab === "rooms" && state.roomSubTab === "quick")
+          ) {
+            renderSidebarContent();
+          }
+        })
+        .catch(() => {
+          roomInfoFetchPending.delete(rid);
+        });
+    }
+    return saved?.uname || `直播间 ${rid}`;
+  }
+
+  async function fetchFollowingLive(force = false) {
+    if (
+      !force &&
+      followingCache.length > 0 &&
+      Date.now() - followingCacheTs < 25000
+    ) {
+      return followingCache;
+    }
+
+    const url =
+      "https://api.live.bilibili.com/xlive/web-ucenter/user/following?page=1&page_size=50&ignoreRecord=1&hit_ab=true";
+    const json = await safeFetchJson(url);
+    if (json.code !== 0) {
+      throw new Error(json.message || "获取关注列表失败，请确认已登录 B站");
+    }
+
+    const rawItems = Array.isArray(json.data?.list)
+      ? json.data.list
+      : Array.isArray(json.data?.rooms)
+        ? json.data.rooms
+        : [];
+
+    const list = rawItems
+      .filter(
+        (item) =>
+          item.live_status === undefined || Number(item.live_status) === 1,
+      )
+      .map((item) => {
+        const rid = Number(item.roomid || item.room_id);
+        if (rid) realRoomIdCache.set(rid, rid);
+        return {
+          room_id: rid,
+          uid: Number(item.uid || 0),
+          uname: item.uname || "",
+          face: item.face || "",
+          title: item.title || "",
+          area_name: item.area_name || "",
+          live_status: 1,
+          online: Number(item.online || 0),
+        };
+      })
+      .filter((x) => Boolean(x.room_id));
+
+    followingCache = list;
+    followingCacheTs = Date.now();
+    return list;
+  }
+
+  async function fetchBatchRoomsStatus(roomIds) {
+    const uniqueIds = [...new Set(roomIds.map(Number).filter(Boolean))];
+    const resultMap = new Map();
+    if (uniqueIds.length === 0) return resultMap;
+
+    for (let i = 0; i < uniqueIds.length; i += 30) {
+      const chunk = uniqueIds.slice(i, i + 30);
+      const qs = chunk.map((id) => `room_ids=${id}`).join("&");
+      try {
+        const json = await safeFetchJson(
+          `https://api.live.bilibili.com/xlive/web-room/v1/index/getRoomBaseInfo?req_biz=web_room_componet&${qs}`,
+        );
+        const byRoom = json.data?.by_room_ids || {};
+        for (const key of Object.keys(byRoom)) {
+          const info = byRoom[key];
+          const rid = Number(info.room_id || key);
+          resultMap.set(rid, {
+            room_id: rid,
+            uid: Number(info.uid || 0),
+            uname: info.uname || "",
+            title: info.title || "",
+            area_name: info.area_name || "",
+            cover: info.cover || "",
+            live_status: Number(info.live_status || 0),
+          });
+        }
+      } catch (_) {}
+    }
+    return resultMap;
+  }
+
+  // ==================== 开播提醒引擎 ====================
+
+  function playLiveAlertChime() {
+    if (!state.notifySound) return;
+    try {
+      const ctx = ensureAudioContext();
+      const now = ctx.currentTime;
+      const notes = [1046.5, 1318.5];
+      notes.forEach((freq, idx) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = "sine";
+        osc.frequency.setValueAtTime(freq, now + idx * 0.14);
+        gain.gain.setValueAtTime(0.001, now + idx * 0.14);
+        gain.gain.exponentialRampToValueAtTime(0.08, now + idx * 0.14 + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.0001, now + idx * 0.14 + 0.28);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(now + idx * 0.14);
+        osc.stop(now + idx * 0.14 + 0.3);
+      });
+    } catch (_) {}
+  }
+
+  async function requestDesktopNotifyPermission() {
+    if (!("Notification" in window)) {
+      showToast("当前浏览器不支持系统桌面通知", true);
+      return false;
+    }
+    if (Notification.permission === "granted") return true;
+    if (Notification.permission === "denied") {
+      showToast("浏览器已拦截通知权限，请在地址栏左侧允许通知", true);
+      return false;
+    }
+    const perm = await Notification.requestPermission();
+    return perm === "granted";
+  }
+
+  function showInAppLiveBanner(alertObj) {
+    let stack = document.getElementById("bw-alert-stack");
+    if (!stack) {
+      stack = document.createElement("div");
+      stack.id = "bw-alert-stack";
+      document.body.appendChild(stack);
+    }
+    stack.classList.toggle("dock-left-side", state.sidebarDock === "right");
+
+    const card = document.createElement("div");
+    card.className = "bw-live-alert-card";
+    card.innerHTML = `
+      <img class="bw-alert-avatar" src="${formatAvatarUrl(alertObj.face)}" alt="" />
+      <div class="bw-alert-body">
+        <div class="bw-alert-top">
+          <span class="bw-badge-live">刚刚开播</span>
+          <span class="bw-alert-name">${escapeHtml(alertObj.uname)}</span>
+          <span class="bw-alert-time">${formatTimeShort(alertObj.ts)}</span>
+        </div>
+        <div class="bw-alert-title" title="${escapeHtml(alertObj.title)}">${escapeHtml(alertObj.title || "正在直播")}</div>
+        <div class="bw-alert-btns">
+          <button type="button" class="bw-mini-btn active" data-alert-watch>立即观看</button>
+          <button type="button" class="bw-mini-btn" data-alert-main>★ 主屏打开</button>
+          <button type="button" class="bw-mini-btn" data-alert-dismiss>关闭</button>
+        </div>
+      </div>
+    `;
+
+    const closeCard = () => {
+      card.classList.add("hiding");
+      setTimeout(() => card.remove(), 200);
+    };
+
+    card.querySelector("[data-alert-watch]").addEventListener("click", () => {
+      alertObj.read = true;
+      updateUnreadAlertBadge();
+      addWatchingRoom(alertObj.room_id);
+      closeCard();
+    });
+
+    card.querySelector("[data-alert-main]").addEventListener("click", () => {
+      alertObj.read = true;
+      updateUnreadAlertBadge();
+      setMainRoom(alertObj.room_id, true);
+      closeCard();
+    });
+
+    card.querySelector("[data-alert-dismiss]").addEventListener("click", () => {
+      alertObj.read = true;
+      updateUnreadAlertBadge();
+      closeCard();
+    });
+
+    stack.appendChild(card);
+    while (stack.children.length > 4) {
+      stack.firstElementChild.remove();
+    }
+
+    let timer = setTimeout(closeCard, 12000);
+    card.addEventListener("mouseenter", () => clearTimeout(timer));
+    card.addEventListener("mouseleave", () => {
+      timer = setTimeout(closeCard, 5000);
+    });
+  }
+
+  function triggerLiveStartAlert(roomObj, isTest = false) {
+    const rid = Number(roomObj.room_id);
+    const alertObj = {
+      id: `${Date.now()}_${rid}`,
+      room_id: rid,
+      uid: Number(roomObj.uid || 0),
+      uname: roomObj.uname || `主播 ${rid}`,
+      face: roomObj.face || "",
+      title: roomObj.title || "开播啦！",
+      area_name: roomObj.area_name || "",
+      ts: Date.now(),
+      read: false,
+    };
+
+    if (!isTest) {
+      liveAlertLogs.unshift(alertObj);
+      if (liveAlertLogs.length > 50) liveAlertLogs.pop();
+      updateUnreadAlertBadge();
+    }
+
+    playLiveAlertChime();
+    showInAppLiveBanner(alertObj);
+
+    if (
+      state.notifyDesktop &&
+      "Notification" in window &&
+      Notification.permission === "granted"
+    ) {
+      try {
+        const n = new Notification(`🔴 ${alertObj.uname} 开播了！`, {
+          body: alertObj.title || "点击立即加入多画面导播台",
+          icon: formatAvatarUrl(alertObj.face, 128),
+          tag: `bwatch_live_${rid}`,
+        });
+        n.onclick = () => {
+          window.focus();
+          alertObj.read = true;
+          updateUnreadAlertBadge();
+          addWatchingRoom(rid);
+          n.close();
+        };
+      } catch (_) {}
+    }
+
+    const saved = state.savedRooms.find((r) => Number(r.room_id) === rid);
+    if (
+      !isTest &&
+      saved &&
+      saved.autoWatch &&
+      !state.watchingIds.includes(rid)
+    ) {
+      addWatchingRoom(rid);
+      showToast(`已自动将 ${alertObj.uname} 加入导播画面`);
+    }
+
+    if (state.activeTab === "rooms") renderSidebarContent();
+  }
+
+  function updateUnreadAlertBadge() {
+    const unread = liveAlertLogs.filter((x) => !x.read).length;
+    const badge = document.getElementById("bw-nav-alert-badge");
+    if (badge) {
+      badge.style.display = unread > 0 ? "inline-block" : "none";
+      badge.textContent = unread > 9 ? "9+" : String(unread);
+    }
+  }
+
+  async function checkLiveStatusChanges(isBaseline = false) {
+    if (!state.notifyEnabled && !isBaseline) return;
+    if (document.hidden && !state.notifyDesktop && !isBaseline) return;
+
+    const savedIds = state.savedRooms.map((r) => Number(r.room_id));
+    const statusMap = await fetchBatchRoomsStatus(savedIds);
+    let savedDirty = false;
+
+    for (const saved of state.savedRooms) {
+      const rid = Number(saved.room_id);
+      const fresh = statusMap.get(rid);
+      if (!fresh) continue;
+
+      const prevStatus = lastLiveStatusMap.get(rid);
+      const currStatus = fresh.live_status;
+
+      if (
+        saved.live_status !== currStatus ||
+        (fresh.title && saved.title !== fresh.title)
+      ) {
+        saved.live_status = currStatus;
+        if (fresh.title) saved.title = fresh.title;
+        if (fresh.area_name) saved.area_name = fresh.area_name;
+        if (fresh.uname) saved.uname = fresh.uname;
+        savedDirty = true;
+      }
+
+      lastLiveStatusMap.set(rid, currStatus);
+
+      if (
+        !isBaseline &&
+        liveBaselineReady &&
+        state.notifyEnabled &&
+        saved.notify
+      ) {
+        if (prevStatus !== undefined && prevStatus !== 1 && currStatus === 1) {
+          triggerLiveStartAlert(saved);
+        }
+      }
+    }
+
+    if (state.notifyAllFollowing) {
+      try {
+        const liveFollowings = await fetchFollowingLive(true);
+        const liveSet = new Set(liveFollowings.map((x) => Number(x.room_id)));
+
+        for (const item of liveFollowings) {
+          const rid = Number(item.room_id);
+          const prevStatus = lastLiveStatusMap.get(rid);
+          lastLiveStatusMap.set(rid, 1);
+
+          if (!isBaseline && liveBaselineReady && state.notifyEnabled) {
+            const alreadyHandledBySaved = state.savedRooms.some(
+              (s) => Number(s.room_id) === rid,
+            );
+            if (!alreadyHandledBySaved && prevStatus !== 1) {
+              triggerLiveStartAlert(item);
+            }
+          }
+        }
+
+        for (const [rid, st] of lastLiveStatusMap.entries()) {
+          if (st === 1 && !liveSet.has(rid) && !statusMap.has(rid)) {
+            lastLiveStatusMap.set(rid, 0);
+          }
+        }
+      } catch (_) {}
+    }
+
+    if (savedDirty) {
+      saveState();
+      if (state.activeTab === "rooms" && state.roomSubTab === "saved") {
+        renderSidebarContent();
+      }
+    }
+
+    if (isBaseline) {
+      liveBaselineReady = true;
+    }
+  }
+
+  function startLiveMonitorLoop() {
+    if (liveMonitorTimer) clearInterval(liveMonitorTimer);
+    setTimeout(() => checkLiveStatusChanges(true), 3500);
+    const intervalMs =
+      Math.max(15, Number(state.notifyIntervalSec || 30)) * 1000;
+    liveMonitorTimer = setInterval(
+      () => checkLiveStatusChanges(false),
+      intervalMs,
+    );
+  }
+
+  // ==================== 直播流获取、粉丝牌、房间表情与发送 ====================
+
+  async function fetchPlayStream(roomId, targetQn) {
+    const realId = await resolveRealRoomId(roomId);
+    const qn = Number(targetQn || state.defaultQn || 10000);
+
+    const baseParams = {
+      room_id: realId,
+      protocol: "0,1",
+      format: "0,1,2",
+      codec: "0,1",
+      qn,
+      platform: "web",
+      ptype: 8,
+    };
+
+    let json = null;
+    try {
+      const qsFull = await encWbi(
+        Object.assign({}, baseParams, { dolby: 5, panorama: 1 }),
+      );
+      json = await safeFetchJson(
+        `https://api.live.bilibili.com/xlive/web-room/v2/index/getRoomPlayInfo?${qsFull}`,
+      );
+    } catch (_) {
+      const qsBasic = await encWbi(baseParams);
+      json = await safeFetchJson(
+        `https://api.live.bilibili.com/xlive/web-room/v2/index/getRoomPlayInfo?${qsBasic}`,
+      );
+    }
+
+    if (json.code !== 0 || !json.data)
+      throw new Error(json.message || "获取流地址失败");
+
+    const playurl = json.data.playurl_info?.playurl;
+    if (
+      !playurl ||
+      !Array.isArray(playurl.stream) ||
+      playurl.stream.length === 0
+    ) {
+      throw new Error("当前直播间未开播或无可用流");
+    }
+
+    const candidates = [];
+    for (const st of playurl.stream) {
+      const proto = st.protocol_name;
+      for (const fmt of st.format || []) {
+        const fmtName = fmt.format_name;
+        for (const cdc of fmt.codec || []) {
+          const baseUrl = cdc.base_url;
+          let urlInfos = [...(cdc.url_info || [])];
+          if (state.avoidMcdn) {
+            urlInfos.sort((a, b) => {
+              const aMcdn = /mcdn|szbdyd|p2p/i.test(a.host) ? 1 : 0;
+              const bMcdn = /mcdn|szbdyd|p2p/i.test(b.host) ? 1 : 0;
+              return aMcdn - bMcdn;
+            });
+          }
+          const lines = urlInfos.map((u, idx) => ({
+            label: formatHostLabel(u.host, idx),
+            url: `${u.host}${baseUrl}${u.extra || ""}`,
+          }));
+          if (lines.length > 0) {
+            let priority = 10;
+            if (proto === "http_stream" && fmtName === "flv") priority = 1;
+            else if (proto === "http_stream" && fmtName === "fmp4")
+              priority = 2;
+            else if (proto === "http_hls" && fmtName === "fmp4") priority = 3;
+            else if (proto === "http_hls" && fmtName === "ts") priority = 4;
+
+            candidates.push({
+              priority,
+              proto,
+              fmtName,
+              codecName: cdc.codec_name,
+              currentQn: Number(cdc.current_qn || qn),
+              acceptQn: cdc.accept_qn || [10000, 400, 250, 150],
+              lines,
+            });
+          }
+        }
+      }
+    }
+
+    candidates.sort((a, b) => a.priority - b.priority);
+    if (candidates.length === 0) throw new Error("未解析到有效播放线路");
+    return candidates[0];
+  }
+
+  async function fetchMyMedals(force = false) {
+    if (!force && medalsState.loaded && Date.now() - medalsState.ts < 60000)
+      return medalsState;
+    if (medalsState.loading) return medalsState;
+    medalsState.loading = true;
+
+    try {
+      const collected = [];
+      const seenIds = new Set();
+      let worn = null;
+
+      for (let page = 1; page <= 3; page++) {
+        const json = await safeFetchJson(
+          `https://api.live.bilibili.com/xlive/app-ucenter/v1/fansMedal/panel?page=${page}&page_size=50`,
+        );
+        if (json.code !== 0) {
+          if (page === 1) throw new Error(json.message || "获取粉丝勋章失败");
+          break;
+        }
+        const d = json.data || {};
+        const rawList = [
+          ...(Array.isArray(d.special_list) ? d.special_list : []),
+          ...(Array.isArray(d.list) ? d.list : []),
+          ...(Array.isArray(d.items) ? d.items : []),
+        ];
+
+        for (const entry of rawList) {
+          const m = entry.medal || entry;
+          const anchor = entry.anchor_info || {};
+          const medalId = Number(m.medal_id || 0);
+          if (!medalId || seenIds.has(medalId)) continue;
+          seenIds.add(medalId);
+
+          const item = {
+            medal_id: medalId,
+            medal_name: m.medal_name || "",
+            level: Number(m.level || 1),
+            target_id: Number(m.target_id || anchor.uid || 0),
+            target_name:
+              anchor.nick_name || anchor.uname || m.target_name || "",
+            wearing_status: Number(m.wearing_status || 0),
+          };
+          if (item.wearing_status === 1) worn = item;
+          collected.push(item);
+        }
+
+        const totalPage = Number(d.page_info?.total_page || 1);
+        if (page >= totalPage || rawList.length === 0) break;
+      }
+
+      medalsState.items = collected;
+      medalsState.wornMedal = worn;
+      medalsState.loaded = true;
+      medalsState.ts = Date.now();
+    } finally {
+      medalsState.loading = false;
+    }
+    return medalsState;
+  }
+
+  async function wearOrTakeOffMedal(medalId, wear = true) {
+    const csrf = getCookie("bili_jct");
+    if (!csrf) throw new Error("未检测到登录态（bili_jct）");
+    const url = wear
+      ? "https://api.live.bilibili.com/xlive/web-room/v1/fansMedal/wear"
+      : "https://api.live.bilibili.com/xlive/web-room/v1/fansMedal/take_off";
+
+    const body = new URLSearchParams({ csrf, csrf_token: csrf });
+    if (wear) body.set("medal_id", String(medalId));
+
+    const json = await safeFetchJson(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+      },
+      body: body.toString(),
+    });
+    if (json.code !== 0) throw new Error(json.message || "勋章操作失败");
+    await fetchMyMedals(true);
+  }
+
+  async function fetchRoomEmoticons(roomId) {
+    const realId = await resolveRealRoomId(roomId);
+    const cached = emoticonsCache.get(realId);
+    if (cached && Date.now() - cached.ts < 10 * 60 * 1000) return cached.pkgs;
+
+    const json = await safeFetchJson(
+      `https://api.live.bilibili.com/xlive/web-ucenter/v2/emoticon/GetEmoticons?platform=pc&room_id=${realId}`,
+    );
+    if (json.code !== 0) throw new Error(json.message || "获取表情失败");
+
+    const rawPkgs = json.data?.data || [];
+    const pkgs = rawPkgs
+      .filter((p) => Array.isArray(p.emoticons) && p.emoticons.length > 0)
+      .map((p) => ({
+        pkg_id: Number(p.pkg_id),
+        pkg_name: p.pkg_name || "表情包",
+        pkg_type: Number(p.pkg_type || 0),
+        emoticons: p.emoticons.map((e) => ({
+          emoji: e.emoji || "",
+          descript: e.descript || e.emoji || "",
+          url: e.url || "",
+          emoticon_unique: e.emoticon_unique || "",
+          perm: Number(e.perm ?? 1),
+        })),
+      }));
+
+    emoticonsCache.set(realId, { ts: Date.now(), pkgs });
+    return pkgs;
+  }
+
+  async function sendLiveDanmaku(roomId, msg, options = {}) {
+    const realId = await resolveRealRoomId(roomId);
+    const csrf = getCookie("bili_jct");
+    if (!csrf) throw new Error("请先在 B站 登录后再发送弹幕");
+
+    const body = new URLSearchParams({
+      bubble: "0",
+      msg: String(msg),
+      color: "16777215",
+      mode: "1",
+      fontsize: "25",
+      rnd: String(Math.floor(Date.now() / 1000)),
+      roomid: String(realId),
+      csrf,
+      csrf_token: csrf,
+    });
+
+    if (options.dmType === 1) {
+      body.set("dm_type", "1");
+      if (options.emoticonOptions) {
+        body.set("emoticon_options", String(options.emoticonOptions));
+      }
+    }
+
+    const json = await safeFetchJson("https://api.live.bilibili.com/msg/send", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+      },
+      body: body.toString(),
+    });
+    if (json.code !== 0)
+      throw new Error(json.message || json.msg || "发送失败");
+    return true;
+  }
+
+  // ==================== 播放器实例管理（宽松缓冲、断流重连 3 次、下播自动关闭） ====================
+
+  function destroyMediaEngine(instRecord) {
+    if (!instRecord) return;
+    if (instRecord.bufferTimer) {
+      clearTimeout(instRecord.bufferTimer);
+      instRecord.bufferTimer = null;
+    }
+    if (instRecord.player) {
+      try {
+        instRecord.player.pause();
+        instRecord.player.unload();
+        instRecord.player.detachMediaElement();
+        instRecord.player.destroy();
+      } catch (_) {}
+      instRecord.player = null;
+    }
+    if (instRecord.hls) {
+      try {
+        instRecord.hls.destroy();
+      } catch (_) {}
+      instRecord.hls = null;
+    }
+    if (instRecord.video) {
+      try {
+        instRecord.video.pause();
+        instRecord.video.removeAttribute("src");
+        instRecord.video.load();
+      } catch (_) {}
+    }
+  }
+
+  function destroyPlayerInstance(roomId, closeWs = true) {
+    const rid = Number(roomId);
+    const inst = activeInstances.get(rid);
+    if (!inst) return;
+
+    destroyMediaEngine(inst);
+    if (closeWs && inst.ws) {
+      try {
+        clearInterval(inst.wsHeartbeat);
+        inst.ws.close();
+      } catch (_) {}
+      inst.ws = null;
+    }
+    if (inst.wrapper && inst.wrapper.parentNode) {
+      inst.wrapper.parentNode.removeChild(inst.wrapper);
+    }
+    activeInstances.delete(rid);
+  }
+
+  async function handleStreamDisconnectOrError(roomId, reasonText) {
+    const rid = Number(roomId);
+    const instRecord = activeInstances.get(rid);
+    if (!instRecord || instRecord.isHandlingDisconnect) return;
+    instRecord.isHandlingDisconnect = true;
+
+    try {
+      instRecord.reconnectAttempts =
+        Number(instRecord.reconnectAttempts || 0) + 1;
+      const attempt = instRecord.reconnectAttempts;
+
+      if (attempt <= 3) {
+        if (instRecord.tipEl && instRecord.subEl) {
+          instRecord.tipEl.style.display = "flex";
+          instRecord.subEl.textContent = `${reasonText}，正在自动重连 (${attempt}/3)…`;
+        }
+        await sleep(1500 * attempt);
+        if (!activeInstances.has(rid)) return;
+        instRecord.isHandlingDisconnect = false;
+        await loadStreamIntoInstance(rid, true, 0);
+        return;
+      }
+
+      if (instRecord.tipEl && instRecord.subEl) {
+        instRecord.tipEl.style.display = "flex";
+        instRecord.subEl.textContent =
+          "重连 3 次未恢复，正在检查主播是否已下播…";
+      }
+
+      let isOffline = false;
+      try {
+        const info = await fetchRoomInfo(rid);
+        isOffline = Number(info.live_status) !== 1;
+      } catch (_) {
+        isOffline = true;
+      }
+
+      if (isOffline && activeInstances.has(rid)) {
+        const name = getRoomDisplayName(rid);
+        showToast(`主播 ${name} 已下播，已自动关闭直播间`);
+        removeWatchingRoom(rid);
+        return;
+      }
+
+      instRecord.reconnectAttempts = 0;
+      instRecord.isHandlingDisconnect = false;
+      if (instRecord.tipEl && instRecord.subEl) {
+        instRecord.tipEl.style.display = "flex";
+        instRecord.subEl.textContent = `${reasonText}（已重连 3 次，主播仍在播，请手动切换线路或重连）`;
+      }
+    } catch (_) {
+      instRecord.isHandlingDisconnect = false;
+    }
+  }
+
+  async function startHlsPlayback(
+    videoEl,
+    streamUrl,
+    activeLineLabel,
+    centerEl,
+    subEl,
+    instRecord,
+  ) {
+    destroyMediaEngine(instRecord);
+    const HlsLib = await loadExternalLib(
+      "Hls",
+      "https://cdn.jsdelivr.net/npm/hls.js@1.5.15/dist/hls.min.js",
+    );
+    if (HlsLib && HlsLib.isSupported()) {
+      const hls = new HlsLib({
+        enableWorker: true,
+        lowLatencyMode: false,
+        backBufferLength: 12,
+        maxBufferLength: 20,
+        maxMaxBufferLength: 36,
+        liveSyncDurationCount: 3,
+        liveMaxLatencyDurationCount: 6,
+        manifestLoadingTimeOut: 10000,
+        manifestLoadingMaxRetry: 4,
+        fragLoadingTimeOut: 12000,
+        fragLoadingMaxRetry: 6,
+        fragLoadingRetryDelay: 500,
+        xhrSetup: (xhr) => {
+          xhr.withCredentials = false;
+        },
+      });
+      instRecord.hls = hls;
+
+      let stallRecoverTimer = null;
+      const clearStallTimer = () => {
+        if (stallRecoverTimer) {
+          clearTimeout(stallRecoverTimer);
+          stallRecoverTimer = null;
+        }
+      };
+
+      const onWaiting = () => {
+        clearStallTimer();
+        stallRecoverTimer = setTimeout(() => {
+          if (!videoEl || instRecord.hls !== hls) return;
+          if (
+            Number.isFinite(hls.liveSyncPosition) &&
+            hls.liveSyncPosition > 0
+          ) {
+            try {
+              videoEl.currentTime = hls.liveSyncPosition;
+              videoEl.play().catch(() => {});
+            } catch (_) {}
+          }
+        }, 1800);
+      };
+
+      const onPlaying = () => {
+        clearStallTimer();
+        if (centerEl && centerEl.dataset.autoplayBlocked !== "1") {
+          centerEl.style.display = isRoomAudioOnly(instRecord.roomId)
+            ? "flex"
+            : "none";
+        }
+      };
+
+      videoEl.addEventListener("waiting", onWaiting);
+      videoEl.addEventListener("playing", onPlaying);
+
+      hls.on(HlsLib.Events.DESTROYING, () => {
+        clearStallTimer();
+        videoEl.removeEventListener("waiting", onWaiting);
+        videoEl.removeEventListener("playing", onPlaying);
+      });
+
+      hls.on(HlsLib.Events.ERROR, (_event, data) => {
+        if (!data || instRecord.hls !== hls) return;
+
+        if (
+          data.details === HlsLib.ErrorDetails.FRAG_LOAD_ERROR ||
+          data.details === HlsLib.ErrorDetails.FRAG_LOAD_TIMEOUT
+        ) {
+          try {
+            hls.startLoad();
+          } catch (_) {}
+          return;
+        }
+
+        if (data.fatal) {
+          clearStallTimer();
+          if (data.type === HlsLib.ErrorTypes.NETWORK_ERROR) {
+            try {
+              hls.startLoad();
+              return;
+            } catch (_) {}
+          } else if (data.type === HlsLib.ErrorTypes.MEDIA_ERROR) {
+            try {
+              hls.recoverMediaError();
+              return;
+            } catch (_) {}
+          }
+
+          if (instRecord.bufferTimer) {
+            clearTimeout(instRecord.bufferTimer);
+            instRecord.bufferTimer = null;
+          }
+          instRecord.statusText = "线路异常";
+          try {
+            hls.destroy();
+          } catch (_) {}
+          if (instRecord.hls === hls) instRecord.hls = null;
+          handleStreamDisconnectOrError(
+            instRecord.roomId,
+            `[HLS · ${activeLineLabel}] 拉流中断 (${data.details || data.type})`,
+          );
+        }
+      });
+
+      hls.loadSource(streamUrl);
+      hls.attachMedia(videoEl);
+    } else if (videoEl.canPlayType("application/vnd.apple.mpegurl")) {
+      videoEl.src = streamUrl;
+    } else {
+      throw new Error("当前浏览器不支持 HLS 播放");
+    }
+  }
+
+  function createTileWrapper(roomId) {
+    const rid = Number(roomId);
+    const saved = state.savedRooms.find((r) => Number(r.room_id) === rid);
+    const title = saved?.title || `直播间 ${rid}`;
+    const uname = saved?.uname || "";
+    const isNotified = saved ? Boolean(saved.notify) : true;
+
+    const wrapper = document.createElement("div");
+    wrapper.className = "bw-tile";
+    wrapper.dataset.roomId = String(rid);
+
+    wrapper.innerHTML = `
+      <video playsinline autoplay></video>
+      <div class="bw-tile-tip" style="display:none;"><div class="bw-tip-box"></div></div>
+      <div class="bw-tile-hud">
+        <div class="bw-tile-top">
+          <div class="bw-tile-meta">
+            <button class="bw-hud-btn bw-btn-main" title="设为主看大屏">★ 主屏</button>
+            <button class="bw-hud-btn bw-btn-notify ${isNotified ? "active" : ""}" title="开播提醒开关">🔔</button>
+            <span class="bw-tile-title" title="${escapeHtml(title)}">${escapeHtml(title)}</span>
+            <span class="bw-tile-up">${escapeHtml(uname)}</span>
+          </div>
+          <div class="bw-tile-actions">
+            <select class="bw-hud-select bw-sel-qn" title="切换清晰度"></select>
+            <select class="bw-hud-select bw-sel-line" title="切换CDN线路"></select>
+            <button class="bw-hud-btn bw-btn-audio" title="切换纯音频/画面">纯音频</button>
+            <button class="bw-hud-btn bw-btn-mute" title="静音/取消静音">🔊</button>
+            <button class="bw-hud-btn danger bw-btn-close" title="移出画面">✕</button>
+          </div>
+        </div>
+      </div>
+    `;
+
+    const video = wrapper.querySelector("video");
+    const tipEl = wrapper.querySelector(".bw-tile-tip");
+    const subEl = tipEl.querySelector(".bw-tip-box");
+    const btnMain = wrapper.querySelector(".bw-btn-main");
+    const btnNotify = wrapper.querySelector(".bw-btn-notify");
+    const selQn = wrapper.querySelector(".bw-sel-qn");
+    const selLine = wrapper.querySelector(".bw-sel-line");
+    const btnAudio = wrapper.querySelector(".bw-btn-audio");
+    const btnMute = wrapper.querySelector(".bw-btn-mute");
+    const btnClose = wrapper.querySelector(".bw-btn-close");
+
+    wrapper.addEventListener("click", () => {
+      state.focusedRoomId = rid;
+      saveState();
+      if (state.activeTab === "danmaku") renderDanmakuHeaderOnly();
+    });
+
+    btnMain.addEventListener("click", (e) => {
+      e.stopPropagation();
+      setMainRoom(rid, true);
+    });
+
+    btnNotify.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      let target = state.savedRooms.find((r) => Number(r.room_id) === rid);
+      if (!target) {
+        try {
+          target = await fetchRoomInfo(rid);
+          state.savedRooms.unshift(target);
+          state.savedRooms = normalizeSavedRooms(state.savedRooms);
+        } catch (err) {
+          return showToast(err.message || "操作失败", true);
+        }
+      }
+      target.notify = !target.notify;
+      saveState();
+      btnNotify.classList.toggle("active", target.notify);
+      showToast(
+        target.notify
+          ? `已开启 ${target.uname} 开播提醒`
+          : `已关闭 ${target.uname} 开播提醒`,
+      );
+      if (state.activeTab === "rooms") renderSidebarContent();
+    });
+
+    selQn.addEventListener("change", (e) => {
+      e.stopPropagation();
+      const sPref = getStreamPref(rid);
+      sPref.qn = Number(selQn.value);
+      saveState();
+      loadStreamIntoInstance(rid, true, 0);
+    });
+
+    selLine.addEventListener("change", (e) => {
+      e.stopPropagation();
+      const sPref = getStreamPref(rid);
+      sPref.lineIdx = Number(selLine.value);
+      saveState();
+      loadStreamIntoInstance(rid, true, 0);
+    });
+
+    btnAudio.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const sPref = getStreamPref(rid);
+      sPref.audioOnly = !isRoomAudioOnly(rid);
+      saveState();
+      syncGridSlots();
+      if (
+        state.activeTab === "mixer" ||
+        (state.activeTab === "rooms" && state.roomSubTab === "quick")
+      ) {
+        renderSidebarContent();
+      }
+    });
+
+    btnMute.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const aPref = getAudioPref(rid);
+      aPref.muted = !aPref.muted;
+      saveState();
+      applyRoomAudioState(rid);
+      btnMute.textContent = aPref.muted ? "🔇" : "🔊";
+      if (
+        state.activeTab === "mixer" ||
+        (state.activeTab === "rooms" && state.roomSubTab === "quick")
+      ) {
+        renderSidebarContent();
+      }
+    });
+
+    btnClose.addEventListener("click", (e) => {
+      e.stopPropagation();
+      removeWatchingRoom(rid);
+    });
+
+    return {
+      wrapper,
+      video,
+      tipEl,
+      subEl,
+      btnMain,
+      btnNotify,
+      selQn,
+      selLine,
+      btnAudio,
+      btnMute,
+    };
+  }
+
+  async function loadStreamIntoInstance(
+    roomId,
+    forceReload = false,
+    delayMs = 0,
+  ) {
+    const rid = Number(roomId);
+    const instRecord = activeInstances.get(rid);
+    if (!instRecord) return;
+
+    const sPref = getStreamPref(rid);
+    const targetQn = Number(sPref.qn || state.defaultQn || 10000);
+    const roomAudioOnly = isRoomAudioOnly(rid);
+
+    if (
+      !forceReload &&
+      instRecord.loadedQn === targetQn &&
+      (instRecord.player || instRecord.hls)
+    ) {
+      return;
+    }
+
+    const { video: videoEl, tipEl: centerEl, subEl } = instRecord;
+    centerEl.dataset.autoplayBlocked = "0";
+    centerEl.style.display = "flex";
+    subEl.textContent = "正在连接直播流…";
+
+    if (delayMs > 0) {
+      await sleep(delayMs);
+      if (!activeInstances.has(rid)) return;
+    }
+
+    try {
+      const streamInfo = await fetchPlayStream(rid, targetQn);
+      if (!activeInstances.has(rid)) return;
+
+      instRecord.loadedQn = streamInfo.currentQn;
+      instRecord.streamInfo = streamInfo;
+
+      instRecord.selQn.innerHTML = streamInfo.acceptQn
+        .map(
+          (q) =>
+            `<option value="${q}" ${q === streamInfo.currentQn ? "selected" : ""}>${QN_LABELS[q] || q}</option>`,
+        )
+        .join("");
+
+      const lineIdx =
+        sPref.lineIdx >= 0 && sPref.lineIdx < streamInfo.lines.length
+          ? sPref.lineIdx
+          : 0;
+      instRecord.selLine.innerHTML = streamInfo.lines
+        .map(
+          (l, idx) =>
+            `<option value="${idx}" ${idx === lineIdx ? "selected" : ""}>${escapeHtml(l.label)}</option>`,
+        )
+        .join("");
+
+      if (state.activeTab === "rooms" && state.roomSubTab === "quick") {
+        renderSidebarContent();
+      }
+
+      const chosenLine = streamInfo.lines[lineIdx];
+      const activeLineLabel = chosenLine.label;
+      let currentFormatTag =
+        `${streamInfo.proto}/${streamInfo.fmtName}`.toUpperCase();
+
+      applyRoomAudioState(rid);
+
+      if (streamInfo.proto === "http_stream") {
+        destroyMediaEngine(instRecord);
+        const MpegtsLib = await loadExternalLib(
+          "mpegts",
+          "https://cdn.jsdelivr.net/npm/mpegts.js@1.7.3/dist/mpegts.min.js",
+        );
+        if (!activeInstances.has(rid)) return;
+
+        const player = MpegtsLib.createPlayer(
+          {
+            type: streamInfo.fmtName === "fmp4" ? "mp4" : "flv",
+            isLive: true,
+            url: chosenLine.url,
+            hasVideo: !roomAudioOnly,
+            hasAudio: true,
+          },
+          {
+            enableWorker: true,
+            enableStashBuffer: true,
+            stashInitialSize: 256,
+            lazyLoad: false,
+            liveBufferLatencyChasing: false,
+            autoCleanupSourceBuffer: true,
+            autoCleanupMaxBackwardDuration: 20,
+            autoCleanupMinBackwardDuration: 10,
+          },
+        );
+
+        let fellBackToHls = false;
+        player.on(
+          MpegtsLib.Events.ERROR,
+          async (errType, errDetail, errInfo) => {
+            if (!activeInstances.has(rid)) return;
+            if (
+              !fellBackToHls &&
+              errDetail === "FormatUnsupported" &&
+              streamInfo.fallbackHlsUrl
+            ) {
+              fellBackToHls = true;
+              currentFormatTag = "HLS/FALLBACK";
+              subEl.textContent = `FLV 不兼容，正自动切换至 HLS 模式 [${activeLineLabel}]...`;
+              await startHlsPlayback(
+                videoEl,
+                streamInfo.fallbackHlsUrl,
+                activeLineLabel,
+                centerEl,
+                subEl,
+                instRecord,
+              );
+              videoEl.play().catch(() => {});
+              return;
+            }
+
+            if (instRecord.bufferTimer) clearTimeout(instRecord.bufferTimer);
+            instRecord.statusText = "线路异常";
+            const codeMsg = errInfo?.code ? ` (${errInfo.code})` : "";
+            await handleStreamDisconnectOrError(
+              rid,
+              `[${currentFormatTag} · ${activeLineLabel}] 拉流中断: ${errDetail || errType}${codeMsg}`,
+            );
+          },
+        );
+
+        instRecord.player = player;
+        player.attachMediaElement(videoEl);
+        player.load();
+      } else {
+        await startHlsPlayback(
+          videoEl,
+          chosenLine.url,
+          activeLineLabel,
+          centerEl,
+          subEl,
+          instRecord,
+        );
+      }
+
+      await videoEl.play().catch(() => {
+        centerEl.dataset.autoplayBlocked = "1";
+        centerEl.style.display = "flex";
+        subEl.textContent = "点击页面任意处恢复音频播放";
+      });
+
+      if (centerEl.dataset.autoplayBlocked !== "1") {
+        updateTileAudioOnlyVisual(rid);
+      }
+
+      instRecord.reconnectAttempts = 0;
+      instRecord.isHandlingDisconnect = false;
+    } catch (err) {
+      if (!activeInstances.has(rid)) return;
+      if (instRecord.bufferTimer) clearTimeout(instRecord.bufferTimer);
+      instRecord.statusText = "线路不可用";
+      await handleStreamDisconnectOrError(rid, `加载失败: ${err.message}`);
+    }
+  }
+
+  function updateTileAudioOnlyVisual(rid) {
+    const inst = activeInstances.get(Number(rid));
+    if (!inst) return;
+    const audioOnly = isRoomAudioOnly(rid);
+    inst.btnAudio.classList.toggle("active", audioOnly);
+    inst.btnAudio.textContent = audioOnly ? "恢复画面" : "纯音频";
+
+    if (inst.tipEl.dataset.autoplayBlocked === "1") return;
+
+    if (audioOnly) {
+      const saved = state.savedRooms.find(
+        (r) => Number(r.room_id) === Number(rid),
+      );
+      inst.tipEl.style.display = "flex";
+      inst.subEl.textContent = `🎧 纯音频后台监听中 · ${saved?.uname || rid}`;
+    } else {
+      inst.tipEl.style.display = "none";
+    }
+  }
+
+  // ==================== 弹幕 WebSocket ====================
+
+  function buildWsPacket(op, bodyObj) {
+    const bodyBytes = bodyObj
+      ? new TextEncoder().encode(JSON.stringify(bodyObj))
+      : new Uint8Array(0);
+    const totalLen = 16 + bodyBytes.length;
+    const buf = new ArrayBuffer(totalLen);
+    const view = new DataView(buf);
+    view.setUint32(0, totalLen);
+    view.setUint16(4, 16);
+    view.setUint16(6, 1);
+    view.setUint32(8, op);
+    view.setUint32(12, 1);
+    new Uint8Array(buf, 16).set(bodyBytes);
+    return buf;
+  }
+
+  async function decompressZlib(uint8Arr) {
+    if (typeof DecompressionStream === "undefined") return null;
+    const ds = new DecompressionStream("deflate");
+    const writer = ds.writable.getWriter();
+    writer.write(uint8Arr);
+    writer.close();
+    const out = await new Response(ds.readable).arrayBuffer();
+    return new Uint8Array(out);
+  }
+
+  async function parseWsBuffer(arrayBuf, roomId) {
+    const bytes = new Uint8Array(arrayBuf);
+    const view = new DataView(arrayBuf);
+    let offset = 0;
+
+    while (offset + 16 <= bytes.length) {
+      const packetLen = view.getUint32(offset);
+      const headerLen = view.getUint16(offset + 4);
+      const protoVer = view.getUint16(offset + 6);
+      const op = view.getUint32(offset + 8);
+      if (packetLen <= 0 || offset + packetLen > bytes.length) break;
+
+      const bodySlice = bytes.subarray(offset + headerLen, offset + packetLen);
+      if (op === 5) {
+        if (protoVer === 2) {
+          try {
+            const inflated = await decompressZlib(bodySlice);
+            if (inflated) await parseWsBuffer(inflated.buffer, roomId);
+          } catch (_) {}
+        } else if (protoVer === 0) {
+          try {
+            const text = sharedTextDecoder.decode(bodySlice);
+            const json = JSON.parse(text);
+            handleDanmuCmd(json, roomId);
+          } catch (_) {}
+        }
+      }
+      offset += packetLen;
+    }
+  }
+
+  function handleDanmuCmd(packet, roomId) {
+    const cmd = String(packet.cmd || "");
+    const roomLabel = getRoomDisplayName(roomId);
+
+    if (cmd.startsWith("DANMU_MSG") && Array.isArray(packet.info)) {
+      const info = packet.info;
+      const text = String(info[1] || "");
+      const uname = String(info[2]?.[1] || "观众");
+      const medal =
+        Array.isArray(info[3]) && info[3].length >= 2
+          ? { level: info[3][0], name: info[3][1] }
+          : null;
+      const stickerUrl = info[0]?.[13]?.url || "";
+
+      const item = {
+        id: `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        type: "normal",
+        roomId: Number(roomId),
+        roomLabel,
+        uname,
+        text,
+        medal,
+        stickerUrl,
+        ts: Date.now(),
+      };
+      danmakuHistory.push(item);
+      if (danmakuHistory.length > 260) danmakuHistory.shift();
+      enqueueDanmuRender(item);
+    } else if (cmd === "SUPER_CHAT_MESSAGE" && packet.data) {
+      const d = packet.data;
+      const item = {
+        id: `sc_${d.id || Date.now()}`,
+        type: "sc",
+        roomId: Number(roomId),
+        roomLabel,
+        uname: d.user_info?.uname || "观众",
+        text: d.message || "",
+        price: Number(d.price || 0),
+        bgColor: d.background_bottom_color || "#2a60b2",
+        ts: Date.now(),
+      };
+      scHistory.push(item);
+      danmakuHistory.push(item);
+      if (scHistory.length > 80) scHistory.shift();
+      if (danmakuHistory.length > 260) danmakuHistory.shift();
+      enqueueDanmuRender(item);
+    }
+  }
+
+  async function connectRoomDanmakuWs(roomId, delayMs = 0) {
+    const rid = Number(roomId);
+    if (delayMs > 0) await sleep(delayMs);
+    const inst = activeInstances.get(rid);
+    if (!inst || inst.ws) return;
+
+    try {
+      const realId = await resolveRealRoomId(rid);
+      const nav = await getNavAndWbi().catch(() => ({ isLogin: false }));
+      const qs = await encWbi({ id: realId, type: 0 });
+      const json = await safeFetchJson(
+        `https://api.live.bilibili.com/xlive/web-room/v1/index/getDanmuInfo?${qs}`,
+      );
+      const token = json.data?.token || "";
+      const hostInfo = json.data?.host_list?.[0] || {
+        host: "broadcastlv.chat.bilibili.com",
+        wss_port: 443,
+      };
+
+      const ws = new WebSocket(
+        `wss://${hostInfo.host}:${hostInfo.wss_port}/sub`,
+      );
+      ws.binaryType = "arraybuffer";
+      inst.ws = ws;
+
+      ws.onopen = () => {
+        const uidMatch = document.cookie.match(/(?:^|;\s*)DedeUserID=(\d+)/);
+        const uid = nav.isLogin && uidMatch ? Number(uidMatch[1]) : 0;
+        ws.send(
+          buildWsPacket(7, {
+            uid,
+            roomid: realId,
+            protover: 2,
+            platform: "web",
+            type: 2,
+            key: token,
+          }),
+        );
+        inst.wsHeartbeat = setInterval(() => {
+          if (ws.readyState === WebSocket.OPEN) ws.send(buildWsPacket(2));
+        }, 30000);
+      };
+
+      ws.onmessage = (ev) => {
+        if (ev.data instanceof ArrayBuffer) {
+          parseWsBuffer(ev.data, rid);
+        }
+      };
+
+      ws.onclose = () => {
+        clearInterval(inst.wsHeartbeat);
+        if (inst.ws === ws) inst.ws = null;
+      };
+    } catch (_) {}
+  }
+
+  // ==================== 多画面网格与音频池同步 ====================
+
+  function syncGridSlots() {
+    const gridEl = document.getElementById("bw-grid");
+    const audioPoolEl = document.getElementById("bw-audio-pool");
+    if (!gridEl || !audioPoolEl) return;
+
+    const watchSet = new Set(state.watchingIds.map(Number));
+    for (const rid of [...activeInstances.keys()]) {
+      if (!watchSet.has(rid)) {
+        destroyPlayerInstance(rid, true);
+      }
+    }
+
+    let newSpawnIndex = 0;
+    for (const rid of state.watchingIds) {
+      const id = Number(rid);
+      if (!activeInstances.has(id)) {
+        const ui = createTileWrapper(id);
+        activeInstances.set(
+          id,
+          Object.assign(
+            { roomId: id, reconnectAttempts: 0, isHandlingDisconnect: false },
+            ui,
+          ),
+        );
+        const streamDelay = newSpawnIndex * 350;
+        const wsDelay = 800 + newSpawnIndex * 400;
+        newSpawnIndex++;
+        loadStreamIntoInstance(id, false, streamDelay);
+        connectRoomDanmakuWs(id, wsDelay);
+      }
+      updateTileAudioOnlyVisual(id);
+    }
+
+    const visibleItems = getVisibleStageItems();
+    const effectiveMainSlot = getEffectiveMainSlotId(visibleItems);
+    const preset = getActivePreset();
+    const vodExists = hasActiveVod();
+
+    const maxSlots =
+      preset.slots > 0 ? preset.slots : Math.max(1, visibleItems.length);
+    const slottedItems = visibleItems.slice(0, maxSlots);
+
+    if (slottedItems.length === 0) {
+      gridEl.style.gridTemplateColumns = "1fr";
+      gridEl.style.gridTemplateRows = "1fr";
+      const oldEmpty = gridEl.querySelector(".bw-empty-stage");
+      if (!oldEmpty) {
+        const emptyDiv = document.createElement("div");
+        emptyDiv.className = "bw-empty-stage";
+        emptyDiv.innerHTML = `
+          <div class="bw-empty-icon">📺</div>
+          <div class="bw-empty-title">${vodExists ? "主站视频正在纯音频后台播放" : "暂无正在观看的直播画面"}</div>
+          <div class="bw-empty-sub">${vodExists ? "在侧边栏「快捷控 → 主站视频」或混音器可恢复画面" : "在侧边栏「直播间」中添加、关注开播或在「快捷控 → 主站视频」打开视频"}</div>
+        `;
+        gridEl.appendChild(emptyDiv);
+      }
+    } else {
+      const emptyBox = gridEl.querySelector(".bw-empty-stage");
+      if (emptyBox) emptyBox.remove();
+
+      if (preset.mode === "focus") {
+        gridEl.style.gridTemplateColumns = preset.gridCols;
+        gridEl.style.gridRows = preset.gridRows;
+      } else {
+        const count = slottedItems.length;
+        const cols =
+          preset.cols > 0
+            ? preset.cols
+            : count <= 1
+              ? 1
+              : count <= 4
+                ? 2
+                : count <= 9
+                  ? 3
+                  : 4;
+        const rows = Math.ceil(count / cols);
+        gridEl.style.gridTemplateColumns = `repeat(${cols}, minmax(0, 1fr))`;
+        gridEl.style.gridTemplateRows = `repeat(${rows}, minmax(0, 1fr))`;
+      }
+    }
+
+    let vodTile = document.querySelector("[data-vod-tile]");
+    if (!vodExists) {
+      if (vodTile) {
+        destroyVodPlayerRuntime();
+        vodTile.remove();
+      }
+      vodTile = null;
+    } else {
+      const vodKey = `${state.activeVod.bvid || ""}_${state.activeVod.aid || 0}_${state.activeVod.page || 1}_${state.vodUseEmbed ? "embed" : "dash"}`;
+      if (!vodTile || vodTile.dataset.vodKey !== vodKey) {
+        if (vodTile) {
+          destroyVodPlayerRuntime();
+          vodTile.remove();
+        }
+        vodTile = createVodTileWrapper(state.activeVod);
+        vodTile.dataset.vodKey = vodKey;
+      }
+      updateVodTileVisual(vodTile);
+    }
+
+    for (let idx = 0; idx < slottedItems.length; idx++) {
+      const slotItem = slottedItems[idx];
+      const isMain = slotItem === effectiveMainSlot && slottedItems.length > 1;
+      const area =
+        preset.mode === "focus" && preset.areas && preset.areas[idx]
+          ? preset.areas[idx]
+          : null;
+
+      if (slotItem === VOD_SLOT_ID && vodTile) {
+        vodTile.classList.toggle("is-main", isMain);
+        vodTile
+          .querySelector(".bw-btn-vod-main")
+          ?.classList.toggle("active", isMain);
+        vodTile.style.gridColumn = area ? area.col : "auto";
+        vodTile.style.gridRow = area ? area.row : "auto";
+        gridEl.appendChild(vodTile);
+        const vEl = vodTile.querySelector(".bw-vod-video");
+        if (
+          vEl &&
+          vEl.paused &&
+          vodPlayerRuntime &&
+          vodPlayerRuntime.mediaSource
+        ) {
+          vEl.play().catch(() => {});
+        }
+      } else {
+        const inst = activeInstances.get(Number(slotItem));
+        if (inst) {
+          inst.wrapper.classList.toggle("is-main", isMain);
+          inst.btnMain.classList.toggle("active", isMain);
+          inst.wrapper.style.gridColumn = area ? area.col : "auto";
+          inst.wrapper.style.gridRow = area ? area.row : "auto";
+          gridEl.appendChild(inst.wrapper);
+          if (inst.video && inst.video.paused && (inst.player || inst.hls)) {
+            inst.video.play().catch(() => {});
+          }
+        }
+      }
+    }
+
+    for (const [rid, inst] of activeInstances) {
+      if (!slottedItems.includes(rid)) {
+        inst.wrapper.classList.remove("is-main");
+        inst.btnMain.classList.remove("active");
+        inst.wrapper.style.gridColumn = "auto";
+        inst.wrapper.style.gridRow = "auto";
+        if (inst.wrapper.parentNode !== audioPoolEl) {
+          audioPoolEl.appendChild(inst.wrapper);
+        }
+        if (inst.video && inst.video.paused && (inst.player || inst.hls)) {
+          inst.video.play().catch(() => {});
+        }
+      }
+    }
+
+    if (vodTile && !slottedItems.includes(VOD_SLOT_ID)) {
+      vodTile.classList.remove("is-main");
+      vodTile.querySelector(".bw-btn-vod-main")?.classList.remove("active");
+      vodTile.style.gridColumn = "auto";
+      vodTile.style.gridRow = "auto";
+      if (vodTile.parentNode !== audioPoolEl) {
+        audioPoolEl.appendChild(vodTile);
+      }
+      const vEl = vodTile.querySelector(".bw-vod-video");
+      if (
+        vEl &&
+        vEl.paused &&
+        vodPlayerRuntime &&
+        vodPlayerRuntime.mediaSource
+      ) {
+        vEl.play().catch(() => {});
+      }
+    }
+  }
+
+  function addWatchingRoom(roomId) {
+    const rid = Number(roomId);
+    if (!rid) return;
+    if (!state.watchingIds.includes(rid)) {
+      if (state.watchingIds.length >= MAX_WATCHING) {
+        showToast(`最多同时开启 ${MAX_WATCHING} 路直播流`, true);
+        return;
+      }
+      state.watchingIds.push(rid);
+    }
+    if (!state.focusedRoomId) state.focusedRoomId = rid;
+    if (!state.mainRoomId) state.mainRoomId = rid;
+    getRoomDisplayName(rid);
+    saveState();
+    syncGridSlots();
+    renderSidebarContent();
+  }
+
+  function removeWatchingRoom(roomId) {
+    const rid = Number(roomId);
+    state.watchingIds = state.watchingIds.filter((id) => Number(id) !== rid);
+    if (Number(state.mainRoomId) === rid) {
+      state.mainRoomId =
+        state.watchingIds[0] || (hasActiveVod() ? VOD_SLOT_ID : null);
+    }
+    if (Number(state.focusedRoomId) === rid) {
+      state.focusedRoomId = state.watchingIds[0] || null;
+    }
+    saveState();
+    syncGridSlots();
+    renderSidebarContent();
+  }
+
+  // ==================== 弹幕列表与表情/粉丝牌弹窗 ====================
+
+  function renderDanmuItemHtml(item) {
+    if (item.type === "sc") {
+      return `
+        <div class="bw-dm-sc" style="border-left-color:${escapeHtml(item.bgColor || "#3b82f6")};">
+          <div class="bw-dm-sc-head">
+            <span>${escapeHtml(item.uname)} · ¥${item.price}</span>
+            <span class="bw-dm-room-tag">${escapeHtml(item.roomLabel)}</span>
+          </div>
+          <div class="bw-dm-sc-body">${escapeHtml(item.text)}</div>
+        </div>
+      `;
+    }
+    const medalHtml = item.medal
+      ? `<span class="bw-dm-medal">${escapeHtml(item.medal.name)} ${item.medal.level}</span>`
+      : "";
+    const stickerHtml = item.stickerUrl
+      ? `<img class="bw-dm-sticker" src="${formatStickerUrl(item.stickerUrl)}" alt="${escapeHtml(item.text)}" loading="lazy" />`
+      : `<span class="bw-dm-text">${escapeHtml(item.text)}</span>`;
+    const roomTag =
+      state.dmScope === "all"
+        ? `<span class="bw-dm-room-tag">[${escapeHtml(item.roomLabel)}]</span>`
+        : "";
+
+    return `
+      <div class="bw-dm-row">
+        ${roomTag}${medalHtml}<span class="bw-dm-user">${escapeHtml(item.uname)}:</span>${stickerHtml}
+      </div>
+    `;
+  }
+
+  function enqueueDanmuRender(item) {
+    if (state.activeTab !== "danmaku") return;
+    pendingDmBatch.push(item);
+    if (dmRafScheduled) return;
+    dmRafScheduled = true;
+
+    requestAnimationFrame(() => {
+      dmRafScheduled = false;
+      const listEl = document.getElementById("bw-dm-list");
+      if (!listEl) {
+        pendingDmBatch = [];
+        return;
+      }
+
+      const fallbackMain =
+        Number(state.mainRoomId) || state.watchingIds[0] || 0;
+      const targetRid = Number(state.focusedRoomId || fallbackMain);
+      const isNearBottom =
+        listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight < 64;
+
+      const fragHtml = [];
+      for (const dm of pendingDmBatch) {
+        if (state.dmType === "sc" && dm.type !== "sc") continue;
+        if (
+          state.dmScope === "current" &&
+          targetRid &&
+          Number(dm.roomId) !== targetRid
+        )
+          continue;
+        fragHtml.push(renderDanmuItemHtml(dm));
+      }
+      pendingDmBatch = [];
+
+      if (fragHtml.length > 0) {
+        listEl.insertAdjacentHTML("beforeend", fragHtml.join(""));
+        while (listEl.children.length > 150) {
+          listEl.removeChild(listEl.firstElementChild);
+        }
+        if (isNearBottom) {
+          listEl.scrollTop = listEl.scrollHeight;
+        }
+      }
+    });
+  }
+
+  function renderDanmakuHeaderOnly() {
+    const sel = document.getElementById("bw-dm-room-select");
+    if (!sel) return;
+    const fallbackMain = Number(state.mainRoomId) || state.watchingIds[0] || 0;
+    const targetRid = Number(state.focusedRoomId || fallbackMain);
+    sel.innerHTML =
+      state.watchingIds
+        .map((id) => {
+          const label = `${getRoomDisplayName(id)} (${id})`;
+          return `<option value="${id}" ${Number(id) === targetRid ? "selected" : ""}>${escapeHtml(label)}</option>`;
+        })
+        .join("") || `<option value="">未选择直播间</option>`;
+  }
+
+  function closeComposerPopup() {
+    activePopupType = null;
+    const pop = document.getElementById("bw-composer-popup");
+    if (pop) {
+      pop.style.display = "none";
+      pop.innerHTML = "";
+    }
+  }
+
+  async function openComposerPopup(type) {
+    const pop = document.getElementById("bw-composer-popup");
+    if (!pop) return;
+
+    if (activePopupType === type && pop.style.display !== "none") {
+      closeComposerPopup();
+      return;
+    }
+
+    activePopupType = type;
+    pop.style.display = "flex";
+    pop.classList.toggle("open-down", state.sidebarDock === "top");
+    pop.classList.toggle("open-up", state.sidebarDock !== "top");
+
+    if (type === "emoticon") {
+      await renderEmoticonPopupContent();
+    } else if (type === "medal") {
+      await renderMedalPopupContent();
+    }
+  }
+
+  async function renderEmoticonPopupContent() {
+    const pop = document.getElementById("bw-composer-popup");
+    if (!pop || activePopupType !== "emoticon") return;
+
+    const fallbackMain = Number(state.mainRoomId) || state.watchingIds[0] || 0;
+    const targetRid = Number(state.focusedRoomId || fallbackMain);
+    pop.innerHTML = `<div class="bw-pop-loading">正在加载房间表情包…</div>`;
+
+    let pkgs = [];
+    if (targetRid) {
+      try {
+        pkgs = await fetchRoomEmoticons(targetRid);
+      } catch (_) {}
+    }
+    if (activePopupType !== "emoticon") return;
+
+    const allTabs = [
+      { key: "emoji", name: "emoji", pkg_type: 0, emoticons: QUICK_EMOJIS },
+      ...pkgs.map((p) => ({
+        key: `pkg_${p.pkg_id}`,
+        name: p.pkg_name,
+        pkg_type: p.pkg_type,
+        emoticons: p.emoticons,
+      })),
+    ];
+
+    if (!allTabs.some((t) => t.key === activeEmoticonTab)) {
+      activeEmoticonTab = "emoji";
+    }
+    const currentTabObj =
+      allTabs.find((t) => t.key === activeEmoticonTab) || allTabs[0];
+
+    const tabsHtml = allTabs
+      .map(
+        (t) => `
+      <button type="button" class="bw-pop-tab ${t.key === activeEmoticonTab ? "active" : ""}" data-emo-tab="${escapeHtml(t.key)}">
+        ${escapeHtml(t.name)}
+      </button>
+    `,
+      )
+      .join("");
+
+    let gridHtml = "";
+    if (currentTabObj.key === "emoji") {
+      gridHtml =
+        `<div class="bw-emo-grid is-emoji">` +
+        currentTabObj.emoticons
+          .map(
+            (ch) => `
+        <button type="button" class="bw-emo-cell is-emoji" data-emo-char="${escapeHtml(ch)}">${ch}</button>
+      `,
+          )
+          .join("") +
+        `</div>`;
+    } else {
+      gridHtml =
+        `<div class="bw-emo-grid is-sticker">` +
+        currentTabObj.emoticons
+          .map((item, idx) => {
+            const hasImg = Boolean(item.url);
+            const locked = item.perm === 0;
+            const imgTag = hasImg
+              ? `<img class="bw-emo-img" src="${formatStickerUrl(item.url)}" alt="${escapeHtml(item.emoji)}" loading="lazy" />`
+              : `<span class="bw-emo-fallback-txt">${escapeHtml(item.emoji)}</span>`;
+            return `
+          <button type="button" class="bw-emo-cell is-sticker ${locked ? "locked" : ""}" data-sticker-idx="${idx}" title="${escapeHtml(item.descript || item.emoji)}${locked ? "（需解锁）" : ""}">
+            ${imgTag}
+            <span class="bw-emo-label">${escapeHtml(item.emoji)}</span>
+          </button>
+        `;
+          })
+          .join("") +
+        `</div>`;
+    }
+
+    pop.innerHTML = `
+      <div class="bw-pop-tabs">${tabsHtml}</div>
+      <div class="bw-pop-body">${gridHtml}</div>
+    `;
+
+    pop.querySelectorAll("[data-emo-tab]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        activeEmoticonTab = btn.dataset.emoTab;
+        renderEmoticonPopupContent();
+      });
+    });
+
+    pop.querySelectorAll("[data-emo-char]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const input = document.getElementById("bw-dm-input");
+        if (input) {
+          input.value += btn.dataset.emoChar;
+          input.focus();
+        }
+      });
+    });
+
+    pop.querySelectorAll("[data-sticker-idx]").forEach((btn) => {
+      btn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        const item = currentTabObj.emoticons[Number(btn.dataset.stickerIdx)];
+        if (!item) return;
+
+        if (currentTabObj.pkg_type === 1 && /^\[.+\]$/.test(item.emoji)) {
+          const input = document.getElementById("bw-dm-input");
+          if (input) {
+            input.value += item.emoji;
+            input.focus();
+          }
+          return;
+        }
+
+        if (!targetRid) {
+          showToast("请先选择目标直播间", true);
+          return;
+        }
+        try {
+          const isRoomEmoticon = Boolean(item.emoticon_unique);
+          const payload = isRoomEmoticon ? item.emoticon_unique : item.emoji;
+          await sendLiveDanmaku(targetRid, payload, {
+            dmType: isRoomEmoticon ? 1 : 0,
+            emoticonOptions: isRoomEmoticon ? "1" : "",
+          });
+          showToast(`已发送表情：${item.emoji}`);
+        } catch (err) {
+          showToast(err.message || "表情发送失败", true);
+        }
+      });
+    });
+  }
+
+  async function renderMedalPopupContent(forceRefresh = false) {
+    const pop = document.getElementById("bw-composer-popup");
+    if (!pop || activePopupType !== "medal") return;
+
+    if (!medalsState.loaded || forceRefresh) {
+      pop.innerHTML = `<div class="bw-pop-loading">正在加载粉丝勋章列表…</div>`;
+      try {
+        await fetchMyMedals(forceRefresh);
+      } catch (err) {
+        if (activePopupType !== "medal") return;
+        pop.innerHTML = `<div class="bw-pop-error">${escapeHtml(err.message || "加载失败")}</div>`;
+        return;
+      }
+    }
+    if (activePopupType !== "medal") return;
+
+    const kw = medalFilterKeyword.trim().toLowerCase();
+    const filtered = medalsState.items.filter(
+      (m) =>
+        !kw ||
+        m.medal_name.toLowerCase().includes(kw) ||
+        m.target_name.toLowerCase().includes(kw),
+    );
+
+    const wornBar = medalsState.wornMedal
+      ? `
+        <div class="bw-medal-worn-bar">
+          <span>当前佩戴：<b>${escapeHtml(medalsState.wornMedal.medal_name)} Lv.${medalsState.wornMedal.level}</b>（${escapeHtml(medalsState.wornMedal.target_name)}）</span>
+          <button type="button" class="bw-mini-btn" id="bw-medal-takeoff">卸下</button>
+        </div>
+      `
+      : `<div class="bw-medal-worn-bar"><span>当前未佩戴粉丝牌</span></div>`;
+
+    const listHtml =
+      filtered.length === 0
+        ? `<div class="bw-pop-loading">暂无匹配的粉丝勋章</div>`
+        : filtered
+            .map(
+              (m) => `
+          <div class="bw-medal-row ${m.wearing_status === 1 ? "wearing" : ""}" data-wear-id="${m.medal_id}">
+            <div class="bw-medal-left">
+              <span class="bw-medal-badge">${escapeHtml(m.medal_name)} <b>${m.level}</b></span>
+              <span class="bw-medal-anchor">${escapeHtml(m.target_name)}</span>
+            </div>
+            <span class="bw-medal-action">${m.wearing_status === 1 ? "佩戴中" : "佩戴"}</span>
+          </div>
+        `,
+            )
+            .join("");
+
+    pop.innerHTML = `
+      <div class="bw-medal-toolbar">
+        <input type="text" id="bw-medal-search" class="bw-input sm" placeholder="搜索粉丝牌或主播…" value="${escapeHtml(medalFilterKeyword)}" />
+        <button type="button" class="bw-mini-btn" id="bw-medal-refresh">刷新</button>
+      </div>
+      ${wornBar}
+      <div class="bw-pop-body">${listHtml}</div>
+    `;
+
+    const searchInput = pop.querySelector("#bw-medal-search");
+    if (searchInput) {
+      searchInput.addEventListener("click", (e) => e.stopPropagation());
+      searchInput.addEventListener("input", (e) => {
+        medalFilterKeyword = e.target.value;
+        renderMedalPopupContent(false);
+        const nextInput = document.getElementById("bw-medal-search");
+        if (nextInput) {
+          nextInput.focus();
+          nextInput.setSelectionRange(
+            nextInput.value.length,
+            nextInput.value.length,
+          );
+        }
+      });
+    }
+
+    const refreshBtn = pop.querySelector("#bw-medal-refresh");
+    if (refreshBtn) {
+      refreshBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        renderMedalPopupContent(true);
+      });
+    }
+
+    const takeoffBtn = pop.querySelector("#bw-medal-takeoff");
+    if (takeoffBtn) {
+      takeoffBtn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        try {
+          await wearOrTakeOffMedal(0, false);
+          showToast("已卸下粉丝牌");
+          renderMedalPopupContent(false);
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      });
+    }
+
+    pop.querySelectorAll("[data-wear-id]").forEach((row) => {
+      row.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        const mid = Number(row.dataset.wearId);
+        try {
+          await wearOrTakeOffMedal(mid, true);
+          showToast("粉丝牌佩戴成功");
+          renderMedalPopupContent(false);
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      });
+    });
+  }
+
+  // ==================== 侧边栏各面板渲染 ====================
+
+  function applyShellDockClasses() {
+    const app = document.getElementById("bw-app");
+    if (!app) return;
+    app.dataset.dock = state.sidebarDock;
+    app.dataset.collapsed = state.sidebarCollapsed ? "1" : "0";
+    app.style.setProperty("--sb-w", `${state.sidebarWidth}px`);
+    app.style.setProperty("--sb-h", `${state.sidebarHeight}px`);
+
+    const collapseBtn = document.getElementById("bw-btn-collapse");
+    if (collapseBtn) {
+      const arrows = {
+        left: state.sidebarCollapsed ? "›" : "‹",
+        right: state.sidebarCollapsed ? "‹" : "›",
+        top: state.sidebarCollapsed ? "▼" : "▲",
+        bottom: state.sidebarCollapsed ? "▲" : "▼",
+      };
+      collapseBtn.textContent = arrows[state.sidebarDock] || "‹";
+      collapseBtn.title = state.sidebarCollapsed ? "展开面板" : "收起面板";
+    }
+
+    document.querySelectorAll("[data-set-dock]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.setDock === state.sidebarDock);
+    });
+
+    document.querySelectorAll("[data-main-tab]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.mainTab === state.activeTab);
+    });
+  }
+
+  function renderSidebarContent() {
+    closeComposerPopup();
+    const container = document.getElementById("bw-sb-content");
+    if (!container) return;
+
+    container.className = `bw-sb-content tab-${state.activeTab}`;
+
+    if (state.activeTab === "rooms") {
+      renderRoomsTab(container);
+    } else if (state.activeTab === "danmaku") {
+      renderDanmakuTab(container);
+    } else if (state.activeTab === "layout") {
+      renderLayoutTab(container);
+    } else if (state.activeTab === "mixer") {
+      renderMixerTab(container);
+    } else if (state.activeTab === "settings") {
+      renderSettingsTab(container);
+    }
+  }
+
+  function renderRoomsTab(container) {
+    state.savedRooms = normalizeSavedRooms(state.savedRooms);
+    const unreadCount = liveAlertLogs.filter((x) => !x.read).length;
+    const subTabsHtml = `
+      <div class="bw-subtabs">
+        <button class="bw-subtab ${state.roomSubTab === "saved" ? "active" : ""}" data-room-sub="saved">已收藏 (${state.savedRooms.length})</button>
+        <button class="bw-subtab ${state.roomSubTab === "following" ? "active" : ""}" data-room-sub="following">关注开播</button>
+        <button class="bw-subtab ${state.roomSubTab === "alerts" ? "active" : ""}" data-room-sub="alerts">🔔 提醒${unreadCount > 0 ? ` (${unreadCount})` : ""}</button>
+        <button class="bw-subtab ${state.roomSubTab === "quick" ? "active" : ""}" data-room-sub="quick">快捷控 (${state.watchingIds.length})</button>
+        <button class="bw-subtab ${state.roomSubTab === "add" ? "active" : ""}" data-room-sub="add">+ 添加</button>
+      </div>
+    `;
+
+    if (state.roomSubTab === "add") {
+      container.innerHTML = `
+        ${subTabsHtml}
+        <div class="bw-card">
+          <div class="bw-card-title">添加直播间与开播提醒</div>
+          <div class="bw-row-gap">
+            <input type="text" id="bw-add-room-input" class="bw-input" placeholder="输入房间号或 live.bilibili.com 链接…" />
+            <button id="bw-add-room-btn" class="bw-primary-btn">添加</button>
+          </div>
+          <label class="bw-check-row">
+            <span>添加后立即开启「开播提醒」</span>
+            <input type="checkbox" id="bw-add-also-notify" checked />
+          </label>
+          <label class="bw-check-row">
+            <span>添加后立即加入导播画面</span>
+            <input type="checkbox" id="bw-add-also-watch" checked />
+          </label>
+        </div>
+      `;
+      const input = container.querySelector("#bw-add-room-input");
+      const btn = container.querySelector("#bw-add-room-btn");
+      const doAdd = async () => {
+        const rid = parseRoomId(input.value);
+        if (!rid) return showToast("请输入有效的房间号或直播间链接", true);
+        const alsoNotify = container.querySelector(
+          "#bw-add-also-notify",
+        ).checked;
+        const alsoWatch = container.querySelector("#bw-add-also-watch").checked;
+
+        btn.disabled = true;
+        btn.textContent = "处理中…";
+        try {
+          const info = await fetchRoomInfo(rid);
+          info.notify = alsoNotify;
+
+          const targetRid = Number(info.room_id || info.roomid || info.id || 0);
+          const idx = state.savedRooms.findIndex(
+            (r) =>
+              targetRid > 0 &&
+              Number(r.room_id ?? r.roomid ?? r.id ?? 0) === targetRid,
+          );
+          if (idx >= 0) {
+            state.savedRooms[idx] = Object.assign(
+              {},
+              state.savedRooms[idx],
+              info,
+              {
+                room_id: targetRid,
+                notify: alsoNotify,
+                autoWatch: state.savedRooms[idx].autoWatch ?? false,
+              },
+            );
+          } else if (targetRid > 0) {
+            state.savedRooms.unshift(
+              Object.assign({}, info, { room_id: targetRid }),
+            );
+          }
+          state.savedRooms = normalizeSavedRooms(state.savedRooms);
+
+          lastLiveStatusMap.set(info.room_id, info.live_status);
+          state.roomSubTab = "saved";
+          saveState();
+
+          if (alsoWatch) addWatchingRoom(info.room_id);
+          else renderSidebarContent();
+
+          showToast(`已添加：${info.uname}`);
+        } catch (err) {
+          showToast(err.message || "添加失败", true);
+        } finally {
+          btn.disabled = false;
+          btn.textContent = "添加";
+        }
+      };
+      btn.addEventListener("click", doAdd);
+      input.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") doAdd();
+      });
+    } else if (state.roomSubTab === "following") {
+      container.innerHTML = `${subTabsHtml}<div class="bw-pop-loading">正在获取正在直播的 B站关注主播…</div>`;
+      bindRoomSubEvents(container);
+
+      fetchFollowingLive(true)
+        .then((list) => {
+          if (state.activeTab !== "rooms" || state.roomSubTab !== "following")
+            return;
+          const cards =
+            list.length === 0
+              ? `<div class="bw-pop-loading">当前暂无关注主播开播</div>`
+              : `<div class="bw-room-grid">` +
+                list
+                  .map((r) => {
+                    const watching = state.watchingIds.includes(r.room_id);
+                    const savedItem = state.savedRooms.find(
+                      (s) => Number(s.room_id) === r.room_id,
+                    );
+                    const notifyOn = Boolean(savedItem?.notify);
+                    return `
+                <div class="bw-room-card ${watching ? "watching" : ""}">
+                  <img class="bw-avatar" src="${formatAvatarUrl(r.face)}" alt="" />
+                  <div class="bw-room-info">
+                    <div class="bw-room-name">${escapeHtml(r.uname)} <span class="bw-badge-live">LIVE</span></div>
+                    <div class="bw-room-title">${escapeHtml(r.title)}</div>
+                  </div>
+                  <div class="bw-room-ops">
+                    <button class="bw-mini-btn ${notifyOn ? "notify-on" : ""}" data-pin-follow="${r.room_id}" title="切换开播提醒">${notifyOn ? "🔔 已设" : "🔔 提醒"}</button>
+                    <button class="bw-mini-btn ${watching ? "active" : ""}" data-toggle-follow="${r.room_id}">${watching ? "观看中" : "观看"}</button>
+                  </div>
+                </div>
+              `;
+                  })
+                  .join("") +
+                `</div>`;
+          container.innerHTML = `${subTabsHtml}${cards}`;
+          bindRoomSubEvents(container);
+
+          container.querySelectorAll("[data-pin-follow]").forEach((b) => {
+            b.addEventListener("click", () => {
+              const rid = Number(b.dataset.pinFollow);
+              const item = list.find((x) => x.room_id === rid);
+              if (!item) return;
+              const exist = state.savedRooms.find(
+                (s) => Number(s.room_id) === rid,
+              );
+              if (exist) {
+                exist.notify = !exist.notify;
+                showToast(
+                  exist.notify
+                    ? `已开启 ${exist.uname} 开播提醒`
+                    : `已关闭 ${exist.uname} 开播提醒`,
+                );
+              } else {
+                state.savedRooms.unshift(
+                  Object.assign({ notify: true, autoWatch: false }, item),
+                );
+                state.savedRooms = normalizeSavedRooms(state.savedRooms);
+                lastLiveStatusMap.set(rid, 1);
+                showToast(`已开启 ${item.uname} 开播提醒`);
+              }
+              saveState();
+              renderSidebarContent();
+            });
+          });
+
+          container.querySelectorAll("[data-toggle-follow]").forEach((b) => {
+            b.addEventListener("click", () => {
+              const rid = Number(b.dataset.toggleFollow);
+              const item = list.find((x) => x.room_id === rid);
+              if (
+                item &&
+                !state.savedRooms.some((s) => Number(s.room_id) === rid)
+              ) {
+                state.savedRooms.push(
+                  Object.assign({ notify: true, autoWatch: false }, item),
+                );
+                state.savedRooms = normalizeSavedRooms(state.savedRooms);
+                lastLiveStatusMap.set(rid, 1);
+              }
+              if (state.watchingIds.includes(rid)) removeWatchingRoom(rid);
+              else addWatchingRoom(rid);
+            });
+          });
+        })
+        .catch((err) => {
+          if (state.activeTab !== "rooms" || state.roomSubTab !== "following")
+            return;
+          container.innerHTML = `
+          ${subTabsHtml}
+          <div class="bw-pop-error">
+            ${escapeHtml(err.message || "获取关注列表失败")}
+            <div style="margin-top:8px;">
+              <button type="button" class="bw-mini-btn active" id="bw-retry-following">重新加载</button>
+            </div>
+          </div>
+        `;
+          bindRoomSubEvents(container);
+          container
+            .querySelector("#bw-retry-following")
+            ?.addEventListener("click", () => renderSidebarContent());
+        });
+    } else if (state.roomSubTab === "alerts") {
+      liveAlertLogs.forEach((x) => {
+        x.read = true;
+      });
+      updateUnreadAlertBadge();
+
+      const headerBar = `
+        <div class="bw-filter-bar">
+          <span class="bw-hint" style="flex:1;">监控中：${state.savedRooms.filter((r) => r.notify).length} 位收藏主播${state.notifyAllFollowing ? " + 全部B站关注" : ""}</span>
+          <button class="bw-mini-btn" id="bw-alert-check-now">立即检测</button>
+          <button class="bw-mini-btn" id="bw-alert-clear">清空</button>
+        </div>
+      `;
+
+      const logsHtml =
+        liveAlertLogs.length === 0
+          ? `<div class="bw-pop-loading">暂无新的开播动态。当收藏或关注的主播开播时，这里和桌面会立即通知你。</div>`
+          : `<div class="bw-room-grid">` +
+            liveAlertLogs
+              .map(
+                (a) => `
+            <div class="bw-room-card">
+              <img class="bw-avatar" src="${formatAvatarUrl(a.face)}" alt="" />
+              <div class="bw-room-info">
+                <div class="bw-room-name">${escapeHtml(a.uname)} <span class="bw-badge-live">${formatTimeShort(a.ts)} 开播</span></div>
+                <div class="bw-room-title">${escapeHtml(a.title)}</div>
+              </div>
+              <div class="bw-room-ops">
+                <button class="bw-mini-btn active" data-log-watch="${a.room_id}">观看</button>
+                <button class="bw-mini-btn" data-log-main="${a.room_id}">主屏</button>
+              </div>
+            </div>
+          `,
+              )
+              .join("") +
+            `</div>`;
+
+      container.innerHTML = `${subTabsHtml}${headerBar}${logsHtml}`;
+
+      container
+        .querySelector("#bw-alert-check-now")
+        .addEventListener("click", async () => {
+          showToast("正在检测最新开播状态…");
+          await checkLiveStatusChanges(false);
+          renderSidebarContent();
+        });
+
+      container
+        .querySelector("#bw-alert-clear")
+        .addEventListener("click", () => {
+          liveAlertLogs.length = 0;
+          renderSidebarContent();
+        });
+
+      container.querySelectorAll("[data-log-watch]").forEach((b) => {
+        b.addEventListener("click", () =>
+          addWatchingRoom(Number(b.dataset.logWatch)),
+        );
+      });
+      container.querySelectorAll("[data-log-main]").forEach((b) => {
+        b.addEventListener("click", () =>
+          setMainRoom(Number(b.dataset.logMain), true),
+        );
+      });
+    } else if (state.roomSubTab === "quick") {
+      const quickMenuHtml = `
+        <div class="bw-subtabs sm">
+          <button type="button" class="bw-subtab ${state.quickSubTab === "rooms" ? "active" : ""}" data-quick-sub="rooms">直播间控制 (${state.watchingIds.length})</button>
+          <button type="button" class="bw-subtab ${state.quickSubTab === "vod" ? "active" : ""}" data-quick-sub="vod">主站视频${hasActiveVod() ? " · 同屏中" : ""}</button>
+        </div>
+      `;
+
+      if (state.quickSubTab === "vod") {
+        if (hasActiveVod()) ensureActiveVodCollectionLoaded();
+
+        let activeVodCard = "";
+        let currentEpisodes = [];
+
+        if (hasActiveVod()) {
+          const activeKey = getVodCacheKey(state.activeVod);
+          const col = vodDetailCache.get(activeKey);
+          const isLoadingCol =
+            vodCollectionLoadingKey === activeKey &&
+            !vodDetailCache.has(activeKey);
+          const vodIsMain = getEffectiveMainSlotId() === VOD_SLOT_ID;
+          const vodAo = Boolean(state.vodAudioOnly);
+
+          let collectionHtml = "";
+          if (isLoadingCol) {
+            collectionHtml = `<div class="bw-vod-col-loading">正在读取合集与选集列表…</div>`;
+          } else if (
+            col &&
+            Array.isArray(col.sections) &&
+            col.sections.length > 0
+          ) {
+            const safeSecIdx = Math.min(
+              Math.max(0, activeSeasonSectionIdx),
+              col.sections.length - 1,
+            );
+            const curSection = col.sections[safeSecIdx];
+            currentEpisodes = curSection?.episodes || [];
+
+            const sectionTabsHtml =
+              col.sections.length > 1
+                ? `<div class="bw-vod-sec-tabs">` +
+                  col.sections
+                    .map(
+                      (sec, idx) => `
+                  <button type="button" class="bw-mini-btn ${idx === safeSecIdx ? "active" : ""}" data-vod-sec="${idx}">
+                    ${escapeHtml(sec.title)}
+                  </button>
+                `,
+                    )
+                    .join("") +
+                  `</div>`
+                : "";
+
+            const epRowsHtml = currentEpisodes
+              .map((ep, idx) => {
+                const isPlaying =
+                  (state.activeVod.bvid &&
+                    ep.bvid === state.activeVod.bvid &&
+                    Number(state.activeVod.page || 1) ===
+                      Number(ep.page || 1)) ||
+                  (!state.activeVod.bvid &&
+                    ep.aid &&
+                    Number(ep.aid) === Number(state.activeVod.aid) &&
+                    Number(state.activeVod.page || 1) === Number(ep.page || 1));
+                return `
+                <button type="button" class="bw-vod-ep-row ${isPlaying ? "active" : ""}" data-vod-ep-idx="${idx}">
+                  <span class="bw-vod-ep-title">${isPlaying ? "▶ " : ""}${escapeHtml(ep.title)}</span>
+                  <span class="bw-vod-ep-dur">${escapeHtml(ep.duration || "")}</span>
+                </button>
+              `;
+              })
+              .join("");
+
+            collectionHtml = `
+              <div class="bw-vod-col-box">
+                <div class="bw-vod-col-head">
+                  <span class="bw-vod-col-title">${escapeHtml(col.title)}</span>
+                  <span class="bw-hint">${col.currentPos ? `${col.currentPos}/` : ""}${col.totalCount}集</span>
+                </div>
+                ${sectionTabsHtml}
+                <div class="bw-vod-ep-list">${epRowsHtml}</div>
+              </div>
+            `;
+          }
+
+          activeVodCard = `
+            <div class="bw-card bw-vod-active-card">
+              <div class="bw-mixer-head">
+                <span class="bw-card-title">正在同屏播放主站视频</span>
+                <div class="bw-row-gap sm">
+                  <button type="button" class="bw-mini-btn ${vodIsMain ? "active" : ""}" id="bw-vod-main-btn">${vodIsMain ? "★ 主屏" : "主屏"}</button>
+                  <button type="button" class="bw-mini-btn ${vodAo ? "active" : ""}" id="bw-vod-ao-btn">${vodAo ? "纯音频" : "画面"}</button>
+                  <button type="button" class="bw-mini-btn danger" id="bw-vod-close-btn" title="关闭视频同屏">✕</button>
+                </div>
+              </div>
+              <div class="bw-vod-active-title">${escapeHtml(state.activeVod.title)}</div>
+              <div class="bw-hint">${escapeHtml(state.activeVod.author || "")} ${state.activeVod.bvid ? `· ${escapeHtml(state.activeVod.bvid)}` : ""}</div>
+              ${collectionHtml}
+            </div>
+          `;
+        }
+
+        const resultsHtml = vodSearching
+          ? `<div class="bw-pop-loading">正在搜索 B站主站视频…</div>`
+          : vodSearchError
+            ? `<div class="bw-pop-error">${escapeHtml(vodSearchError)}</div>`
+            : vodSearchResults.length === 0
+              ? `<div class="bw-pop-loading">输入关键词、BV号或 av号搜索主站视频，点击「同屏」即可边看直播边看视频（支持倍速与CC字幕）</div>`
+              : `<div class="bw-vod-list">` +
+                vodSearchResults
+                  .map(
+                    (v, idx) => `
+                  <div class="bw-vod-item">
+                    <img class="bw-vod-thumb" src="${formatCoverUrl(v.pic)}" alt="" loading="lazy" />
+                    <div class="bw-room-info">
+                      <div class="bw-vod-title" title="${escapeHtml(v.title)}">${escapeHtml(v.title)}</div>
+                      <div class="bw-vod-meta">${escapeHtml(v.author)}${v.duration ? ` · ${escapeHtml(v.duration)}` : ""}${v.bvid ? ` · ${escapeHtml(v.bvid)}` : ""}</div>
+                    </div>
+                    <button type="button" class="bw-mini-btn active" data-vod-play-idx="${idx}">同屏</button>
+                  </div>
+                `,
+                  )
+                  .join("") +
+                `</div>`;
+
+        container.innerHTML = `
+          ${subTabsHtml}
+          ${quickMenuHtml}
+          <div class="bw-card">
+            <div class="bw-row-gap">
+              <input type="text" id="bw-vod-search-input" class="bw-input sm" placeholder="搜索主站视频或输入 BV/av 号…" value="${escapeHtml(state.vodKeyword || "")}" />
+              <button type="button" id="bw-vod-search-btn" class="bw-primary-btn sm">搜索</button>
+            </div>
+          </div>
+          ${activeVodCard}
+          ${resultsHtml}
+        `;
+
+        bindRoomSubEvents(container);
+        container.querySelectorAll("[data-quick-sub]").forEach((b) => {
+          b.addEventListener("click", () => {
+            state.quickSubTab = b.dataset.quickSub;
+            saveState();
+            renderRoomsTab(container);
+          });
+        });
+
+        const vodInput = container.querySelector("#bw-vod-search-input");
+        const vodBtn = container.querySelector("#bw-vod-search-btn");
+        const doVodSearch = async () => {
+          const kw = vodInput.value.trim();
+          state.vodKeyword = kw;
+          saveState();
+          if (!kw) {
+            vodSearchResults = [];
+            vodSearchError = "";
+            renderRoomsTab(container);
+            return;
+          }
+          vodSearching = true;
+          vodSearchError = "";
+          renderRoomsTab(container);
+          try {
+            vodSearchResults = await searchMainSiteVideos(kw);
+          } catch (err) {
+            vodSearchError = err.message || "搜索失败";
+            vodSearchResults = [];
+          } finally {
+            vodSearching = false;
+            renderRoomsTab(container);
+          }
+        };
+
+        vodBtn?.addEventListener("click", doVodSearch);
+        vodInput?.addEventListener("keydown", (e) => {
+          if (e.key === "Enter") doVodSearch();
+        });
+
+        container
+          .querySelector("#bw-vod-main-btn")
+          ?.addEventListener("click", () => {
+            setMainSlot(VOD_SLOT_ID, true);
+          });
+
+        container
+          .querySelector("#bw-vod-ao-btn")
+          ?.addEventListener("click", () => {
+            toggleVodAudioOnly();
+          });
+
+        container
+          .querySelector("#bw-vod-close-btn")
+          ?.addEventListener("click", () => {
+            closeVodSideBySide();
+          });
+
+        container.querySelectorAll("[data-vod-sec]").forEach((b) => {
+          b.addEventListener("click", () => {
+            activeSeasonSectionIdx = Number(b.dataset.vodSec);
+            renderRoomsTab(container);
+          });
+        });
+
+        container.querySelectorAll("[data-vod-ep-idx]").forEach((b) => {
+          b.addEventListener("click", () => {
+            const ep = currentEpisodes[Number(b.dataset.vodEpIdx)];
+            if (ep) {
+              playVodSideBySide(ep, { keepSectionIdx: true });
+            }
+          });
+        });
+
+        container.querySelectorAll("[data-vod-play-idx]").forEach((b) => {
+          b.addEventListener("click", () => {
+            const item = vodSearchResults[Number(b.dataset.vodPlayIdx)];
+            if (item) playVodSideBySide(item);
+          });
+        });
+        return;
+      }
+
+      const watchingList = state.watchingIds.map(Number).filter(Boolean);
+      const allMuted =
+        watchingList.length > 0 &&
+        watchingList.every((id) => Boolean(getAudioPref(id).muted));
+      const hideAudioOnly = !state.audioOccupyScreen;
+      const effectiveMain = getEffectiveMainSlotId();
+
+      const vodQuickRowHtml = hasActiveVod()
+        ? (() => {
+            const vodIsMain = effectiveMain === VOD_SLOT_ID;
+            const vodAo = Boolean(state.vodAudioOnly);
+            return `
+              <div class="bw-room-card watching">
+                <div class="bw-room-info">
+                  <div class="bw-room-name"><span class="bw-badge-vod">主站视频</span> ${escapeHtml(state.activeVod.title)}</div>
+                  <div class="bw-room-title">${escapeHtml(state.activeVod.author || "")}${state.activeVod.bvid ? ` · ${escapeHtml(state.activeVod.bvid)}` : ""}</div>
+                </div>
+                <div class="bw-room-ops">
+                  <button type="button" class="bw-mini-btn ${vodIsMain ? "active" : ""}" id="bw-qk-vod-main">${vodIsMain ? "★ 主屏" : "主屏"}</button>
+                  <button type="button" class="bw-mini-btn ${vodAo ? "active" : ""}" id="bw-qk-vod-ao">${vodAo ? "纯音频" : "画面"}</button>
+                  <button type="button" class="bw-mini-btn danger" id="bw-qk-vod-close" title="关闭视频">✕</button>
+                </div>
+              </div>
+            `;
+          })()
+        : "";
+
+      const quickRowsHtml =
+        watchingList.length === 0 && !hasActiveVod()
+          ? `<div class="bw-pop-loading">当前没有正在观看的直播间或主站视频</div>`
+          : watchingList
+              .map((rid) => {
+                const name = getRoomDisplayName(rid);
+                const isMain = Number(effectiveMain) === rid;
+                const ao = isRoomAudioOnly(rid);
+                const inst = activeInstances.get(rid);
+                const sPref = getStreamPref(rid);
+                const info = inst?.streamInfo;
+
+                const qnList = info?.acceptQn?.length
+                  ? info.acceptQn
+                  : [10000, 400, 250, 150];
+                const curQn = Number(
+                  sPref.qn || info?.currentQn || state.defaultQn || 10000,
+                );
+                const qnOpts = qnList
+                  .map(
+                    (q) =>
+                      `<option value="${q}" ${Number(q) === curQn ? "selected" : ""}>${QN_LABELS[q] || q}</option>`,
+                  )
+                  .join("");
+
+                const lineIdx = info?.lines?.length
+                  ? sPref.lineIdx >= 0 && sPref.lineIdx < info.lines.length
+                    ? sPref.lineIdx
+                    : 0
+                  : 0;
+                const lineOpts = info?.lines?.length
+                  ? info.lines
+                      .map(
+                        (l, idx) =>
+                          `<option value="${idx}" ${idx === lineIdx ? "selected" : ""}>${escapeHtml(l.label)}</option>`,
+                      )
+                      .join("")
+                  : `<option value="0">默认线路</option>`;
+
+                return `
+              <div class="bw-room-card watching">
+                <div class="bw-room-info">
+                  <div class="bw-room-name">${escapeHtml(name)} (${rid})</div>
+                  <div class="bw-row-gap sm" style="margin-top:6px;">
+                    <select class="bw-select sm" data-qk-qn="${rid}" title="切换清晰度">${qnOpts}</select>
+                    <select class="bw-select sm" data-qk-line="${rid}" title="切换线路">${lineOpts}</select>
+                  </div>
+                </div>
+                <div class="bw-room-ops">
+                  <button type="button" class="bw-mini-btn ${isMain ? "active" : ""}" data-qk-main="${rid}">${isMain ? "★ 主屏" : "主屏"}</button>
+                  <button type="button" class="bw-mini-btn ${ao ? "active" : ""}" data-qk-ao="${rid}">${ao ? "纯音频" : "画面"}</button>
+                  <button type="button" class="bw-mini-btn danger" data-qk-close="${rid}" title="关闭直播间">✕</button>
+                </div>
+              </div>
+            `;
+              })
+              .join("");
+
+      container.innerHTML = `
+        ${subTabsHtml}
+        ${quickMenuHtml}
+        <div class="bw-card">
+          <div class="bw-card-title">在看直播间快捷控制 (${watchingList.length})</div>
+          <div class="bw-row-gap">
+            <button type="button" class="bw-mini-btn ${allMuted ? "active" : ""}" id="bw-qk-mute-all">${allMuted ? "取消全部静音" : "全部静音"}</button>
+            <button type="button" class="bw-mini-btn ${hideAudioOnly ? "active" : ""}" id="bw-qk-hide-ao">${hideAudioOnly ? "已隐藏纯音频" : "隐藏纯音频"}</button>
+          </div>
+        </div>
+        <div class="bw-room-grid">${vodQuickRowHtml}${quickRowsHtml}</div>
+      `;
+
+      container.querySelectorAll("[data-quick-sub]").forEach((b) => {
+        b.addEventListener("click", () => {
+          state.quickSubTab = b.dataset.quickSub;
+          saveState();
+          renderRoomsTab(container);
+        });
+      });
+
+      container
+        .querySelector("#bw-qk-vod-main")
+        ?.addEventListener("click", () => {
+          setMainSlot(VOD_SLOT_ID, true);
+        });
+
+      container
+        .querySelector("#bw-qk-vod-ao")
+        ?.addEventListener("click", () => {
+          toggleVodAudioOnly();
+        });
+
+      container
+        .querySelector("#bw-qk-vod-close")
+        ?.addEventListener("click", () => {
+          closeVodSideBySide();
+        });
+
+      container
+        .querySelector("#bw-qk-mute-all")
+        ?.addEventListener("click", () => {
+          const nextMute = !allMuted;
+          for (const rid of watchingList) {
+            getAudioPref(rid).muted = nextMute;
+            applyRoomAudioState(rid);
+            const inst = activeInstances.get(rid);
+            if (inst) inst.btnMute.textContent = nextMute ? "🔇" : "🔊";
+          }
+          saveState();
+          renderRoomsTab(container);
+        });
+
+      container
+        .querySelector("#bw-qk-hide-ao")
+        ?.addEventListener("click", () => {
+          state.audioOccupyScreen = !state.audioOccupyScreen;
+          saveState();
+          syncGridSlots();
+          renderRoomsTab(container);
+        });
+
+      container.querySelectorAll("[data-qk-qn]").forEach((sel) => {
+        sel.addEventListener("change", () => {
+          const rid = Number(sel.dataset.qkQn);
+          getStreamPref(rid).qn = Number(sel.value);
+          saveState();
+          loadStreamIntoInstance(rid, true, 0);
+        });
+      });
+
+      container.querySelectorAll("[data-qk-line]").forEach((sel) => {
+        sel.addEventListener("change", () => {
+          const rid = Number(sel.dataset.qkLine);
+          getStreamPref(rid).lineIdx = Number(sel.value);
+          saveState();
+          loadStreamIntoInstance(rid, true, 0);
+        });
+      });
+
+      container.querySelectorAll("[data-qk-main]").forEach((b) => {
+        b.addEventListener("click", () => {
+          setMainRoom(Number(b.dataset.qkMain), true);
+          renderRoomsTab(container);
+        });
+      });
+
+      container.querySelectorAll("[data-qk-ao]").forEach((b) => {
+        b.addEventListener("click", () => {
+          const rid = Number(b.dataset.qkAo);
+          getStreamPref(rid).audioOnly = !isRoomAudioOnly(rid);
+          saveState();
+          syncGridSlots();
+          renderRoomsTab(container);
+        });
+      });
+
+      container.querySelectorAll("[data-qk-close]").forEach((b) => {
+        b.addEventListener("click", () => {
+          removeWatchingRoom(Number(b.dataset.qkClose));
+        });
+      });
+    } else {
+      const kw = roomFilterKeyword.trim().toLowerCase();
+      const filtered = state.savedRooms.filter((r) => {
+        if (
+          roomStatusFilter === "watching" &&
+          !state.watchingIds.includes(Number(r.room_id))
+        )
+          return false;
+        if (roomStatusFilter === "live" && Number(r.live_status) !== 1)
+          return false;
+        if (
+          kw &&
+          !String(r.uname).toLowerCase().includes(kw) &&
+          !String(r.title).toLowerCase().includes(kw) &&
+          !String(r.room_id).includes(kw)
+        )
+          return false;
+        return true;
+      });
+
+      const listHtml =
+        filtered.length === 0
+          ? `<div class="bw-pop-loading">暂无符合条件的主播，点击「+ 添加」或「关注开播」添加</div>`
+          : `<div class="bw-room-grid">` +
+            filtered
+              .map((r, idx) => {
+                const rawRid = r.room_id ?? r.roomid ?? r.id ?? "";
+                const rid = Number(rawRid) || -(idx + 1);
+                const matchRid = Number(rawRid) || 0;
+                const watching = state.watchingIds.includes(matchRid);
+                const isLive = Number(r.live_status ?? r.liveStatus ?? 0) === 1;
+                const isMain =
+                  Number(getEffectiveMainSlotId()) === matchRid && watching;
+                return `
+              <div class="bw-room-card ${watching ? "watching" : ""}">
+                <img class="bw-avatar" src="${formatAvatarUrl(r.face)}" alt="" />
+                <div class="bw-room-info">
+                  <div class="bw-room-name">
+                    ${escapeHtml(r.uname)}
+                    ${isLive ? '<span class="bw-badge-live">LIVE</span>' : '<span class="bw-badge-off">未播</span>'}
+                    ${isMain ? '<span class="bw-badge-main">主屏</span>' : ""}
+                  </div>
+                  <div class="bw-room-title">${escapeHtml(r.title || `房间 ${matchRid || rid}`)}</div>
+                </div>
+                <div class="bw-room-ops">
+                  <button type="button" class="bw-mini-btn ${r.notify ? "notify-on" : ""}" data-notify-room="${rid}" title="${r.notify ? "已开启开播提醒（点击关闭）" : "开启开播提醒"}">🔔</button>
+                  <button type="button" class="bw-mini-btn ${r.autoWatch ? "active" : ""}" data-autowatch-room="${rid}" title="${r.autoWatch ? "已开启：开播自动加入导播画面" : "开启开播自动上屏"}">⚡</button>
+                  <button type="button" class="bw-mini-btn ${watching ? "active" : ""}" data-watch-room="${rid}">${watching ? "在看" : "观看"}</button>
+                  <button type="button" class="bw-mini-btn danger" data-del-room="${rid}" title="移除">✕</button>
+                </div>
+              </div>
+            `;
+              })
+              .join("") +
+            `</div>`;
+
+      container.innerHTML = `
+        ${subTabsHtml}
+        <div class="bw-filter-bar">
+          <input type="text" id="bw-room-filter" class="bw-input sm" placeholder="筛选主播 / 标题 / 房号…" value="${escapeHtml(roomFilterKeyword)}" />
+          <button class="bw-mini-btn ${roomStatusFilter === "all" ? "active" : ""}" data-status-f="all">全部</button>
+          <button class="bw-mini-btn ${roomStatusFilter === "live" ? "active" : ""}" data-status-f="live">在播</button>
+          <button class="bw-mini-btn ${roomStatusFilter === "watching" ? "active" : ""}" data-status-f="watching">在看</button>
+        </div>
+        ${listHtml}
+      `;
+
+      const fInput = container.querySelector("#bw-room-filter");
+      fInput.addEventListener("input", (e) => {
+        roomFilterKeyword = e.target.value;
+        renderRoomsTab(container);
+        const next = container.querySelector("#bw-room-filter");
+        if (next) {
+          next.focus();
+          next.setSelectionRange(next.value.length, next.value.length);
+        }
+      });
+      container.querySelectorAll("[data-status-f]").forEach((b) => {
+        b.addEventListener("click", () => {
+          roomStatusFilter = b.dataset.statusF;
+          renderRoomsTab(container);
+        });
+      });
+      container.querySelectorAll("[data-notify-room]").forEach((b) => {
+        b.addEventListener("click", () => {
+          const rid = Number(b.dataset.notifyRoom);
+          const item = state.savedRooms.find((r) => Number(r.room_id) === rid);
+          if (!item) return;
+          item.notify = !item.notify;
+          saveState();
+          const inst = activeInstances.get(rid);
+          if (inst && inst.btnNotify)
+            inst.btnNotify.classList.toggle("active", item.notify);
+          showToast(
+            item.notify
+              ? `已开启 ${item.uname} 开播提醒`
+              : `已关闭 ${item.uname} 开播提醒`,
+          );
+          renderRoomsTab(container);
+        });
+      });
+      container.querySelectorAll("[data-autowatch-room]").forEach((btn, i) => {
+        btn.addEventListener("click", (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          const rid = Number(btn.dataset.autowatchRoom);
+          const card = btn.closest(".bw-room-card");
+          const unameText =
+            card
+              ?.querySelector(".bw-room-name")
+              ?.firstChild?.textContent?.trim() || `房间 ${rid}`;
+
+          let item =
+            state.savedRooms.find(
+              (r) =>
+                Number.isFinite(rid) &&
+                rid > 0 &&
+                (Number(r.room_id) === rid ||
+                  Number(r.roomid) === rid ||
+                  Number(r.id) === rid ||
+                  Number(r.short_id) === rid),
+            ) ||
+            state.savedRooms.find(
+              (r) => unameText && String(r.uname || "").trim() === unameText,
+            ) ||
+            state.savedRooms[i];
+
+          if (!item && rid > 0) {
+            item = {
+              room_id: rid,
+              uname: unameText,
+              title:
+                card?.querySelector(".bw-room-title")?.textContent?.trim() ||
+                "",
+              face: card?.querySelector("img.bw-avatar")?.src || "",
+              live_status: card?.querySelector(".bw-badge-live") ? 1 : 0,
+              notify: true,
+              autoWatch: false,
+            };
+            state.savedRooms.unshift(item);
+          }
+
+          if (!item) {
+            showToast("无法识别该直播间编号", true);
+            return;
+          }
+
+          item.autoWatch = !item.autoWatch;
+          if (item.autoWatch) item.notify = true;
+          state.savedRooms = normalizeSavedRooms(state.savedRooms);
+          saveState();
+          btn.classList.toggle("active", item.autoWatch);
+          showToast(
+            item.autoWatch
+              ? `已开启 ${item.uname || unameText} 开播自动上屏`
+              : `已关闭 ${item.uname || unameText} 开播自动上屏`,
+          );
+          renderRoomsTab(container);
+        });
+      });
+      container.querySelectorAll("[data-watch-room]").forEach((b) => {
+        b.addEventListener("click", () => {
+          const rid = Number(b.dataset.watchRoom);
+          if (state.watchingIds.includes(rid)) removeWatchingRoom(rid);
+          else addWatchingRoom(rid);
+        });
+      });
+      container.querySelectorAll("[data-del-room]").forEach((b) => {
+        b.addEventListener("click", () => {
+          const rid = Number(b.dataset.delRoom);
+          state.savedRooms = state.savedRooms.filter(
+            (r) => Number(r.room_id) !== rid,
+          );
+          lastLiveStatusMap.delete(rid);
+          removeWatchingRoom(rid);
+        });
+      });
+    }
+
+    bindRoomSubEvents(container);
+  }
+
+  function bindRoomSubEvents(container) {
+    container.querySelectorAll("[data-room-sub]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.roomSubTab = btn.dataset.roomSub;
+        saveState();
+        renderSidebarContent();
+      });
+    });
+  }
+
+  function renderDanmakuTab(container) {
+    const fallbackMain = Number(state.mainRoomId) || state.watchingIds[0] || 0;
+    const targetRid = Number(state.focusedRoomId || fallbackMain);
+    const roomOpts =
+      state.watchingIds
+        .map((id) => {
+          const label = `${getRoomDisplayName(id)} (${id})`;
+          return `<option value="${id}" ${Number(id) === targetRid ? "selected" : ""}>${escapeHtml(label)}</option>`;
+        })
+        .join("") || `<option value="">未选择直播间</option>`;
+
+    const filteredDms = danmakuHistory
+      .filter((dm) => {
+        if (state.dmType === "sc" && dm.type !== "sc") return false;
+        if (
+          state.dmScope === "current" &&
+          targetRid &&
+          Number(dm.roomId) !== targetRid
+        )
+          return false;
+        return true;
+      })
+      .slice(-120);
+
+    const listHtml = filteredDms.map(renderDanmuItemHtml).join("");
+
+    container.innerHTML = `
+      <div class="bw-dm-stream-pane">
+        <div class="bw-dm-top">
+          <select id="bw-dm-room-select" class="bw-select sm">${roomOpts}</select>
+          <div class="bw-dm-pills">
+            <button class="bw-mini-btn ${state.dmScope === "current" ? "active" : ""}" data-dm-scope="current">当前房</button>
+            <button class="bw-mini-btn ${state.dmScope === "all" ? "active" : ""}" data-dm-scope="all">全聚合</button>
+            <button class="bw-mini-btn ${state.dmType === "sc" ? "active" : ""}" id="bw-dm-sc-toggle">仅SC</button>
+          </div>
+        </div>
+        <div id="bw-dm-list" class="bw-dm-list">${listHtml}</div>
+      </div>
+
+      <div class="bw-dm-composer-pane">
+        <div id="bw-composer-popup" class="bw-composer-popup" style="display:none;"></div>
+        <div class="bw-composer-tools">
+          <button type="button" class="bw-tool-btn" id="bw-btn-medal">🏅 粉丝牌</button>
+          <button type="button" class="bw-tool-btn" id="bw-btn-emo">😊 表情</button>
+        </div>
+        <div class="bw-composer-input-row">
+          <input type="text" id="bw-dm-input" class="bw-input" maxlength="40" placeholder="发送弹幕到当前房间（回车）…" />
+          <button type="button" id="bw-dm-send" class="bw-primary-btn">发送</button>
+        </div>
+      </div>
+    `;
+
+    const listEl = container.querySelector("#bw-dm-list");
+    if (listEl) listEl.scrollTop = listEl.scrollHeight;
+
+    const popupEl = container.querySelector("#bw-composer-popup");
+    popupEl.addEventListener("click", (e) => e.stopPropagation());
+    popupEl.addEventListener("pointerdown", (e) => e.stopPropagation());
+
+    container
+      .querySelector("#bw-dm-room-select")
+      .addEventListener("change", (e) => {
+        state.focusedRoomId = Number(e.target.value);
+        saveState();
+        renderDanmakuTab(container);
+      });
+
+    container.querySelectorAll("[data-dm-scope]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.dmScope = btn.dataset.dmScope;
+        saveState();
+        renderDanmakuTab(container);
+      });
+    });
+
+    container
+      .querySelector("#bw-dm-sc-toggle")
+      .addEventListener("click", () => {
+        state.dmType = state.dmType === "sc" ? "normal" : "sc";
+        saveState();
+        renderDanmakuTab(container);
+      });
+
+    container.querySelector("#bw-btn-medal").addEventListener("click", (e) => {
+      e.stopPropagation();
+      openComposerPopup("medal");
+    });
+
+    container.querySelector("#bw-btn-emo").addEventListener("click", (e) => {
+      e.stopPropagation();
+      openComposerPopup("emoticon");
+    });
+
+    const inputEl = container.querySelector("#bw-dm-input");
+    const sendBtn = container.querySelector("#bw-dm-send");
+    const doSend = async () => {
+      const rid = Number(
+        container.querySelector("#bw-dm-room-select")?.value || targetRid,
+      );
+      const txt = inputEl.value.trim();
+      if (!rid) return showToast("请先选择目标直播间", true);
+      if (!txt) return;
+      sendBtn.disabled = true;
+      try {
+        await sendLiveDanmaku(rid, txt);
+        inputEl.value = "";
+        const dmListEl = document.getElementById("bw-dm-list");
+        if (dmListEl) {
+          requestAnimationFrame(() => {
+            dmListEl.scrollTop = dmListEl.scrollHeight;
+          });
+        }
+        showToast("弹幕已发送");
+      } catch (err) {
+        showToast(err.message || "发送失败", true);
+      } finally {
+        sendBtn.disabled = false;
+        inputEl.focus();
+      }
+    };
+    sendBtn.addEventListener("click", doSend);
+    inputEl.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") doSend();
+    });
+  }
+
+  function renderLayoutTab(container) {
+    const presets =
+      state.layoutSubTab === "focus" ? FOCUS_PRESETS : EQUAL_PRESETS;
+    const presetCards = presets
+      .map((p) => {
+        const boxesHtml = (p.boxes || [])
+          .map(
+            ([x, y, w, h], idx) => `
+        <div class="bw-prev-box ${p.mode === "focus" && idx === 0 ? "main" : ""}"
+             style="left:${x}%;top:${y}%;width:${w}%;height:${h}%;"></div>
+      `,
+          )
+          .join("");
+        return `
+        <button class="bw-layout-card ${state.layoutPreset === p.id ? "active" : ""}" data-preset-id="${p.id}">
+          <div class="bw-layout-preview">${boxesHtml}</div>
+          <div class="bw-layout-name">${escapeHtml(p.name)}</div>
+        </button>
+      `;
+      })
+      .join("");
+
+    container.innerHTML = `
+      <div class="bw-subtabs">
+        <button class="bw-subtab ${state.layoutSubTab === "equal" ? "active" : ""}" data-layout-sub="equal">等分分屏</button>
+        <button class="bw-subtab ${state.layoutSubTab === "focus" ? "active" : ""}" data-layout-sub="focus">主看大屏</button>
+      </div>
+      <div class="bw-layout-grid">${presetCards}</div>
+    `;
+
+    container.querySelectorAll("[data-layout-sub]").forEach((b) => {
+      b.addEventListener("click", () => {
+        state.layoutSubTab = b.dataset.layoutSub;
+        saveState();
+        renderLayoutTab(container);
+      });
+    });
+
+    container.querySelectorAll("[data-preset-id]").forEach((b) => {
+      b.addEventListener("click", () => {
+        state.layoutPreset = b.dataset.presetId;
+        const found = ALL_PRESETS.find((x) => x.id === state.layoutPreset);
+        if (found && found.mode === "focus") state.lastFocusPreset = found.id;
+        saveState();
+        syncGridSlots();
+        renderLayoutTab(container);
+      });
+    });
+  }
+
+  function renderMixerTab(container) {
+    const hasVodNative = hasActiveVod() && !state.vodUseEmbed;
+    if (state.watchingIds.length === 0 && !hasVodNative) {
+      container.innerHTML = `<div class="bw-pop-loading">暂无正在播放的音频流</div>`;
+      return;
+    }
+
+    const vodCardHtml = hasVodNative
+      ? (() => {
+          const aPref = getAudioPref(VOD_SLOT_ID);
+          const audioOnly = Boolean(state.vodAudioOnly);
+          const volPct = Math.round(aPref.volume * 100);
+          const panVal = Math.round(aPref.pan * 100);
+          return `
+            <div class="bw-card bw-mixer-card">
+              <div class="bw-mixer-head">
+                <span class="bw-room-name"><span class="bw-badge-vod">主站视频</span> ${escapeHtml(state.activeVod.title)}</span>
+                <div class="bw-row-gap sm">
+                  <button class="bw-mini-btn ${audioOnly ? "active" : ""}" data-mix-ao="${VOD_SLOT_ID}">${audioOnly ? "恢复画面" : "纯音频"}</button>
+                  <button class="bw-mini-btn ${aPref.muted ? "danger" : ""}" data-mix-mute="${VOD_SLOT_ID}">${aPref.muted ? "已静音" : "静音"}</button>
+                </div>
+              </div>
+              <div class="bw-slider-row">
+                <span>增益 ${volPct}%</span>
+                <input type="range" min="0" max="500" value="${volPct}" data-mix-vol="${VOD_SLOT_ID}" />
+              </div>
+              <div class="bw-slider-row">
+                <span>声像 ${panVal === 0 ? "居中" : panVal < 0 ? `左 ${Math.abs(panVal)}%` : `右 ${panVal}%`}</span>
+                <input type="range" min="-100" max="100" value="${panVal}" data-mix-pan="${VOD_SLOT_ID}" />
+              </div>
+            </div>
+          `;
+        })()
+      : "";
+
+    const cards = state.watchingIds
+      .map((id) => {
+        const rid = Number(id);
+        const roomName = getRoomDisplayName(rid);
+        const aPref = getAudioPref(rid);
+        const audioOnly = isRoomAudioOnly(rid);
+        const volPct = Math.round(aPref.volume * 100);
+        const panVal = Math.round(aPref.pan * 100);
+
+        return `
+        <div class="bw-card bw-mixer-card">
+          <div class="bw-mixer-head">
+            <span class="bw-room-name">${escapeHtml(roomName)}</span>
+            <div class="bw-row-gap sm">
+              <button class="bw-mini-btn ${audioOnly ? "active" : ""}" data-mix-ao="${rid}">${audioOnly ? "恢复画面" : "纯音频"}</button>
+              <button class="bw-mini-btn ${aPref.muted ? "danger" : ""}" data-mix-mute="${rid}">${aPref.muted ? "已静音" : "静音"}</button>
+            </div>
+          </div>
+          <div class="bw-slider-row">
+            <span>增益 ${volPct}%</span>
+            <input type="range" min="0" max="500" value="${volPct}" data-mix-vol="${rid}" />
+          </div>
+          <div class="bw-slider-row">
+            <span>声像 ${panVal === 0 ? "居中" : panVal < 0 ? `左 ${Math.abs(panVal)}%` : `右 ${panVal}%`}</span>
+            <input type="range" min="-100" max="100" value="${panVal}" data-mix-pan="${rid}" />
+          </div>
+        </div>
+      `;
+      })
+      .join("");
+
+    container.innerHTML = `<div class="bw-mixer-grid">${vodCardHtml}${cards}</div>`;
+
+    container.querySelectorAll("[data-mix-ao]").forEach((b) => {
+      b.addEventListener("click", () => {
+        const key = b.dataset.mixAo;
+        if (key === VOD_SLOT_ID) {
+          toggleVodAudioOnly();
+          return;
+        }
+        const rid = Number(key);
+        const sPref = getStreamPref(rid);
+        sPref.audioOnly = !isRoomAudioOnly(rid);
+        saveState();
+        syncGridSlots();
+        renderMixerTab(container);
+      });
+    });
+
+    container.querySelectorAll("[data-mix-mute]").forEach((b) => {
+      b.addEventListener("click", () => {
+        const key =
+          b.dataset.mixMute === VOD_SLOT_ID
+            ? VOD_SLOT_ID
+            : Number(b.dataset.mixMute);
+        const aPref = getAudioPref(key);
+        aPref.muted = !aPref.muted;
+        saveState();
+        applyRoomAudioState(key);
+        if (key !== VOD_SLOT_ID) {
+          const inst = activeInstances.get(key);
+          if (inst) inst.btnMute.textContent = aPref.muted ? "🔇" : "🔊";
+        }
+        renderMixerTab(container);
+      });
+    });
+
+    container.querySelectorAll("[data-mix-vol]").forEach((inp) => {
+      inp.addEventListener("input", () => {
+        const key =
+          inp.dataset.mixVol === VOD_SLOT_ID
+            ? VOD_SLOT_ID
+            : Number(inp.dataset.mixVol);
+        const aPref = getAudioPref(key);
+        aPref.volume = Number(inp.value) / 100;
+        if (aPref.volume > 0 && aPref.muted) aPref.muted = false;
+        saveState();
+        applyRoomAudioState(key);
+        inp.previousElementSibling.textContent = `增益 ${inp.value}%`;
+      });
+    });
+
+    container.querySelectorAll("[data-mix-pan]").forEach((inp) => {
+      inp.addEventListener("input", () => {
+        const key =
+          inp.dataset.mixPan === VOD_SLOT_ID
+            ? VOD_SLOT_ID
+            : Number(inp.dataset.mixPan);
+        const aPref = getAudioPref(key);
+        aPref.pan = Number(inp.value) / 100;
+        saveState();
+        applyRoomAudioState(key);
+        const v = Number(inp.value);
+        inp.previousElementSibling.textContent = `声像 ${v === 0 ? "居中" : v < 0 ? `左 ${Math.abs(v)}%` : `右 ${v}%`}`;
+      });
+    });
+  }
+
+  function renderSettingsTab(container) {
+    const dockOpts = [
+      { id: "left", label: "◧ 左侧吸附" },
+      { id: "right", label: "◨ 右侧吸附" },
+      { id: "top", label: "⬒ 顶部吸附" },
+      { id: "bottom", label: "⬓ 底部吸附" },
+    ];
+
+    container.innerHTML = `
+      <div class="bw-settings-grid">
+        <div class="bw-card">
+          <div class="bw-card-title">🔔 开播提醒设置</div>
+          <label class="bw-check-row">
+            <span>启用开播实时提醒</span>
+            <input type="checkbox" id="bw-cfg-notify" ${state.notifyEnabled ? "checked" : ""} />
+          </label>
+          <label class="bw-check-row">
+            <span>发送浏览器桌面系统通知</span>
+            <input type="checkbox" id="bw-cfg-desktop-notify" ${state.notifyDesktop ? "checked" : ""} />
+          </label>
+          <label class="bw-check-row">
+            <span>开播时播放柔和提示音</span>
+            <input type="checkbox" id="bw-cfg-sound-notify" ${state.notifySound ? "checked" : ""} />
+          </label>
+          <label class="bw-check-row">
+            <span>监控所有 B站已关注主播开播</span>
+            <input type="checkbox" id="bw-cfg-all-following" ${state.notifyAllFollowing ? "checked" : ""} />
+          </label>
+          <label class="bw-check-row">
+            <span>开播状态检测频率</span>
+            <select id="bw-cfg-notify-sec" class="bw-select sm">
+              ${[20, 30, 60].map((s) => `<option value="${s}" ${Number(state.notifyIntervalSec) === s ? "selected" : ""}>每 ${s} 秒</option>`).join("")}
+            </select>
+          </label>
+          <div class="bw-row-gap">
+            <button type="button" class="bw-mini-btn active" id="bw-btn-test-alert">发送测试开播提醒</button>
+          </div>
+        </div>
+
+        <div class="bw-card">
+          <div class="bw-card-title">侧边栏吸附位置</div>
+          <div class="bw-seg-group">
+            ${dockOpts
+              .map(
+                (d) => `
+              <button class="bw-mini-btn ${state.sidebarDock === d.id ? "active" : ""}" data-set-dock-cfg="${d.id}">${d.label}</button>
+            `,
+              )
+              .join("")}
+          </div>
+          <div class="bw-hint">提示：吸附顶部或底部时自动切换为横向导播坞，拖拽分隔边可自由缩放大小。</div>
+        </div>
+
+        <div class="bw-card">
+          <div class="bw-card-title">音画与流媒体策略</div>
+          <label class="bw-check-row">
+            <span>默认首开清晰度</span>
+            <select id="bw-cfg-qn" class="bw-select sm">
+              ${[10000, 400, 250, 150].map((q) => `<option value="${q}" ${Number(state.defaultQn) === q ? "selected" : ""}>${QN_LABELS[q]}</option>`).join("")}
+            </select>
+          </label>
+          <label class="bw-check-row">
+            <span>避开 MCDN / P2P 节点（优先稳定高速 CDN）</span>
+            <input type="checkbox" id="bw-cfg-mcdn" ${state.avoidMcdn ? "checked" : ""} />
+          </label>
+          <label class="bw-check-row">
+            <span>纯音频画面仍占据画面网格槽位</span>
+            <input type="checkbox" id="bw-cfg-ao-slot" ${state.audioOccupyScreen ? "checked" : ""} />
+          </label>
+        </div>
+      </div>
+    `;
+
+    container
+      .querySelector("#bw-cfg-notify")
+      .addEventListener("change", (e) => {
+        state.notifyEnabled = e.target.checked;
+        saveState();
+        if (state.notifyEnabled) startLiveMonitorLoop();
+      });
+
+    container
+      .querySelector("#bw-cfg-desktop-notify")
+      .addEventListener("change", async (e) => {
+        if (e.target.checked) {
+          const granted = await requestDesktopNotifyPermission();
+          state.notifyDesktop = granted;
+          e.target.checked = granted;
+        } else {
+          state.notifyDesktop = false;
+        }
+        saveState();
+      });
+
+    container
+      .querySelector("#bw-cfg-sound-notify")
+      .addEventListener("change", (e) => {
+        state.notifySound = e.target.checked;
+        saveState();
+        if (state.notifySound) playLiveAlertChime();
+      });
+
+    container
+      .querySelector("#bw-cfg-all-following")
+      .addEventListener("change", (e) => {
+        state.notifyAllFollowing = e.target.checked;
+        saveState();
+        if (state.notifyAllFollowing) checkLiveStatusChanges(true);
+      });
+
+    container
+      .querySelector("#bw-cfg-notify-sec")
+      .addEventListener("change", (e) => {
+        state.notifyIntervalSec = Number(e.target.value);
+        saveState();
+        startLiveMonitorLoop();
+      });
+
+    container
+      .querySelector("#bw-btn-test-alert")
+      .addEventListener("click", async () => {
+        if (state.notifyDesktop) await requestDesktopNotifyPermission();
+        const sample = state.savedRooms[0] || {
+          room_id: 6,
+          uname: "示例关注主播",
+          face: "",
+          title: "这是一条开播提醒预览，点击按钮可直接加入多画面导播！",
+        };
+        triggerLiveStartAlert(sample, true);
+      });
+
+    container.querySelectorAll("[data-set-dock-cfg]").forEach((b) => {
+      b.addEventListener("click", () => {
+        setSidebarDock(b.dataset.setDockCfg);
+        renderSettingsTab(container);
+      });
+    });
+
+    container.querySelector("#bw-cfg-qn").addEventListener("change", (e) => {
+      state.defaultQn = Number(e.target.value);
+      saveState();
+    });
+
+    container.querySelector("#bw-cfg-mcdn").addEventListener("change", (e) => {
+      state.avoidMcdn = e.target.checked;
+      saveState();
+    });
+
+    container
+      .querySelector("#bw-cfg-ao-slot")
+      .addEventListener("change", (e) => {
+        state.audioOccupyScreen = e.target.checked;
+        saveState();
+        syncGridSlots();
+      });
+  }
+
+  function setSidebarDock(dock) {
+    if (!["left", "right", "top", "bottom"].includes(dock)) return;
+    state.sidebarDock = dock;
+    state.sidebarCollapsed = false;
+    saveState();
+    applyShellDockClasses();
+    if (activePopupType) {
+      const pop = document.getElementById("bw-composer-popup");
+      if (pop) {
+        pop.classList.toggle("open-down", state.sidebarDock === "top");
+        pop.classList.toggle("open-up", state.sidebarDock !== "top");
+      }
+    }
+  }
+
+  function injectStylesAndMountShell() {
+    const style = document.createElement("style");
+    style.textContent = `
+      * { box-sizing: border-box; margin: 0; padding: 0; }
+      html, body {
+        width: 100%; height: 100%; overflow: hidden;
+        background: #0b0e14; color: #e5e7eb;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+        font-size: 13px;
+      }
+
+      .bw-app {
+        --sb-w: 376px;
+        --sb-h: 248px;
+        display: flex;
+        width: 100vw;
+        height: 100vh;
+        overflow: hidden;
+        background: #0b0e14;
+      }
+      .bw-app[data-dock="left"]   { flex-direction: row; }
+      .bw-app[data-dock="right"]  { flex-direction: row-reverse; }
+      .bw-app[data-dock="top"]    { flex-direction: column; }
+      .bw-app[data-dock="bottom"] { flex-direction: column-reverse; }
+
+      .bw-sidebar {
+        display: flex;
+        flex-direction: column;
+        background: #131722;
+        border-color: #232a3b;
+        border-style: solid;
+        border-width: 0;
+        flex-shrink: 0;
+        position: relative;
+        z-index: 20;
+        transition: width 0.16s ease, height 0.16s ease;
+      }
+      .bw-app[data-dock="left"] .bw-sidebar   { width: var(--sb-w); height: 100%; border-right-width: 1px; }
+      .bw-app[data-dock="right"] .bw-sidebar  { width: var(--sb-w); height: 100%; border-left-width: 1px; }
+      .bw-app[data-dock="top"] .bw-sidebar    { width: 100%; height: var(--sb-h); border-bottom-width: 1px; }
+      .bw-app[data-dock="bottom"] .bw-sidebar { width: 100%; height: var(--sb-h); border-top-width: 1px; }
+
+      .bw-app[data-dock="left"][data-collapsed="1"] .bw-sidebar,
+      .bw-app[data-dock="right"][data-collapsed="1"] .bw-sidebar { width: 48px; }
+      .bw-app[data-dock="top"][data-collapsed="1"] .bw-sidebar,
+      .bw-app[data-dock="bottom"][data-collapsed="1"] .bw-sidebar { height: 46px; }
+      .bw-app[data-collapsed="1"] .bw-sb-content { display: none !important; }
+      .bw-app[data-dock="left"][data-collapsed="1"] .bw-sb-header,
+      .bw-app[data-dock="right"][data-collapsed="1"] .bw-sb-header {
+        flex-direction: column; height: 100%; padding: 8px 4px; justify-content: flex-start; gap: 10px;
+      }
+      .bw-app[data-dock="left"][data-collapsed="1"] .bw-nav-tabs,
+      .bw-app[data-dock="right"][data-collapsed="1"] .bw-nav-tabs { flex-direction: column; }
+      .bw-app[data-dock="left"][data-collapsed="1"] .bw-brand-text,
+      .bw-app[data-dock="right"][data-collapsed="1"] .bw-brand-text,
+      .bw-app[data-dock="left"][data-collapsed="1"] .bw-nav-label,
+      .bw-app[data-dock="right"][data-collapsed="1"] .bw-nav-label,
+      .bw-app[data-dock="left"][data-collapsed="1"] .bw-dock-switcher,
+      .bw-app[data-dock="right"][data-collapsed="1"] .bw-dock-switcher { display: none; }
+
+      .bw-resizer { position: absolute; z-index: 30; background: transparent; }
+      .bw-resizer:hover, .bw-resizer.dragging { background: #3b82f6; }
+      .bw-app[data-dock="left"] .bw-resizer   { top: 0; right: -3px; width: 6px; height: 100%; cursor: ew-resize; }
+      .bw-app[data-dock="right"] .bw-resizer  { top: 0; left: -3px; width: 6px; height: 100%; cursor: ew-resize; }
+      .bw-app[data-dock="top"] .bw-resizer    { left: 0; bottom: -3px; width: 100%; height: 6px; cursor: ns-resize; }
+      .bw-app[data-dock="bottom"] .bw-resizer { left: 0; top: -3px; width: 100%; height: 6px; cursor: ns-resize; }
+      .bw-app[data-collapsed="1"] .bw-resizer { display: none; }
+
+      .bw-sb-header {
+        display: flex; align-items: center; justify-content: space-between;
+        height: 46px; padding: 0 8px;
+        background: #10141e; border-bottom: 1px solid #232a3b;
+        flex-shrink: 0; gap: 4px;
+      }
+      .bw-brand {
+        display: flex; flex-direction: column; align-items: center; justify-content: center;
+        padding-right: 6px; border-right: 1px solid #232a3b; flex-shrink: 0;
+      }
+      .bw-brand-logo {
+        width: 24px; height: 24px; border-radius: 6px;
+        background: #172554; border: 1px solid #2563eb;
+        color: #60a5fa; display: flex; align-items: center; justify-content: center;
+        font-weight: 700; font-size: 13px;
+      }
+      .bw-brand-text { font-size: 9px; color: #9ca3af; margin-top: 1px; }
+
+      .bw-nav-tabs { display: flex; align-items: center; gap: 2px; flex: 1; min-width: 0; }
+      .bw-nav-btn {
+        position: relative;
+        display: flex; flex-direction: column; align-items: center; justify-content: center;
+        gap: 2px; padding: 4px 6px;
+        border: 1px solid transparent; border-radius: 7px;
+        background: transparent; color: #9ca3af; cursor: pointer; font-size: 11px;
+        flex: 1; max-width: 66px;
+      }
+      .bw-nav-btn:hover { background: #1c2233; color: #f3f4f6; }
+      .bw-nav-btn.active { background: #1e2638; border-color: #2e3a54; color: #60a5fa; font-weight: 600; }
+      .bw-nav-ico { font-size: 13px; line-height: 1; }
+      .bw-nav-badge {
+        position: absolute; top: 2px; right: 4px;
+        background: #ef4444; color: #fff; font-size: 9px; font-weight: 700;
+        padding: 0 4px; border-radius: 8px; line-height: 14px;
+      }
+
+      .bw-header-right { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
+      .bw-dock-switcher {
+        display: flex; align-items: center;
+        background: #181e2c; border: 1px solid #262f45; border-radius: 6px; padding: 2px; gap: 1px;
+      }
+      .bw-dock-btn {
+        width: 20px; height: 20px; border: none; border-radius: 4px;
+        background: transparent; color: #9ca3af; cursor: pointer; font-size: 11px;
+        display: flex; align-items: center; justify-content: center;
+      }
+      .bw-dock-btn:hover { color: #fff; background: #263047; }
+      .bw-dock-btn.active { background: #2563eb; color: #fff; }
+
+      .bw-collapse-btn {
+        width: 24px; height: 26px; border: 1px solid #262f45; border-radius: 6px;
+        background: #181e2c; color: #cbd5e1; cursor: pointer; font-size: 14px; font-weight: 700;
+        display: flex; align-items: center; justify-content: center;
+      }
+      .bw-collapse-btn:hover { background: #263047; color: #fff; }
+
+      .bw-sb-content {
+        flex: 1; min-height: 0; min-width: 0; padding: 10px;
+        overflow-y: auto; display: flex; flex-direction: column; gap: 10px;
+      }
+
+      .bw-app[data-dock="top"] .bw-sb-content.tab-danmaku,
+      .bw-app[data-dock="bottom"] .bw-sb-content.tab-danmaku {
+        flex-direction: row; overflow: hidden; gap: 12px;
+      }
+      .bw-app[data-dock="top"] .bw-dm-composer-pane,
+      .bw-app[data-dock="bottom"] .bw-dm-composer-pane {
+        width: 340px; flex-shrink: 0; justify-content: flex-end;
+        border-top: none; border-left: 1px solid #232a3b; padding-top: 0; padding-left: 12px;
+      }
+      .bw-app[data-dock="top"] .bw-room-grid,
+      .bw-app[data-dock="bottom"] .bw-room-grid,
+      .bw-app[data-dock="top"] .bw-mixer-grid,
+      .bw-app[data-dock="bottom"] .bw-mixer-grid,
+      .bw-app[data-dock="top"] .bw-settings-grid,
+      .bw-app[data-dock="bottom"] .bw-settings-grid {
+        display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 8px;
+      }
+      .bw-app[data-dock="top"] .bw-layout-grid,
+      .bw-app[data-dock="bottom"] .bw-layout-grid {
+        grid-template-columns: repeat(auto-fill, minmax(120px, 1fr));
+      }
+
+      .bw-subtabs { display: flex; gap: 4px; flex-shrink: 0; }
+      .bw-subtab {
+        flex: 1; padding: 6px 4px; border-radius: 6px;
+        border: 1px solid #262f45; background: #181e2c; color: #9ca3af;
+        cursor: pointer; font-size: 11px; white-space: nowrap;
+      }
+      .bw-subtab.sm { padding: 5px 6px; }
+      .bw-subtab.active { background: #1d4ed8; border-color: #3b82f6; color: #fff; font-weight: 600; }
+
+      .bw-card {
+        background: #181e2c; border: 1px solid #262f45; border-radius: 8px; padding: 10px;
+        display: flex; flex-direction: column; gap: 8px;
+      }
+      .bw-card-title { font-weight: 600; color: #f3f4f6; font-size: 12px; }
+      .bw-hint { font-size: 11px; color: #9ca3af; line-height: 1.45; }
+      .bw-row-gap { display: flex; gap: 6px; align-items: center; }
+      .bw-row-gap.sm { gap: 4px; }
+
+      .bw-input, .bw-select {
+        width: 100%; background: #10141e; border: 1px solid #2a3349;
+        color: #f3f4f6; border-radius: 6px; padding: 7px 10px; font-size: 12px; outline: none;
+      }
+      .bw-input:focus, .bw-select:focus { border-color: #3b82f6; }
+      .bw-input.sm, .bw-select.sm { padding: 5px 8px; }
+
+      .bw-primary-btn {
+        background: #4f46e5; border: 1px solid #6366f1; color: #fff;
+        border-radius: 6px; padding: 7px 12px; font-size: 12px; font-weight: 600;
+        cursor: pointer; white-space: nowrap;
+      }
+      .bw-primary-btn.sm { padding: 5px 10px; font-size: 11px; }
+      .bw-primary-btn:hover { background: #4338ca; }
+      .bw-primary-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+
+      .bw-mini-btn {
+        background: #1c2333; border: 1px solid #2c364f; color: #cbd5e1;
+        border-radius: 5px; padding: 4px 7px; font-size: 11px; cursor: pointer; white-space: nowrap;
+      }
+      .bw-mini-btn:hover { background: #263047; color: #fff; }
+      .bw-mini-btn.active { background: #1d4ed8; border-color: #3b82f6; color: #fff; }
+      .bw-mini-btn.notify-on { background: #78350f; border-color: #f59e0b; color: #fde68a; }
+      .bw-mini-btn.danger:hover { background: #991b1b; border-color: #ef4444; color: #fff; }
+
+      .bw-filter-bar { display: flex; gap: 5px; align-items: center; flex-shrink: 0; }
+      .bw-room-grid, .bw-mixer-grid, .bw-settings-grid, .bw-vod-list { display: flex; flex-direction: column; gap: 8px; }
+      .bw-room-card, .bw-vod-item {
+        display: flex; align-items: center; gap: 8px;
+        background: #181e2c; border: 1px solid #262f45; border-radius: 8px; padding: 8px;
+      }
+      .bw-room-card.watching { border-color: #2563eb; background: #172036; }
+      .bw-avatar { width: 36px; height: 36px; border-radius: 50%; object-fit: cover; flex-shrink: 0; background: #0f172a; }
+      .bw-vod-thumb { width: 68px; height: 42px; border-radius: 5px; object-fit: cover; flex-shrink: 0; background: #0f172a; }
+      .bw-room-info { flex: 1; min-width: 0; }
+      .bw-room-name { font-weight: 600; color: #f3f4f6; font-size: 12px; display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+      .bw-room-title, .bw-vod-meta { font-size: 11px; color: #9ca3af; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 2px; }
+      .bw-vod-title { font-weight: 600; color: #f3f4f6; font-size: 12px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; line-height: 1.35; }
+      .bw-vod-active-card { border-color: #3b82f6; background: #172036; }
+      .bw-vod-active-title { font-size: 12px; color: #e5e7eb; font-weight: 500; line-height: 1.4; }
+      .bw-vod-col-loading { font-size: 11px; color: #9ca3af; padding: 4px 0; }
+      .bw-vod-col-box {
+        display: flex; flex-direction: column; gap: 6px;
+        padding-top: 8px; border-top: 1px solid #26334d;
+      }
+      .bw-vod-col-head {
+        display: flex; justify-content: space-between; align-items: center; gap: 6px;
+      }
+      .bw-vod-col-title {
+        font-size: 12px; font-weight: 600; color: #93c5fd;
+        white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+      }
+      .bw-vod-sec-tabs {
+        display: flex; gap: 4px; overflow-x: auto; padding-bottom: 2px;
+      }
+      .bw-vod-ep-list {
+        display: flex; flex-direction: column; gap: 4px;
+        max-height: 210px; overflow-y: auto; padding-right: 2px;
+      }
+      .bw-vod-ep-row {
+        display: flex; justify-content: space-between; align-items: center; gap: 8px;
+        width: 100%; text-align: left;
+        background: #111622; border: 1px solid #253047; color: #cbd5e1;
+        border-radius: 6px; padding: 6px 8px; font-size: 11px; cursor: pointer;
+      }
+      .bw-vod-ep-row:hover { border-color: #3b82f6; color: #fff; background: #182136; }
+      .bw-vod-ep-row.active { border-color: #3b82f6; background: #1d4ed8; color: #fff; font-weight: 600; }
+      .bw-vod-ep-title { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .bw-vod-ep-dur { color: #9ca3af; font-size: 10px; flex-shrink: 0; }
+      .bw-vod-ep-row.active .bw-vod-ep-dur { color: #dbeafe; }
+
+      .bw-room-ops { display: flex; gap: 3px; flex-shrink: 0; flex-wrap: wrap; justify-content: flex-end; }
+      .bw-badge-live { background: #dc2626; color: #fff; font-size: 9px; padding: 1px 4px; border-radius: 3px; }
+      .bw-badge-off  { background: #334155; color: #94a3b8; font-size: 9px; padding: 1px 4px; border-radius: 3px; }
+      .bw-badge-main { background: #d97706; color: #fff; font-size: 9px; padding: 1px 4px; border-radius: 3px; }
+      .bw-badge-vod  { background: #0284c7; color: #fff; font-size: 9px; padding: 1px 5px; border-radius: 3px; flex-shrink: 0; }
+
+      .bw-dm-stream-pane { flex: 1; min-height: 0; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+      .bw-dm-top { display: flex; gap: 6px; align-items: center; flex-shrink: 0; }
+      .bw-dm-top .bw-select { flex: 1; min-width: 0; }
+      .bw-dm-pills { display: flex; gap: 4px; flex-shrink: 0; }
+      .bw-dm-list {
+        flex: 1; min-height: 0; overflow-y: auto;
+        background: #0f131c; border: 1px solid #232a3b; border-radius: 8px;
+        padding: 8px; display: flex; flex-direction: column; gap: 5px;
+      }
+      .bw-dm-row { font-size: 12px; line-height: 1.45; word-break: break-all; }
+      .bw-dm-room-tag { color: #60a5fa; font-size: 11px; margin-right: 4px; }
+      .bw-dm-medal {
+        display: inline-block; background: #1e3a8a; border: 1px solid #3b82f6;
+        color: #dbeafe; font-size: 10px; padding: 0 4px; border-radius: 3px; margin-right: 4px;
+      }
+      .bw-dm-user { color: #93c5fd; margin-right: 5px; font-weight: 500; }
+      .bw-dm-text { color: #e5e7eb; }
+      .bw-dm-sticker { height: 28px; width: auto; vertical-align: middle; }
+      .bw-dm-sc { background: #172036; border-left: 3px solid #3b82f6; border-radius: 5px; padding: 6px 8px; }
+      .bw-dm-sc-head { display: flex; justify-content: space-between; font-size: 11px; font-weight: 600; color: #93c5fd; }
+      .bw-dm-sc-body { font-size: 12px; color: #fff; margin-top: 3px; }
+
+      .bw-dm-composer-pane {
+        position: relative; display: flex; flex-direction: column; gap: 6px;
+        padding-top: 6px; border-top: 1px solid #232a3b; flex-shrink: 0;
+      }
+      .bw-composer-tools { display: flex; gap: 6px; align-items: center; }
+      .bw-tool-btn {
+        background: #181e2c; border: 1px solid #2a3349; color: #e5e7eb;
+        border-radius: 6px; padding: 4px 10px; font-size: 12px; cursor: pointer;
+      }
+      .bw-tool-btn:hover { background: #232c42; border-color: #3b82f6; }
+      .bw-composer-input-row { display: flex; gap: 6px; }
+
+      .bw-composer-popup {
+        position: absolute; left: 0; right: 0; height: 260px;
+        background: #151a26; border: 1px solid #2e3852; border-radius: 10px;
+        box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55); z-index: 60;
+        flex-direction: column; overflow: hidden;
+      }
+      .bw-composer-popup.open-up   { bottom: calc(100% + 6px); top: auto; }
+      .bw-composer-popup.open-down { top: calc(100% + 6px); bottom: auto; }
+
+      .bw-pop-tabs {
+        display: flex; gap: 4px; padding: 6px 8px;
+        background: #10141e; border-bottom: 1px solid #232a3b; overflow-x: auto; flex-shrink: 0;
+      }
+      .bw-pop-tab {
+        background: transparent; border: none; border-bottom: 2px solid transparent;
+        color: #9ca3af; padding: 4px 8px; font-size: 12px; cursor: pointer; white-space: nowrap;
+      }
+      .bw-pop-tab.active { color: #60a5fa; border-bottom-color: #3b82f6; font-weight: 600; }
+      .bw-pop-body { flex: 1; min-height: 0; overflow-y: auto; padding: 8px; }
+      .bw-pop-loading { padding: 24px 12px; text-align: center; color: #9ca3af; font-size: 12px; line-height: 1.5; }
+      .bw-pop-error { padding: 24px 12px; text-align: center; color: #f87171; font-size: 12px; }
+
+      .bw-emo-grid.is-emoji { display: grid; grid-template-columns: repeat(auto-fill, minmax(36px, 1fr)); gap: 4px; }
+      .bw-emo-cell.is-emoji {
+        height: 36px; border: 1px solid transparent; border-radius: 6px;
+        background: #1b2232; font-size: 18px; cursor: pointer;
+        display: flex; align-items: center; justify-content: center;
+      }
+      .bw-emo-cell.is-emoji:hover { border-color: #3b82f6; background: #242e44; }
+
+      .bw-emo-grid.is-sticker { display: grid; grid-template-columns: repeat(auto-fill, minmax(72px, 1fr)); gap: 6px; }
+      .bw-emo-cell.is-sticker {
+        border: 1px solid #252e44; border-radius: 7px; background: #1b2232;
+        padding: 6px 4px 4px; cursor: pointer;
+        display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; min-height: 62px;
+      }
+      .bw-emo-cell.is-sticker:hover { border-color: #3b82f6; background: #232d45; }
+      .bw-emo-cell.is-sticker.locked { opacity: 0.55; }
+      .bw-emo-img { height: 36px; width: auto; max-width: 100%; object-fit: contain; display: block; }
+      .bw-emo-fallback-txt { font-size: 12px; color: #e5e7eb; padding: 6px 0; }
+      .bw-emo-label { width: 100%; font-size: 10px; color: #9ca3af; text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+      .bw-medal-toolbar { display: flex; gap: 6px; padding: 6px 8px; background: #10141e; border-bottom: 1px solid #232a3b; }
+      .bw-medal-worn-bar {
+        display: flex; justify-content: space-between; align-items: center;
+        padding: 5px 8px; background: #182034; border-bottom: 1px solid #232a3b; font-size: 11px; color: #cbd5e1;
+      }
+      .bw-medal-row {
+        display: flex; justify-content: space-between; align-items: center;
+        padding: 6px 8px; border-radius: 6px; cursor: pointer; margin-bottom: 4px;
+        background: #1b2232; border: 1px solid transparent;
+      }
+      .bw-medal-row:hover { border-color: #3b82f6; }
+      .bw-medal-row.wearing { border-color: #2563eb; background: #172554; }
+      .bw-medal-left { display: flex; align-items: center; gap: 6px; min-width: 0; }
+      .bw-medal-badge { background: #1e3a8a; border: 1px solid #3b82f6; color: #fff; font-size: 11px; padding: 1px 6px; border-radius: 4px; white-space: nowrap; }
+      .bw-medal-anchor { font-size: 12px; color: #d1d5db; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .bw-medal-action { font-size: 11px; color: #60a5fa; flex-shrink: 0; }
+
+      .bw-layout-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+      .bw-layout-card {
+        background: #181e2c; border: 1px solid #262f45; border-radius: 8px;
+        padding: 8px; cursor: pointer; display: flex; flex-direction: column; gap: 6px; align-items: center;
+      }
+      .bw-layout-card.active { border-color: #3b82f6; background: #172554; }
+      .bw-layout-preview { position: relative; width: 100%; height: 54px; background: #0d111a; border-radius: 4px; overflow: hidden; }
+      .bw-prev-box { position: absolute; border: 1px solid #334155; background: #1e293b; }
+      .bw-prev-box.main { background: #1d4ed8; border-color: #60a5fa; }
+      .bw-layout-name { font-size: 11px; color: #e5e7eb; }
+
+      .bw-mixer-head { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+      .bw-slider-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 11px; color: #cbd5e1; }
+      .bw-slider-row input[type="range"] { flex: 1; accent-color: #3b82f6; }
+
+      .bw-check-row {
+        display: flex; justify-content: space-between; align-items: center; gap: 8px;
+        font-size: 12px; color: #d1d5db; cursor: pointer;
+      }
+      .bw-seg-group { display: grid; grid-template-columns: repeat(2, 1fr); gap: 6px; }
+
+      .bw-stage { flex: 1; min-width: 0; min-height: 0; position: relative; background: #07090d; }
+      .bw-grid { width: 100%; height: 100%; display: grid; gap: 4px; padding: 4px; }
+      .bw-empty-stage {
+        display: flex; flex-direction: column; align-items: center; justify-content: center;
+        gap: 8px; color: #64748b; text-align: center; padding: 20px;
+      }
+      .bw-empty-icon { font-size: 40px; }
+      .bw-empty-title { font-size: 15px; color: #cbd5e1; font-weight: 600; }
+      .bw-empty-sub { font-size: 12px; }
+
+      .bw-tile {
+        position: relative; background: #000; border: 1px solid #1e293b; border-radius: 6px;
+        overflow: hidden; min-width: 0; min-height: 0;
+      }
+      .bw-tile.is-main { border: 2px solid #f59e0b; }
+      .bw-tile video, .bw-vod-iframe { width: 100%; height: 100%; border: 0; display: block; background: #000; }
+      .bw-tile video { object-fit: contain; }
+
+      .bw-vod-subtitle {
+  position: absolute;
+  left: 50%;
+  bottom: 48px;
+  transform: translateX(-50%);
+  max-width: 82%;
+  padding: 5px 14px;
+  border-radius: 6px;
+  background: rgba(12, 14, 20, 0.82);
+  color: #ffffff;
+  font-size: clamp(16px, 2.1vw, 24px);
+  font-weight: 600;
+  line-height: 1.4;
+  text-align: center;
+  letter-spacing: 0.3px;
+  text-shadow:
+    0 1px 2px rgba(0, 0, 0, 0.95),
+    -1px -1px 0 rgba(0, 0, 0, 0.9),
+    1px -1px 0 rgba(0, 0, 0, 0.9),
+    -1px 1px 0 rgba(0, 0, 0, 0.9),
+    1px 1px 0 rgba(0, 0, 0, 0.9);
+  pointer-events: none;
+  z-index: 15;
+}
+
+      .bw-tile-tip {
+        position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+        background: rgba(9, 13, 22, 0.85); pointer-events: auto; z-index: 4; padding: 12px;
+      }
+      .bw-tip-box {
+        background: #182032; border: 1px solid #2e3b59; border-radius: 8px;
+        padding: 10px 14px; color: #e2e8f0; font-size: 12px; text-align: center;
+      }
+
+      .bw-tile-hud {
+        position: absolute; inset: 0; pointer-events: none; opacity: 0; transition: opacity 0.16s;
+        display: flex; flex-direction: column; justify-content: space-between;
+        background: linear-gradient(180deg, rgba(0, 0, 0, 0.72) 0%, transparent 24%, transparent 76%, rgba(0, 0, 0, 0.78) 100%);
+        padding: 8px; z-index: 8;
+      }
+      .bw-tile:hover .bw-tile-hud { opacity: 1; }
+      .bw-tile-top { display: flex; justify-content: space-between; align-items: center; gap: 6px; pointer-events: auto; }
+      .bw-tile-meta { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1; }
+      .bw-tile-title { font-weight: 600; color: #fff; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .bw-tile-up { font-size: 11px; color: #cbd5e1; white-space: nowrap; flex-shrink: 0; }
+      .bw-tile-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; flex-wrap: wrap; justify-content: flex-end; }
+
+      .bw-vod-bottom {
+        display: flex; align-items: center; gap: 8px; pointer-events: auto;
+        padding: 2px 4px;
+      }
+      .bw-vod-seek { flex: 1; accent-color: #3b82f6; cursor: pointer; height: 4px; }
+      .bw-vod-seek-wrap {
+  position: relative;
+  flex: 1;
+  display: flex;
+  align-items: center;
+}
+
+.bw-vod-seek-preview {
+  position: fixed;
+  transform: translate(-50%, -100%);
+  padding: 2px 7px;
+  border-radius: 4px;
+  background: rgba(15, 18, 26, 0.92);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  color: #ffffff;
+  font-size: 12px;
+  line-height: 1.3;
+  white-space: nowrap;
+  pointer-events: none;
+  display: none;
+  z-index: 9999;
+}
+      .bw-vod-time { font-size: 11px; color: #e2e8f0; font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+      .bw-hud-btn, .bw-hud-select {
+        background: rgba(15, 23, 42, 0.86); border: 1px solid rgba(148, 163, 184, 0.35);
+        color: #f8fafc; border-radius: 5px; padding: 3px 7px; font-size: 11px; cursor: pointer;
+        text-decoration: none;
+      }
+      .bw-hud-btn:hover, .bw-hud-select:hover { border-color: #60a5fa; background: #1e293b; }
+      .bw-hud-btn.active { background: #d97706; border-color: #fbbf24; color: #fff; font-weight: 600; }
+      .bw-hud-btn.danger:hover { background: #dc2626; border-color: #f87171; }
+
+      .bw-audio-pool {
+        position: fixed; width: 1px; height: 1px; overflow: hidden; opacity: 0; pointer-events: none; left: -9999px;
+      }
+
+      #bw-alert-stack {
+        position: fixed; top: 14px; right: 14px; z-index: 99998;
+        display: flex; flex-direction: column; gap: 8px; width: 320px; pointer-events: none;
+      }
+      #bw-alert-stack.dock-left-side { right: auto; left: 14px; }
+      .bw-live-alert-card {
+        pointer-events: auto;
+        display: flex; gap: 10px; align-items: flex-start;
+        background: #141b2d; border: 1px solid #3b82f6; border-left: 4px solid #ef4444;
+        border-radius: 10px; padding: 10px;
+        box-shadow: 0 10px 28px rgba(0, 0, 0, 0.65);
+        animation: bwSlideIn 0.22s ease;
+      }
+      .bw-live-alert-card.hiding { opacity: 0; transform: translateY(-6px); transition: all 0.18s ease; }
+      @keyframes bwSlideIn {
+        from { opacity: 0; transform: translateY(-10px); }
+        to   { opacity: 1; transform: translateY(0); }
+      }
+      .bw-alert-avatar { width: 40px; height: 40px; border-radius: 50%; object-fit: cover; flex-shrink: 0; background: #0f172a; }
+      .bw-alert-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+      .bw-alert-top { display: flex; align-items: center; gap: 5px; }
+      .bw-alert-name { font-weight: 700; color: #fff; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .bw-alert-time { font-size: 10px; color: #94a3b8; margin-left: auto; flex-shrink: 0; }
+      .bw-alert-title { font-size: 11px; color: #cbd5e1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .bw-alert-btns { display: flex; gap: 5px; margin-top: 2px; }
+
+      .bw-toast {
+        position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%) translateY(16px);
+        background: #1e293b; border: 1px solid #3b82f6; color: #f8fafc;
+        padding: 8px 16px; border-radius: 8px; font-size: 12px; z-index: 99999;
+        opacity: 0; pointer-events: none; transition: all 0.2s ease;
+      }
+      .bw-toast.error { border-color: #ef4444; background: #450a0a; }
+      .bw-toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+    `;
+    document.head.appendChild(style);
+
+    document.body.innerHTML = `
+      <div id="bw-app" class="bw-app" data-dock="${state.sidebarDock}" data-collapsed="${state.sidebarCollapsed ? "1" : "0"}">
+        <aside id="bw-sidebar" class="bw-sidebar">
+          <div class="bw-sb-header">
+            <div class="bw-brand">
+              <div class="bw-brand-logo">B</div>
+              <div class="bw-brand-text">Monitor</div>
+            </div>
+            <div class="bw-nav-tabs">
+              <button class="bw-nav-btn" data-main-tab="rooms">
+                <span class="bw-nav-ico">📺</span>
+                <span class="bw-nav-label">直播间</span>
+                <span id="bw-nav-alert-badge" class="bw-nav-badge" style="display:none;">0</span>
+              </button>
+              <button class="bw-nav-btn" data-main-tab="danmaku">
+                <span class="bw-nav-ico">💬</span>
+                <span class="bw-nav-label">弹幕</span>
+              </button>
+              <button class="bw-nav-btn" data-main-tab="layout">
+                <span class="bw-nav-ico">⊞</span>
+                <span class="bw-nav-label">布局</span>
+              </button>
+              <button class="bw-nav-btn" data-main-tab="mixer">
+                <span class="bw-nav-ico">🎚️</span>
+                <span class="bw-nav-label">混音</span>
+              </button>
+              <button class="bw-nav-btn" data-main-tab="settings">
+                <span class="bw-nav-ico">⚙️</span>
+                <span class="bw-nav-label">设置</span>
+              </button>
+            </div>
+            <div class="bw-header-right">
+              <div class="bw-dock-switcher" title="切换侧边栏吸附边缘">
+                <button class="bw-dock-btn" data-set-dock="left" title="吸附左侧">◧</button>
+                <button class="bw-dock-btn" data-set-dock="right" title="吸附右侧">◨</button>
+                <button class="bw-dock-btn" data-set-dock="top" title="吸附顶部">⬒</button>
+                <button class="bw-dock-btn" data-set-dock="bottom" title="吸附底部">⬓</button>
+              </div>
+              <button id="bw-btn-collapse" class="bw-collapse-btn" title="收起/展开侧边栏">‹</button>
+            </div>
+          </div>
+          <div id="bw-sb-content" class="bw-sb-content"></div>
+          <div id="bw-resizer" class="bw-resizer"></div>
+        </aside>
+
+        <main class="bw-stage">
+          <div id="bw-grid" class="bw-grid"></div>
+        </main>
+        <div id="bw-audio-pool" class="bw-audio-pool"></div>
+      </div>
+    `;
+
+    document.querySelectorAll("[data-main-tab]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.activeTab = btn.dataset.mainTab;
+        if (state.sidebarCollapsed) state.sidebarCollapsed = false;
+        saveState();
+        applyShellDockClasses();
+        renderSidebarContent();
+      });
+    });
+
+    document.querySelectorAll("[data-set-dock]").forEach((btn) => {
+      btn.addEventListener("click", () => setSidebarDock(btn.dataset.setDock));
+    });
+
+    document.getElementById("bw-btn-collapse").addEventListener("click", () => {
+      state.sidebarCollapsed = !state.sidebarCollapsed;
+      saveState();
+      applyShellDockClasses();
+    });
+
+    const resizer = document.getElementById("bw-resizer");
+    resizer.addEventListener("pointerdown", (e) => {
+      e.preventDefault();
+      resizer.setPointerCapture(e.pointerId);
+      resizer.classList.add("dragging");
+      const dock = state.sidebarDock;
+      const startX = e.clientX;
+      const startY = e.clientY;
+      const startW = state.sidebarWidth;
+      const startH = state.sidebarHeight;
+
+      const onMove = (ev) => {
+        if (dock === "left") {
+          state.sidebarWidth = Math.max(
+            280,
+            Math.min(680, startW + (ev.clientX - startX)),
+          );
+        } else if (dock === "right") {
+          state.sidebarWidth = Math.max(
+            280,
+            Math.min(680, startW - (ev.clientX - startX)),
+          );
+        } else if (dock === "top") {
+          state.sidebarHeight = Math.max(
+            150,
+            Math.min(540, startH + (ev.clientY - startY)),
+          );
+        } else if (dock === "bottom") {
+          state.sidebarHeight = Math.max(
+            150,
+            Math.min(540, startH - (ev.clientY - startY)),
+          );
+        }
+        applyShellDockClasses();
+      };
+
+      const onUp = () => {
+        resizer.classList.remove("dragging");
+        resizer.removeEventListener("pointermove", onMove);
+        resizer.removeEventListener("pointerup", onUp);
+        saveState();
+      };
+
+      resizer.addEventListener("pointermove", onMove);
+      resizer.addEventListener("pointerup", onUp);
+    });
+
+    document.addEventListener("click", (e) => {
+      if (activePopupType && !e.target.closest(".bw-dm-composer-pane")) {
+        closeComposerPopup();
+      }
+      unlockAllMedia();
+    });
+
+    applyShellDockClasses();
+    renderSidebarContent();
+    syncGridSlots();
+    if (hasActiveVod()) ensureActiveVodCollectionLoaded();
+    startLiveMonitorLoop();
+  }
+
+  injectStylesAndMountShell();
+})();
