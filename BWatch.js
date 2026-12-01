@@ -6289,7 +6289,7 @@
           </div>
           <div class="bw-slider-row">
             <span>增益 ${volPct}%</span>
-            <input type="range" min="0" max="500" value="${volPct}" data-mix-vol="${rid}" />
+            <input type="range" min="0" max="800" value="${volPct}" data-mix-vol="${rid}" />
           </div>
           <div class="bw-slider-row">
             <span>声像 ${panVal === 0 ? "居中" : panVal < 0 ? `左 ${Math.abs(panVal)}%` : `右 ${panVal}%`}</span>
