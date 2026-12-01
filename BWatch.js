@@ -4573,7 +4573,10 @@
       const emptyBox = gridEl.querySelector(".bw-empty-stage");
       if (emptyBox) emptyBox.remove();
 
-      if (preset.mode === "focus") {
+      if (slottedItems.length === 1) {
+        gridEl.style.gridTemplateColumns = "1fr";
+        gridEl.style.gridTemplateRows = "1fr";
+      } else if (preset.mode === "focus") {
         gridEl.style.gridTemplateColumns = preset.gridCols;
         gridEl.style.gridRows = preset.gridRows;
       } else {
@@ -4618,7 +4621,10 @@
       const slotItem = slottedItems[idx];
       const isMain = slotItem === effectiveMainSlot && slottedItems.length > 1;
       const area =
-        preset.mode === "focus" && preset.areas && preset.areas[idx]
+        slottedItems.length > 1 &&
+        preset.mode === "focus" &&
+        preset.areas &&
+        preset.areas[idx]
           ? preset.areas[idx]
           : null;
 
@@ -4642,12 +4648,19 @@
       } else {
         const inst = activeInstances.get(Number(slotItem));
         if (inst) {
+          const wasInAudioPool = inst.wrapper.parentNode === audioPoolEl;
           inst.wrapper.classList.toggle("is-main", isMain);
           inst.btnMain.classList.toggle("active", isMain);
           inst.wrapper.style.gridColumn = area ? area.col : "auto";
           inst.wrapper.style.gridRow = area ? area.row : "auto";
           gridEl.appendChild(inst.wrapper);
-          if (inst.video && inst.video.paused && (inst.player || inst.hls)) {
+          if (wasInAudioPool) {
+            loadStreamIntoInstance(Number(slotItem));
+          } else if (
+            inst.video &&
+            inst.video.paused &&
+            (inst.player || inst.hls)
+          ) {
             inst.video.play().catch(() => {});
           }
         }
@@ -5654,6 +5667,7 @@
                 <div class="bw-room-ops">
                   <button type="button" class="bw-mini-btn ${vodIsMain ? "active" : ""}" id="bw-qk-vod-main">${vodIsMain ? "★ 主屏" : "主屏"}</button>
                   <button type="button" class="bw-mini-btn ${vodAo ? "active" : ""}" id="bw-qk-vod-ao">${vodAo ? "纯音频" : "画面"}</button>
+                  <button type="button" class="bw-mini-btn" id="bw-qk-vod-refresh" title="刷新视频流">↻</button>
                   <button type="button" class="bw-mini-btn danger" id="bw-qk-vod-close" title="关闭视频">✕</button>
                 </div>
               </div>
@@ -5712,6 +5726,7 @@
                 <div class="bw-room-ops">
                   <button type="button" class="bw-mini-btn ${isMain ? "active" : ""}" data-qk-main="${rid}">${isMain ? "★ 主屏" : "主屏"}</button>
                   <button type="button" class="bw-mini-btn ${ao ? "active" : ""}" data-qk-ao="${rid}">${ao ? "纯音频" : "画面"}</button>
+                  <button type="button" class="bw-mini-btn" data-qk-refresh="${rid}" title="刷新直播流">↻</button>
                   <button type="button" class="bw-mini-btn danger" data-qk-close="${rid}" title="关闭直播间">✕</button>
                 </div>
               </div>
@@ -5750,6 +5765,23 @@
         .querySelector("#bw-qk-vod-ao")
         ?.addEventListener("click", () => {
           toggleVodAudioOnly();
+        });
+
+      container
+        .querySelector("#bw-qk-vod-refresh")
+        ?.addEventListener("click", () => {
+          const vodTile = document.querySelector("[data-vod-tile]");
+          if (!vodTile || !state.activeVod) return;
+          if (state.vodUseEmbed) {
+            const iframe = vodTile.querySelector("iframe");
+            if (iframe) iframe.src = iframe.src;
+          } else {
+            const vEl = vodTile.querySelector(".bw-vod-video");
+            const curPos =
+              vEl && Number.isFinite(vEl.currentTime) ? vEl.currentTime : 0;
+            startVodDashPlayback(vodTile, state.activeVod, curPos);
+          }
+          showToast("已刷新主站视频流");
         });
 
       container
@@ -5813,6 +5845,19 @@
           saveState();
           syncGridSlots();
           renderRoomsTab(container);
+        });
+      });
+
+      container.querySelectorAll("[data-qk-refresh]").forEach((b) => {
+        b.addEventListener("click", () => {
+          const rid = Number(b.dataset.qkRefresh);
+          const inst = activeInstances.get(rid);
+          if (inst) {
+            inst.reconnectAttempts = 0;
+            inst.isHandlingDisconnect = false;
+            loadStreamIntoInstance(rid, true, 0);
+            showToast(`已刷新直播间 (${rid})`);
+          }
         });
       });
 
@@ -6547,8 +6592,6 @@
       }
       .bw-app[data-dock="left"][data-collapsed="1"] .bw-nav-tabs,
       .bw-app[data-dock="right"][data-collapsed="1"] .bw-nav-tabs { flex-direction: column; }
-      .bw-app[data-dock="left"][data-collapsed="1"] .bw-brand-text,
-      .bw-app[data-dock="right"][data-collapsed="1"] .bw-brand-text,
       .bw-app[data-dock="left"][data-collapsed="1"] .bw-nav-label,
       .bw-app[data-dock="right"][data-collapsed="1"] .bw-nav-label,
       .bw-app[data-dock="left"][data-collapsed="1"] .bw-dock-switcher,
@@ -6568,17 +6611,6 @@
         background: #10141e; border-bottom: 1px solid #232a3b;
         flex-shrink: 0; gap: 4px;
       }
-      .bw-brand {
-        display: flex; flex-direction: column; align-items: center; justify-content: center;
-        padding-right: 6px; border-right: 1px solid #232a3b; flex-shrink: 0;
-      }
-      .bw-brand-logo {
-        width: 24px; height: 24px; border-radius: 6px;
-        background: #172554; border: 1px solid #2563eb;
-        color: #60a5fa; display: flex; align-items: center; justify-content: center;
-        font-weight: 700; font-size: 13px;
-      }
-      .bw-brand-text { font-size: 9px; color: #9ca3af; margin-top: 1px; }
 
       .bw-nav-tabs { display: flex; align-items: center; gap: 2px; flex: 1; min-width: 0; }
       .bw-nav-btn {
@@ -6670,6 +6702,21 @@
       .bw-input:focus, .bw-select:focus { border-color: #3b82f6; }
       .bw-input.sm, .bw-select.sm { padding: 5px 8px; }
 
+      [data-qk-qn],
+      [data-qk-line] {
+        width: auto !important;
+        height: 22px;
+        padding: 1px 4px !important;
+        font-size: 11px !important;
+        border-radius: 5px !important;
+        min-width: 0;
+      }
+      [data-qk-qn] {
+        max-width: 72px;
+      }
+      [data-qk-line] {
+        max-width: 104px;
+      }
       .bw-primary-btn {
         background: #4f46e5; border: 1px solid #6366f1; color: #fff;
         border-radius: 6px; padding: 7px 12px; font-size: 12px; font-weight: 600;
@@ -7002,10 +7049,6 @@
       <div id="bw-app" class="bw-app" data-dock="${state.sidebarDock}" data-collapsed="${state.sidebarCollapsed ? "1" : "0"}">
         <aside id="bw-sidebar" class="bw-sidebar">
           <div class="bw-sb-header">
-            <div class="bw-brand">
-              <div class="bw-brand-logo">B</div>
-              <div class="bw-brand-text">Monitor</div>
-            </div>
             <div class="bw-nav-tabs">
               <button class="bw-nav-btn" data-main-tab="rooms">
                 <span class="bw-nav-ico">📺</span>
