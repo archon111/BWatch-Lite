@@ -908,8 +908,16 @@
   function ensureWebAudioChain(instRecord, pref) {
     if (instRecord.hasWebAudio || !instRecord.video) return;
     const ctx = ensureAudioContext();
+    if (ctx.state === "suspended") {
+      ctx.resume().catch(() => {});
+    }
     instRecord.video.volume = 1.0;
     instRecord.video.muted = false;
+
+    if (instRecord.video._bwAudioChain) {
+      Object.assign(instRecord, { hasWebAudio: true }, instRecord.video._bwAudioChain);
+      return;
+    }
 
     const sourceNode = ctx.createMediaElementSource(instRecord.video);
     const gainNode = ctx.createGain();
@@ -917,11 +925,12 @@
     const pannerNode = ctx.createStereoPanner();
 
     gainNode.gain.value = pref.muted ? 0 : pref.volume;
-    compressorNode.threshold.value = -8;
-    compressorNode.knee.value = 6;
-    compressorNode.ratio.value = 16;
-    compressorNode.attack.value = 0.003;
-    compressorNode.release.value = 0.15;
+    // 仅在接近 -1 dBFS 破音边缘时做限幅，释放全部响度空间
+    compressorNode.threshold.value = -1.0;
+    compressorNode.knee.value = 1;
+    compressorNode.ratio.value = 20;
+    compressorNode.attack.value = 0.001;
+    compressorNode.release.value = 0.08;
     pannerNode.pan.value = pref.pan;
 
     sourceNode.connect(gainNode);
@@ -929,13 +938,9 @@
     compressorNode.connect(pannerNode);
     pannerNode.connect(ctx.destination);
 
-    Object.assign(instRecord, {
-      hasWebAudio: true,
-      sourceNode,
-      gainNode,
-      compressorNode,
-      pannerNode,
-    });
+    const chain = { sourceNode, gainNode, compressorNode, pannerNode };
+    instRecord.video._bwAudioChain = chain;
+    Object.assign(instRecord, { hasWebAudio: true }, chain);
   }
 
   function applyRoomAudioState(rid) {
@@ -6208,7 +6213,7 @@
               </div>
               <div class="bw-slider-row">
                 <span>增益 ${volPct}%</span>
-                <input type="range" min="0" max="500" value="${volPct}" data-mix-vol="${VOD_SLOT_ID}" />
+                <input type="range" min="0" max="800" value="${volPct}" data-mix-vol="${VOD_SLOT_ID}" />
               </div>
               <div class="bw-slider-row">
                 <span>声像 ${panVal === 0 ? "居中" : panVal < 0 ? `左 ${Math.abs(panVal)}%` : `右 ${panVal}%`}</span>
