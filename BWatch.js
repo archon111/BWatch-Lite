@@ -3483,13 +3483,79 @@
     }
   }
 
+  function handleWatchedRoomOffline(roomId, roomInfo = null) {
+    const rid = Number(roomId);
+    if (!state.watchingIds.includes(rid) && !activeInstances.has(rid)) return;
+
+    const autoClose = state.autoCloseOffline !== false;
+    const saved = state.savedRooms.find((r) => Number(r.room_id) === rid);
+    if (saved) {
+      saved.live_status = 0;
+    }
+    lastLiveStatusMap.set(rid, 0);
+
+    const name = roomInfo?.uname || saved?.uname || getRoomDisplayName(rid);
+    const msg = autoClose
+      ? `主播 ${name} 已下播，已自动关闭直播间`
+      : `主播 ${name} 已下播`;
+
+    showToast(msg);
+
+    if (state.notifySound && typeof playLiveAlertChime === "function") {
+      try {
+        playLiveAlertChime();
+      } catch (_) {}
+    }
+
+    if (state.notifyDesktop) {
+      try {
+        if (typeof GM_notification === "function") {
+          GM_notification({
+            title: "BWatch 下播提醒",
+            text: msg,
+            timeout: 5000,
+          });
+        } else if (
+          typeof Notification !== "undefined" &&
+          Notification.permission === "granted"
+        ) {
+          new Notification("BWatch 下播提醒", { body: msg });
+        }
+      } catch (_) {}
+    }
+
+    if (autoClose) {
+      removeWatchingRoom(rid);
+    } else {
+      const inst = activeInstances.get(rid);
+      if (inst) {
+        inst.reconnectAttempts = 0;
+        inst.isHandlingDisconnect = false;
+        if (inst.tipEl && inst.subEl) {
+          inst.tipEl.style.display = "flex";
+          inst.subEl.textContent = "主播已下播";
+        }
+      }
+    }
+  }
+
   async function checkLiveStatusChanges(isBaseline = false) {
-    if (!state.notifyEnabled && !isBaseline) return;
-    if (document.hidden && !state.notifyDesktop && !isBaseline) return;
+    const watchingIds = (state.watchingIds || []).map(Number).filter(Boolean);
+    const hasWatching = watchingIds.length > 0;
+
+    if (!state.notifyEnabled && !isBaseline && !hasWatching) return;
+    if (document.hidden && !state.notifyDesktop && !isBaseline && !hasWatching)
+      return;
 
     const savedIds = state.savedRooms.map((r) => Number(r.room_id));
-    const statusMap = await fetchBatchRoomsStatus(savedIds);
+    const queryIds = [...new Set([...savedIds, ...watchingIds])];
+    const statusMap = await fetchBatchRoomsStatus(queryIds);
     let savedDirty = false;
+
+    const prevStatusSnapshot = new Map();
+    for (const wid of watchingIds) {
+      prevStatusSnapshot.set(wid, lastLiveStatusMap.get(wid));
+    }
 
     for (const saved of state.savedRooms) {
       const rid = Number(saved.room_id);
@@ -3550,6 +3616,20 @@
           }
         }
       } catch (_) {}
+    }
+
+    if (!isBaseline && hasWatching) {
+      const autoClose = state.autoCloseOffline !== false;
+      for (const wid of watchingIds) {
+        const fresh = statusMap.get(wid);
+        if (fresh && Number(fresh.live_status) !== 1) {
+          const wasLive = prevStatusSnapshot.get(wid) === 1;
+          if (autoClose || wasLive) {
+            savedDirty = true;
+            handleWatchedRoomOffline(wid, fresh);
+          }
+        }
+      }
     }
 
     if (savedDirty) {
@@ -3875,6 +3955,16 @@
         Number(instRecord.reconnectAttempts || 0) + 1;
       const attempt = instRecord.reconnectAttempts;
 
+      if (attempt === 1) {
+        try {
+          const info = await fetchRoomInfo(rid);
+          if (info && Number(info.live_status) !== 1) {
+            handleWatchedRoomOffline(rid, info);
+            return;
+          }
+        } catch (_) {}
+      }
+
       if (attempt <= 3) {
         if (instRecord.tipEl && instRecord.subEl) {
           instRecord.tipEl.style.display = "flex";
@@ -3893,18 +3983,17 @@
           "重连 3 次未恢复，正在检查主播是否已下播…";
       }
 
+      let offlineInfo = null;
       let isOffline = false;
       try {
-        const info = await fetchRoomInfo(rid);
-        isOffline = Number(info.live_status) !== 1;
+        offlineInfo = await fetchRoomInfo(rid);
+        isOffline = Number(offlineInfo.live_status) !== 1;
       } catch (_) {
-        isOffline = true;
+        isOffline = false;
       }
 
       if (isOffline && activeInstances.has(rid)) {
-        const name = getRoomDisplayName(rid);
-        showToast(`主播 ${name} 已下播，已自动关闭直播间`);
-        removeWatchingRoom(rid);
+        handleWatchedRoomOffline(rid, offlineInfo);
         return;
       }
 
@@ -6407,20 +6496,26 @@
       { id: "bottom", label: "⬓ 底部吸附" },
     ];
 
+    const autoCloseOffline = state.autoCloseOffline !== false;
+
     container.innerHTML = `
       <div class="bw-settings-grid">
         <div class="bw-card">
-          <div class="bw-card-title">🔔 开播提醒设置</div>
+          <div class="bw-card-title">🔔 开播与下播提醒设置</div>
           <label class="bw-check-row">
             <span>启用开播实时提醒</span>
             <input type="checkbox" id="bw-cfg-notify" ${state.notifyEnabled ? "checked" : ""} />
+          </label>
+          <label class="bw-check-row">
+            <span>在看主播下播后自动关闭画面并提醒</span>
+            <input type="checkbox" id="bw-cfg-auto-close-offline" ${autoCloseOffline ? "checked" : ""} />
           </label>
           <label class="bw-check-row">
             <span>发送浏览器桌面系统通知</span>
             <input type="checkbox" id="bw-cfg-desktop-notify" ${state.notifyDesktop ? "checked" : ""} />
           </label>
           <label class="bw-check-row">
-            <span>开播时播放柔和提示音</span>
+            <span>开播/下播时播放柔和提示音</span>
             <input type="checkbox" id="bw-cfg-sound-notify" ${state.notifySound ? "checked" : ""} />
           </label>
           <label class="bw-check-row">
@@ -6428,7 +6523,7 @@
             <input type="checkbox" id="bw-cfg-all-following" ${state.notifyAllFollowing ? "checked" : ""} />
           </label>
           <label class="bw-check-row">
-            <span>开播状态检测频率</span>
+            <span>直播状态检测频率</span>
             <select id="bw-cfg-notify-sec" class="bw-select sm">
               ${[20, 30, 60].map((s) => `<option value="${s}" ${Number(state.notifyIntervalSec) === s ? "selected" : ""}>每 ${s} 秒</option>`).join("")}
             </select>
@@ -6478,6 +6573,13 @@
         state.notifyEnabled = e.target.checked;
         saveState();
         if (state.notifyEnabled) startLiveMonitorLoop();
+      });
+
+    container
+      .querySelector("#bw-cfg-auto-close-offline")
+      .addEventListener("change", (e) => {
+        state.autoCloseOffline = e.target.checked;
+        saveState();
       });
 
     container
