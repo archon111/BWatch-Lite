@@ -6612,6 +6612,40 @@
         flex-shrink: 0; gap: 4px;
       }
 
+      /* 左右停靠时改为上下两行：第一行停靠/收起栏，第二行导航标签铺满 */
+      .bw-app[data-dock="left"] .bw-sb-header,
+      .bw-app[data-dock="right"] .bw-sb-header {
+        height: auto !important;
+        flex-direction: column;
+        align-items: stretch;
+        gap: 6px;
+        padding: 6px 8px;
+      }
+
+      .bw-app[data-dock="left"] .bw-header-right,
+      .bw-app[data-dock="right"] .bw-header-right {
+        width: 100%;
+        justify-content: flex-end;
+      }
+
+      .bw-app[data-dock="left"] .bw-nav-tabs,
+      .bw-app[data-dock="right"] .bw-nav-tabs {
+        width: 100%;
+        justify-content: space-between;
+      }
+
+      .bw-app[data-dock="left"] .bw-nav-btn,
+      .bw-app[data-dock="right"] .bw-nav-btn {
+        flex: 1;
+        white-space: nowrap;
+      }
+
+      /* 侧边栏收起时，顶部展开按钮居中对齐下方竖排图标 */
+      .bw-app[data-dock="left"][data-collapsed="1"] .bw-header-right,
+      .bw-app[data-dock="right"][data-collapsed="1"] .bw-header-right {
+        justify-content: center;
+      }
+
       .bw-nav-tabs { display: flex; align-items: center; gap: 2px; flex: 1; min-width: 0; }
       .bw-nav-btn {
         position: relative;
@@ -7049,6 +7083,15 @@
       <div id="bw-app" class="bw-app" data-dock="${state.sidebarDock}" data-collapsed="${state.sidebarCollapsed ? "1" : "0"}">
         <aside id="bw-sidebar" class="bw-sidebar">
           <div class="bw-sb-header">
+            <div class="bw-header-right">
+              <div class="bw-dock-switcher" title="切换侧边栏吸附边缘">
+                <button class="bw-dock-btn" data-set-dock="left" title="吸附左侧">◧</button>
+                <button class="bw-dock-btn" data-set-dock="right" title="吸附右侧">◨</button>
+                <button class="bw-dock-btn" data-set-dock="top" title="吸附顶部">⬒</button>
+                <button class="bw-dock-btn" data-set-dock="bottom" title="吸附底部">⬓</button>
+              </div>
+              <button id="bw-btn-collapse" class="bw-collapse-btn" title="收起/展开侧边栏">‹</button>
+            </div>
             <div class="bw-nav-tabs">
               <button class="bw-nav-btn" data-main-tab="rooms">
                 <span class="bw-nav-ico">📺</span>
@@ -7071,15 +7114,6 @@
                 <span class="bw-nav-ico">⚙️</span>
                 <span class="bw-nav-label">设置</span>
               </button>
-            </div>
-            <div class="bw-header-right">
-              <div class="bw-dock-switcher" title="切换侧边栏吸附边缘">
-                <button class="bw-dock-btn" data-set-dock="left" title="吸附左侧">◧</button>
-                <button class="bw-dock-btn" data-set-dock="right" title="吸附右侧">◨</button>
-                <button class="bw-dock-btn" data-set-dock="top" title="吸附顶部">⬒</button>
-                <button class="bw-dock-btn" data-set-dock="bottom" title="吸附底部">⬓</button>
-              </div>
-              <button id="bw-btn-collapse" class="bw-collapse-btn" title="收起/展开侧边栏">‹</button>
             </div>
           </div>
           <div id="bw-sb-content" class="bw-sb-content"></div>
