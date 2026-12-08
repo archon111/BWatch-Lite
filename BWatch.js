@@ -3930,6 +3930,11 @@
     const inst = activeInstances.get(rid);
     if (!inst) return;
 
+    if (inst.stallWatchdogTimer) {
+      clearInterval(inst.stallWatchdogTimer);
+      inst.stallWatchdogTimer = null;
+    }
+
     destroyMediaEngine(inst);
     if (closeWs && inst.ws) {
       try {
@@ -3950,59 +3955,54 @@
     if (!instRecord || instRecord.isHandlingDisconnect) return;
     instRecord.isHandlingDisconnect = true;
 
+    if (instRecord.stallWatchdogTimer) {
+      clearInterval(instRecord.stallWatchdogTimer);
+      instRecord.stallWatchdogTimer = null;
+    }
+
     try {
+      // 第一优先级：每次断流/卡顿先核验是否下播，确认已下播立即走关闭与提醒，不执行换线
+      try {
+        const info = await fetchRoomInfo(rid);
+        if (info && Number(info.live_status) !== 1) {
+          handleWatchedRoomOffline(rid, info);
+          return;
+        }
+      } catch (_) {}
+
+      if (!activeInstances.has(rid)) return;
+
       instRecord.reconnectAttempts =
         Number(instRecord.reconnectAttempts || 0) + 1;
       const attempt = instRecord.reconnectAttempts;
 
-      if (attempt === 1) {
-        try {
-          const info = await fetchRoomInfo(rid);
-          if (info && Number(info.live_status) !== 1) {
-            handleWatchedRoomOffline(rid, info);
-            return;
-          }
-        } catch (_) {}
-      }
-
-      if (attempt <= 3) {
-        if (instRecord.tipEl && instRecord.subEl) {
-          instRecord.tipEl.style.display = "flex";
-          instRecord.subEl.textContent = `${reasonText}，正在自动重连 (${attempt}/3)…`;
-        }
-        await sleep(1500 * attempt);
-        if (!activeInstances.has(rid)) return;
-        instRecord.isHandlingDisconnect = false;
-        await loadStreamIntoInstance(rid, true, 0);
-        return;
+      // 主播仍在播：自动切换到下一条可用 CDN 线路
+      const lines = instRecord.streamInfo?.lines || [];
+      let switchHint = "正在刷新重连";
+      if (lines.length > 1) {
+        const sPref = getStreamPref(rid);
+        const curIdx = Number.isFinite(Number(sPref.lineIdx))
+          ? Number(sPref.lineIdx)
+          : 0;
+        const nextIdx = (curIdx + 1) % lines.length;
+        sPref.lineIdx = nextIdx;
+        saveState();
+        const nextLabel = lines[nextIdx]?.label || `线路 ${nextIdx + 1}`;
+        switchHint = `正在自动切换至 [${nextLabel}] 并刷新`;
       }
 
       if (instRecord.tipEl && instRecord.subEl) {
         instRecord.tipEl.style.display = "flex";
-        instRecord.subEl.textContent =
-          "重连 3 次未恢复，正在检查主播是否已下播…";
+        instRecord.subEl.textContent = `${reasonText}，${switchHint} (第 ${attempt} 次)…`;
       }
 
-      let offlineInfo = null;
-      let isOffline = false;
-      try {
-        offlineInfo = await fetchRoomInfo(rid);
-        isOffline = Number(offlineInfo.live_status) !== 1;
-      } catch (_) {
-        isOffline = false;
-      }
+      const backoffMs =
+        attempt <= 3 ? 1200 * attempt : Math.min(8000, 1500 * attempt);
+      await sleep(backoffMs);
+      if (!activeInstances.has(rid)) return;
 
-      if (isOffline && activeInstances.has(rid)) {
-        handleWatchedRoomOffline(rid, offlineInfo);
-        return;
-      }
-
-      instRecord.reconnectAttempts = 0;
       instRecord.isHandlingDisconnect = false;
-      if (instRecord.tipEl && instRecord.subEl) {
-        instRecord.tipEl.style.display = "flex";
-        instRecord.subEl.textContent = `${reasonText}（已重连 3 次，主播仍在播，请手动切换线路或重连）`;
-      }
+      await loadStreamIntoInstance(rid, true, 0);
     } catch (_) {
       instRecord.isHandlingDisconnect = false;
     }
@@ -4285,7 +4285,7 @@
     };
   }
 
-  async function loadStreamIntoInstance(
+async function loadStreamIntoInstance(
     roomId,
     forceReload = false,
     delayMs = 0,
@@ -4304,6 +4304,11 @@
       (instRecord.player || instRecord.hls)
     ) {
       return;
+    }
+
+    if (instRecord.stallWatchdogTimer) {
+      clearInterval(instRecord.stallWatchdogTimer);
+      instRecord.stallWatchdogTimer = null;
     }
 
     const { video: videoEl, tipEl: centerEl, subEl } = instRecord;
@@ -4351,6 +4356,56 @@
         `${streamInfo.proto}/${streamInfo.fmtName}`.toUpperCase();
 
       applyRoomAudioState(rid);
+
+      const startStreamWatchdog = () => {
+        if (instRecord.stallWatchdogTimer) {
+          clearInterval(instRecord.stallWatchdogTimer);
+        }
+        let lastTime = Number(videoEl.currentTime) || 0;
+        let stalledSec = 0;
+        let healthySec = 0;
+
+        instRecord.stallWatchdogTimer = setInterval(async () => {
+          const curInst = activeInstances.get(rid);
+          if (!curInst || curInst !== instRecord) {
+            clearInterval(instRecord.stallWatchdogTimer);
+            return;
+          }
+          if (curInst.isHandlingDisconnect) return;
+          if (
+            centerEl.dataset.autoplayBlocked === "1" ||
+            videoEl.paused
+          ) {
+            stalledSec = 0;
+            return;
+          }
+
+          const curTime = Number(videoEl.currentTime) || 0;
+          if (curTime > lastTime + 0.05) {
+            lastTime = curTime;
+            stalledSec = 0;
+            healthySec += 2;
+            if (healthySec >= 6 && curInst.reconnectAttempts > 0) {
+              curInst.reconnectAttempts = 0;
+            }
+            return;
+          }
+
+          healthySec = 0;
+          stalledSec += 2;
+          const timeoutSec = curTime <= 0 ? 8 : 6;
+          if (stalledSec >= timeoutSec) {
+            clearInterval(curInst.stallWatchdogTimer);
+            curInst.stallWatchdogTimer = null;
+            if (curInst.bufferTimer) clearTimeout(curInst.bufferTimer);
+            curInst.statusText = "画面卡顿";
+            await handleStreamDisconnectOrError(
+              rid,
+              `[${currentFormatTag} · ${activeLineLabel}] ${curTime <= 0 ? "连接超时" : "画面卡顿停滞"}`,
+            );
+          }
+        }, 2000);
+      };
 
       if (streamInfo.proto === "http_stream") {
         destroyMediaEngine(instRecord);
@@ -4428,6 +4483,8 @@
           instRecord,
         );
       }
+
+      startStreamWatchdog();
 
       await videoEl.play().catch(() => {
         centerEl.dataset.autoplayBlocked = "1";
