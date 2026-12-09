@@ -13,12 +13,12 @@
 // @connect      szbdyd.com
 // @connect      yirujs.com
 // @connect      akamaized.net
+// @grant        GM_notification
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_xmlhttpRequest
 // @grant        unsafeWindow
 // @run-at       document-start
-// @require      https://cdn.jsdelivr.net/npm/dashjs@4.7.4/dist/dash.all.min.js
 // ==/UserScript==
 
 /* global DecompressionStream */
@@ -898,18 +898,32 @@
     if (!audioCtx) {
       const Ctx = window.AudioContext || window.webkitAudioContext;
       audioCtx = new Ctx();
+      audioCtx.addEventListener("statechange", () => {
+        if (audioCtx && audioCtx.state === "running") {
+          applyRoomAudioState(VOD_SLOT_ID);
+          for (const rid of activeInstances.keys()) {
+            applyRoomAudioState(rid);
+          }
+        }
+      });
     }
     if (audioCtx.state === "suspended") {
-      audioCtx.resume().catch(() => {});
+      audioCtx.resume().catch(() => { });
     }
     return audioCtx;
   }
 
   function ensureWebAudioChain(instRecord, pref) {
     if (instRecord.hasWebAudio || !instRecord.video) return;
+    const rawSrc = instRecord.video.currentSrc || instRecord.video.src || "";
+    if (rawSrc && !rawSrc.startsWith("blob:")) {
+      instRecord.video.muted = !!pref.muted;
+      instRecord.video.volume = Math.max(0, Math.min(1, Number(pref.volume ?? 1)));
+      return;
+    }
     const ctx = ensureAudioContext();
     if (ctx.state === "suspended") {
-      ctx.resume().catch(() => {});
+      ctx.resume().catch(() => { });
     }
     instRecord.video.volume = 1.0;
     instRecord.video.muted = false;
@@ -944,51 +958,42 @@
   }
 
   function applyRoomAudioState(rid) {
-    if (rid === VOD_SLOT_ID) {
-      if (!vodPlayerRuntime || !vodPlayerRuntime.video) return;
-      const pref = getAudioPref(VOD_SLOT_ID);
-      if (
-        !vodPlayerRuntime.hasWebAudio &&
-        (pref.volume > 1.0 || pref.pan !== 0)
-      ) {
-        ensureWebAudioChain(vodPlayerRuntime, pref);
+    const applyTarget = (target, pref) => {
+      if (!target || !target.video) return;
+
+      const needsWebAudio = Boolean(
+        target.video._bwAudioChain || pref.volume > 1.0 || pref.pan !== 0,
+      );
+
+      if (!target.hasWebAudio && needsWebAudio) {
+        const ctx = ensureAudioContext();
+        if (ctx.state === "running" || target.video._bwAudioChain) {
+          ensureWebAudioChain(target, pref);
+        }
       }
-      if (vodPlayerRuntime.hasWebAudio) {
-        if (vodPlayerRuntime.gainNode)
-          vodPlayerRuntime.gainNode.gain.value = pref.muted ? 0 : pref.volume;
-        if (vodPlayerRuntime.pannerNode)
-          vodPlayerRuntime.pannerNode.pan.value = pref.pan;
+
+      if (target.hasWebAudio) {
+        if (target.gainNode)
+          target.gainNode.gain.value = pref.muted ? 0 : pref.volume;
+        if (target.pannerNode) target.pannerNode.pan.value = pref.pan;
       } else {
-        vodPlayerRuntime.video.muted = Boolean(pref.muted);
-        vodPlayerRuntime.video.volume = Math.max(
-          0,
-          Math.min(1, Number(pref.volume)),
-        );
+        target.video.muted = Boolean(pref.muted);
+        target.video.volume = Math.max(0, Math.min(1, Number(pref.volume)));
       }
+    };
+
+    if (rid === VOD_SLOT_ID) {
+      applyTarget(vodPlayerRuntime, getAudioPref(VOD_SLOT_ID));
       return;
     }
 
     const inst = activeInstances.get(Number(rid));
-    if (!inst || !inst.video) return;
-    const pref = getAudioPref(rid);
-
-    if (!inst.hasWebAudio && (pref.volume > 1.0 || pref.pan !== 0)) {
-      ensureWebAudioChain(inst, pref);
-    }
-
-    if (inst.hasWebAudio) {
-      if (inst.gainNode)
-        inst.gainNode.gain.value = pref.muted ? 0 : pref.volume;
-      if (inst.pannerNode) inst.pannerNode.pan.value = pref.pan;
-    } else {
-      inst.video.muted = Boolean(pref.muted);
-      inst.video.volume = Math.max(0, Math.min(1, Number(pref.volume)));
-    }
+    applyTarget(inst, getAudioPref(rid));
   }
 
   function unlockAllMedia() {
     if (audioCtx && audioCtx.state === "suspended") {
-      audioCtx.resume().catch(() => {});
+      audioCtx.resume().catch(() => { });
     }
     for (const [rid, inst] of activeInstances) {
       if (inst.video && inst.video.paused && (inst.player || inst.hls)) {
@@ -1000,7 +1005,7 @@
               inst.tipEl.dataset.autoplayBlocked = "0";
             }
           })
-          .catch(() => {});
+          .catch(() => { });
       }
     }
   }
@@ -1233,9 +1238,9 @@
         const mixinKey =
           rawKey.length >= 64
             ? tab
-                .map((n) => rawKey[n])
-                .join("")
-                .slice(0, 32)
+              .map((n) => rawKey[n])
+              .join("")
+              .slice(0, 32)
             : "";
         wbiCache = {
           ts: Date.now(),
@@ -1258,7 +1263,7 @@
     try {
       const nav = await getNavAndWbi();
       mixinKey = nav.mixinKey;
-    } catch (_) {}
+    } catch (_) { }
 
     const wts = Math.round(Date.now() / 1000);
     const all = Object.assign({}, params, { wts });
@@ -1316,7 +1321,7 @@
 
       const totalEpisodes = Number(
         season.ep_count ||
-          sections.reduce((sum, s) => sum + s.episodes.length, 0),
+        sections.reduce((sum, s) => sum + s.episodes.length, 0),
       );
       const curAid = Number(d.aid || 0);
       const curBvid = String(d.bvid || "");
@@ -1445,7 +1450,7 @@
       try {
         const single = await fetchVodById(parsedId);
         return [single];
-      } catch (_) {}
+      } catch (_) { }
     }
 
     const qs = await encWbi({
@@ -1532,8 +1537,8 @@
 
     const sortedAudios = Array.isArray(dash.audio)
       ? [...dash.audio].sort(
-          (a, b) => Number(b.bandwidth || 0) - Number(a.bandwidth || 0),
-        )
+        (a, b) => Number(b.bandwidth || 0) - Number(a.bandwidth || 0),
+      )
       : [];
     const chosenAudio = sortedAudios[0] || null;
 
@@ -1554,7 +1559,7 @@
           lanDoc: s.lan_doc || s.lan || "中文字幕",
           url: String(s.subtitle_url).replace(/^http:/, "https:"),
         }));
-    } catch (_) {}
+    } catch (_) { }
 
     const getSegBase = (track) => {
       const sb = track?.SegmentBase || track?.segment_base || {};
@@ -1596,13 +1601,13 @@
       },
       audioTrack: chosenAudio
         ? {
-            url: chosenAudio.baseUrl || chosenAudio.base_url,
-            backupUrls: chosenAudio.backupUrl || chosenAudio.backup_url || [],
-            mimeCodec: `${chosenAudio.mimeType || chosenAudio.mime_type || "audio/mp4"}; codecs="${chosenAudio.codecs || "mp4a.40.2"}"`,
-            bandwidth: Number(chosenAudio.bandwidth || 128000),
-            initialization: aSb.initialization,
-            indexRange: aSb.indexRange,
-          }
+          url: chosenAudio.baseUrl || chosenAudio.base_url,
+          backupUrls: chosenAudio.backupUrl || chosenAudio.backup_url || [],
+          mimeCodec: `${chosenAudio.mimeType || chosenAudio.mime_type || "audio/mp4"}; codecs="${chosenAudio.codecs || "mp4a.40.2"}"`,
+          bandwidth: Number(chosenAudio.bandwidth || 128000),
+          initialization: aSb.initialization,
+          indexRange: aSb.indexRange,
+        }
         : null,
       subtitleTracks,
     };
@@ -1630,7 +1635,7 @@
     if (typeof vodPlayerRuntime.flushProgress === "function") {
       try {
         vodPlayerRuntime.flushProgress();
-      } catch (_) {}
+      } catch (_) { }
     }
     vodPlayerRuntime.aborted = true;
     if (vodPlayerRuntime.pumpTimer) {
@@ -1640,7 +1645,7 @@
     if (vodPlayerRuntime.dashPlayer) {
       try {
         vodPlayerRuntime.dashPlayer.reset();
-      } catch (_) {}
+      } catch (_) { }
       vodPlayerRuntime.dashPlayer = null;
     }
     if (
@@ -1655,19 +1660,19 @@
     ) {
       try {
         vodPlayerRuntime.mediaSource.endOfStream();
-      } catch (_) {}
+      } catch (_) { }
     }
     if (vodPlayerRuntime.objectUrl) {
       try {
         URL.revokeObjectURL(vodPlayerRuntime.objectUrl);
-      } catch (_) {}
+      } catch (_) { }
     }
     if (vodPlayerRuntime.video) {
       try {
         vodPlayerRuntime.video.pause();
         vodPlayerRuntime.video.removeAttribute("src");
         vodPlayerRuntime.video.load();
-      } catch (_) {}
+      } catch (_) { }
     }
     vodPlayerRuntime = null;
   }
@@ -1770,7 +1775,7 @@
       if (typeof upsertVodHistory === "function") {
         upsertVodHistory(vod, streamData, curSec, durSec);
       }
-    } catch (_) {}
+    } catch (_) { }
   }
   const VOD_HISTORY_STORAGE_KEY = "bw_vod_history_v1";
 
@@ -1795,7 +1800,7 @@
         VOD_HISTORY_STORAGE_KEY,
         JSON.stringify(list.slice(0, 20)),
       );
-    } catch (_) {}
+    } catch (_) { }
   }
 
   function upsertVodHistory(vod, streamData, curSec = 0, durSec = 0) {
@@ -1827,11 +1832,11 @@
         1,
         Number(
           vod?.totalPages ||
-            vod?.videos ||
-            (Array.isArray(vod?.pages) ? vod.pages.length : 0) ||
-            prev.totalPages ||
-            vod?.page ||
-            1,
+          vod?.videos ||
+          (Array.isArray(vod?.pages) ? vod.pages.length : 0) ||
+          prev.totalPages ||
+          vod?.page ||
+          1,
         ) || 1,
       );
 
@@ -1867,7 +1872,7 @@
       if (idx >= 0) list.splice(idx, 1);
       list.unshift(entry);
       saveVodHistoryList(list);
-    } catch (_) {}
+    } catch (_) { }
   }
 
   function removeVodHistoryItem(seriesKey) {
@@ -1904,11 +1909,10 @@
               <div title="${escapeHtml(item.title)}" style="font-size:12.5px;font-weight:600;color:#e6eaf2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
                 ${escapeHtml(item.title)}
               </div>
-              ${
-                epTag
-                  ? `<div title="${epTag}" style="font-size:11px;color:#9aa7bd;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${epTag}</div>`
-                  : ""
-              }
+              ${epTag
+            ? `<div title="${epTag}" style="font-size:11px;color:#9aa7bd;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${epTag}</div>`
+            : ""
+          }
               <div style="display:flex;align-items:center;gap:8px;margin-top:4px;font-size:11px;color:#7f8ea3;">
                 <span style="color:#7aa2f7;">⏱ ${timeTag}</span>
                 ${item.author ? `<span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:110px;">${escapeHtml(item.author)}</span>` : ""}
@@ -1916,11 +1920,10 @@
             </div>
             <div style="display:flex;align-items:center;gap:5px;flex-shrink:0;">
               <button type="button" class="bw-vod-hist-play" data-series="${escapeHtml(item.seriesKey)}" style="padding:5px 9px;border-radius:6px;border:none;background:#4f6ef7;color:#fff;font-size:11.5px;font-weight:600;cursor:pointer;">继续播放</button>
-              ${
-                item.bvid || item.aid
-                  ? `<button type="button" class="bw-vod-hist-parts" data-series="${escapeHtml(item.seriesKey)}" title="展开视频/合集分P列表" style="padding:5px 7px;border-radius:6px;border:1px solid rgba(255,255,255,0.14);background:rgba(255,255,255,0.05);color:#cbd5e1;font-size:11px;cursor:pointer;">选集</button>`
-                  : ""
-              }
+              ${item.bvid || item.aid
+            ? `<button type="button" class="bw-vod-hist-parts" data-series="${escapeHtml(item.seriesKey)}" title="展开视频/合集分P列表" style="padding:5px 7px;border-radius:6px;border:1px solid rgba(255,255,255,0.14);background:rgba(255,255,255,0.05);color:#cbd5e1;font-size:11px;cursor:pointer;">选集</button>`
+            : ""
+          }
               <button type="button" class="bw-vod-hist-del" data-series="${escapeHtml(item.seriesKey)}" title="移除记录" style="padding:4px 6px;border-radius:6px;border:none;background:transparent;color:#64748b;font-size:13px;cursor:pointer;">×</button>
             </div>
           </div>
@@ -2018,13 +2021,67 @@
       renderVodRecentHistory(containerEl, searchInputEl, searchBtnEl);
     });
   }
+  // 补充扫描文件末尾 256KB 的 sidx 索引（解决部分分P sidx 在文件尾部的问题）
+  async function scanTailSidxRange(targetUrl) {
+    if (!targetUrl) return "";
+    try {
+      const probe = await gmFetchBuffer(targetUrl, { Range: "bytes=0-0" });
+      const m = (probe?.responseHeaders || "").match(/content-range:\s*bytes\s+0-0\/(\d+)/i);
+      const totalBytes = m ? Number(m[1]) : 0;
+      if (totalBytes <= 1048576) return "";
 
+      const tailStart = Math.max(0, totalBytes - 262144);
+      const tailRes = await gmFetchBuffer(targetUrl, {
+        Range: `bytes=${tailStart}-${totalBytes - 1}`,
+      });
+      const buf = tailRes?.buffer;
+      if (!buf || buf.byteLength < 16) return "";
+
+      const view = new DataView(buf);
+      for (let off = 0; off + 8 <= view.byteLength; off += 4) {
+        if (
+          view.getUint8(off + 4) === 0x73 && // s
+          view.getUint8(off + 5) === 0x69 && // i
+          view.getUint8(off + 6) === 0x64 && // d
+          view.getUint8(off + 7) === 0x78    // x
+        ) {
+          const size = view.getUint32(off, false);
+          if (size >= 16 && off + size <= view.byteLength) {
+            return `${tailStart + off}-${tailStart + off + size - 1}`;
+          }
+        }
+      }
+    } catch (_) { }
+    return "";
+  }
+
+  // 当 DASH 流彻底无 sidx 索引时，获取单文件 MP4 流（fnval=1）走浏览器原生 Seek
+  async function fetchVodMp4FallbackUrls(aid, bvid, cid, qn) {
+    try {
+      const params = { cid, qn, fnval: 1, fnver: 0, fourk: 1 };
+      if (bvid) params.bvid = bvid;
+      else params.avid = aid;
+      const qs = await encWbi(params);
+      const json = await safeFetchJson(`https://api.bilibili.com/x/player/wbi/playurl?${qs}`);
+      const durl = json?.data?.durl;
+      if (Array.isArray(durl) && durl[0]?.url) {
+        return [durl[0].url, ...(durl[0].backup_url || [])].filter(Boolean);
+      }
+    } catch (_) { }
+    return [];
+  }
 
   async function startVodDashPlayback(vodTile, vod, resumeTimeSec = 0) {
+    if (!window.dashjs) {
+      await loadExternalLib(
+        "dashjs",
+        "https://cdn.jsdelivr.net/npm/dashjs@4.7.4/dist/dash.all.min.js"
+      );
+    }
     if (typeof startVodDashPlayback._cleanupDash === "function") {
       try {
         startVodDashPlayback._cleanupDash();
-      } catch (_) {}
+      } catch (_) { }
       startVodDashPlayback._cleanupDash = null;
     }
     destroyVodPlayerRuntime();
@@ -2207,15 +2264,17 @@
           _rawHeaders: "",
           _listeners: {},
 
-          // 在 VodProxyXHR 的 proxy 对象中添加（可替换掉误写的 set(target, prop, value)）：
           addEventListener(type, fn, options) {
             if (typeof fn !== "function") return;
-            const once = typeof options === "object" && options !== null && Boolean(options.once);
+            const once =
+              typeof options === "object" &&
+              options !== null &&
+              Boolean(options.once);
             const handler = once
               ? function onceWrapper(evt) {
-                  proxy.removeEventListener(type, onceWrapper);
-                  return fn.call(this, evt);
-                }
+                proxy.removeEventListener(type, onceWrapper);
+                return fn.call(this, evt);
+              }
               : fn;
 
             if (!this._listeners[type]) this._listeners[type] = [];
@@ -2223,7 +2282,6 @@
               this._listeners[type].push(handler);
             }
 
-            // open() 尚未命中点播 URL 前，同步挂载到 nativeXhr，避免非拦截请求漏触发
             if (!intercepted) {
               nativeXhr.addEventListener(type, handler, options);
             }
@@ -2231,26 +2289,34 @@
 
           removeEventListener(type, fn, options) {
             if (this._listeners[type]) {
-              this._listeners[type] = this._listeners[type].filter((item) => item !== fn);
+              this._listeners[type] = this._listeners[type].filter(
+                (item) => item !== fn,
+              );
             }
             if (!intercepted) {
               nativeXhr.removeEventListener(type, fn, options);
             }
           },
+
           _emit(type, ev = {}) {
+            const eventObj = Object.assign(
+              { target: proxy, currentTarget: proxy },
+              ev,
+            );
             const handler = this["on" + type];
             if (typeof handler === "function") {
               try {
-                handler.call(this, ev);
-              } catch (_) {}
+                handler.call(proxy, eventObj);
+              } catch (_) { }
             }
             const list = this._listeners[type] || [];
             for (const fn of list) {
               try {
-                fn.call(this, ev);
-              } catch (_) {}
+                fn.call(proxy, eventObj);
+              } catch (_) { }
             }
           },
+
           open(method, url, asyncFlag = true, user, pass) {
             reqMethod = method;
             reqUrl = String(url || "");
@@ -2262,14 +2328,17 @@
             this.readyState = 1;
             this._emit("readystatechange");
           },
+
           setRequestHeader(name, value) {
             if (!intercepted) return nativeXhr.setRequestHeader(name, value);
             reqHeaders[name] = value;
           },
+
           getAllResponseHeaders() {
             if (!intercepted) return nativeXhr.getAllResponseHeaders();
             return this._rawHeaders;
           },
+
           getResponseHeader(name) {
             if (!intercepted) return nativeXhr.getResponseHeader(name);
             const target = String(name || "").toLowerCase();
@@ -2282,9 +2351,11 @@
             }
             return null;
           },
+
           overrideMimeType(mime) {
             if (!intercepted) return nativeXhr.overrideMimeType(mime);
           },
+
           abort() {
             if (!intercepted) return nativeXhr.abort();
             aborted = true;
@@ -2293,6 +2364,7 @@
             this._emit("abort");
             this._emit("loadend");
           },
+
           send(body) {
             if (!intercepted) return nativeXhr.send(body);
             aborted = false;
@@ -2302,7 +2374,8 @@
                 const buf = res?.buffer || new ArrayBuffer(0);
                 this._rawHeaders = res?.responseHeaders || "";
                 this.readyState = 4;
-                this.status = reqHeaders.Range || reqHeaders.range ? 206 : 200;
+                this.status =
+                  res?.status || (reqHeaders.Range || reqHeaders.range ? 206 : 200);
                 this.statusText = this.status === 206 ? "Partial Content" : "OK";
                 this.responseURL = res?.finalUrl || reqUrl;
                 if (this.responseType === "text" || this.responseType === "") {
@@ -2341,16 +2414,25 @@
             return target[prop];
           },
           set(target, prop, value) {
-            if (!intercepted && prop in nativeXhr) {
-              nativeXhr[prop] = value;
-              return true;
-            }
             target[prop] = value;
+            if (!intercepted && prop in nativeXhr) {
+              try {
+                nativeXhr[prop] = value;
+              } catch (_) { }
+            }
             return true;
           },
         });
       }
 
+      Object.assign(VodProxyXHR, {
+        UNSENT: 0,
+        OPENED: 1,
+        HEADERS_RECEIVED: 2,
+        LOADING: 3,
+        DONE: 4,
+      });
+      VodProxyXHR.prototype = OrigXHR.prototype;
       window.XMLHttpRequest = VodProxyXHR;
     }
 
@@ -2407,12 +2489,7 @@
           const active = document.activeElement;
           if (active) {
             const tag = active.tagName;
-            if (
-              active.isContentEditable ||
-              tag === "TEXTAREA" ||
-              tag === "SELECT" ||
-              (tag === "INPUT" && active.type !== "range")
-            ) {
+            if (tag === "TEXTAREA" || tag === "SELECT" || tag === "INPUT" || active.isContentEditable) {
               return;
             }
           }
@@ -2450,7 +2527,7 @@
             );
           }
           if (rt.timeLabel) {
-            rt.timeLabel.textContent = `${formatDurationSec(targetTime)} /${formatDurationSec(dur)}`;
+            rt.timeLabel.textContent = `${formatDurationSec(targetTime)} / ${formatDurationSec(dur)}`;
           }
 
           const arrowIcon = delta > 0 ? "⏩" : "⏪";
@@ -2498,7 +2575,7 @@
         window.addEventListener("beforeunload", () => {
           try {
             vodPlayerRuntime?.flushProgress?.();
-          } catch (_) {}
+          } catch (_) { }
         });
       }
 
@@ -2524,20 +2601,27 @@
         if (streamData.subtitleTracks.length === 0) {
           ccSel.innerHTML = `<option value="off">无CC字幕</option>`;
         } else {
+          const matchedIdx = state.vodSubtitleLan
+            ? streamData.subtitleTracks.findIndex(
+              (t) => t.lan === state.vodSubtitleLan,
+            )
+            : -1;
+          const activeSubIdx = matchedIdx >= 0 ? matchedIdx : 0;
+
           ccSel.innerHTML = [
             `<option value="off" ${!runtime.subtitlesEnabled ? "selected" : ""}>关闭字幕</option>`,
             ...streamData.subtitleTracks.map(
               (t, idx) =>
-                `<option value="${idx}" ${runtime.subtitlesEnabled && idx === 0 ? "selected" : ""}>${escapeHtml(t.lanDoc)}</option>`,
+                `<option value="${idx}" ${runtime.subtitlesEnabled && idx === activeSubIdx ? "selected" : ""}>${escapeHtml(t.lanDoc)}</option>`,
             ),
           ].join("");
 
           if (runtime.subtitlesEnabled) {
-            fetchSubtitleCueBody(streamData.subtitleTracks[0].url)
+            fetchSubtitleCueBody(streamData.subtitleTracks[activeSubIdx].url)
               .then((cues) => {
                 if (!runtime.aborted) runtime.cues = cues;
               })
-              .catch(() => {});
+              .catch(() => { });
           }
 
           ccSel.onchange = async () => {
@@ -2550,6 +2634,7 @@
               state.vodSubtitleEnabled = true;
               const track = streamData.subtitleTracks[Number(ccSel.value)];
               if (track) {
+                state.vodSubtitleLan = track.lan || "";
                 try {
                   runtime.cues = await fetchSubtitleCueBody(track.url);
                 } catch (_) {
@@ -2572,6 +2657,92 @@
         aTrack ? probeMp4SegmentBaseWithFallback(aTrack) : Promise.resolve(null),
       ]);
       if (runtime.aborted) return;
+
+      runtime.streamData = streamData;
+      videoEl.ontimeupdate = () => {
+        const cur = videoEl.currentTime || 0;
+        const dur =
+          Number.isFinite(videoEl.duration) && videoEl.duration > 0
+            ? videoEl.duration
+            : streamData.duration;
+        if (seekEl && dur > 0 && !seekEl.dataset.dragging && !videoEl.seeking) {
+          seekEl.value = String(Math.min(1000, Math.round((cur / dur) * 1000)));
+        }
+        if (timeLabel) {
+          timeLabel.textContent = `${formatDurationSec(cur)} / ${formatDurationSec(dur)}`;
+        }
+        if (!videoEl.paused && cur > 3) {
+          const now = Date.now();
+          if (now - lastProgressSaveAt >= 3000) {
+            lastProgressSaveAt = now;
+            saveVodProgressSec(vod, streamData, cur, dur);
+          }
+        }
+        if (subOverlay) {
+          if (!runtime.subtitlesEnabled || runtime.cues.length === 0) {
+            subOverlay.style.display = "none";
+          } else {
+            const cue = runtime.cues.find((c) => cur >= c.from && cur <= c.to);
+            if (cue && cue.content) {
+              subOverlay.textContent = cue.content;
+              subOverlay.style.display = "block";
+            } else {
+              subOverlay.style.display = "none";
+            }
+          }
+        }
+      };
+      videoEl.onplay = () => {
+        if (playBtn) playBtn.textContent = "⏸";
+      };
+      videoEl.onpause = () => {
+        if (playBtn) playBtn.textContent = "▶";
+        runtime.flushProgress?.();
+      };
+
+      // === 新增：补扫尾部 sidx，仍无索引则自动切换原生 MP4 流以支持拖动进度条 ===
+      if (vSeg && !vSeg.indexRange) {
+        vSeg.indexRange = await scanTailSidxRange(vSeg.url || vSeg.baseUrl || "");
+      }
+      if (aSeg && !aSeg.indexRange) {
+        aSeg.indexRange = await scanTailSidxRange(aSeg.url || aSeg.baseUrl || "");
+      }
+
+      if (!vSeg?.indexRange || (aSeg && !aSeg.indexRange)) {
+        const mp4Urls = await fetchVodMp4FallbackUrls(
+          streamData.aid,
+          streamData.bvid,
+          streamData.cid,
+          streamData.currentQn,
+        );
+        if (mp4Urls.length > 0 && !runtime.aborted) {
+          let urlIdx = 0;
+          videoEl.referrerPolicy = "no-referrer";
+          videoEl.onerror = () => {
+            urlIdx += 1;
+            if (!runtime.aborted && urlIdx < mp4Urls.length) {
+              videoEl.src = mp4Urls[urlIdx];
+              videoEl.load();
+            }
+          };
+          videoEl.onloadedmetadata = () => {
+            if (runtime.aborted) return;
+            const dur = Number(videoEl.duration || 0);
+            if (typeof effectiveResumeSec === "number" && effectiveResumeSec > 0 && effectiveResumeSec < dur - 1) {
+              videoEl.currentTime = effectiveResumeSec;
+            }
+            applyRoomAudioState(VOD_SLOT_ID);
+            videoEl.play().catch(() => { });
+            if (typeof tipEl !== "undefined" && tipEl && !state.vodAudioOnly) {
+              tipEl.style.display = "none";
+            }
+          };
+          videoEl.src = mp4Urls[0];
+          videoEl.playbackRate = Number(state.vodSpeed || 1.0);
+          return;
+        }
+      }
+      // === 新增结束 ===
 
       const vUrl = vSeg.url;
       const aUrl = aSeg ? aSeg.url : "";
@@ -2631,7 +2802,6 @@
 
       const player = dashLib.MediaPlayer().create();
       runtime.dashPlayer = player;
-      runtime.streamData = streamData;
 
       player.updateSettings({
         debug: {
@@ -2660,10 +2830,10 @@
         startVodDashPlayback._activeVodUrls?.clear();
         try {
           player.reset();
-        } catch (_) {}
+        } catch (_) { }
         try {
           URL.revokeObjectURL(mpdUrl);
-        } catch (_) {}
+        } catch (_) { }
       };
       startVodDashPlayback._cleanupDash = cleanupDash;
 
@@ -2677,10 +2847,10 @@
         ) {
           try {
             player.seek(effectiveResumeSec);
-          } catch (_) {}
+          } catch (_) { }
         }
         applyRoomAudioState(VOD_SLOT_ID);
-        videoEl.play().catch(() => {});
+        videoEl.play().catch(() => { });
         if (tipEl && !state.vodAudioOnly) {
           tipEl.style.display = "none";
         }
@@ -2720,48 +2890,6 @@
       });
 
       player.initialize(videoEl, mpdUrl, true);
-
-      videoEl.ontimeupdate = () => {
-        const cur = videoEl.currentTime || 0;
-        const dur =
-          Number.isFinite(videoEl.duration) && videoEl.duration > 0
-            ? videoEl.duration
-            : streamData.duration;
-        if (seekEl && dur > 0 && !seekEl.dataset.dragging) {
-          seekEl.value = String(Math.min(1000, Math.round((cur / dur) * 1000)));
-        }
-        if (timeLabel) {
-          timeLabel.textContent = `${formatDurationSec(cur)} /${formatDurationSec(dur)}`;
-        }
-        if (!videoEl.paused && cur > 3) {
-          const now = Date.now();
-          if (now - lastProgressSaveAt >= 3000) {
-            lastProgressSaveAt = now;
-            saveVodProgressSec(vod, streamData, cur, dur);
-          }
-        }
-        if (subOverlay) {
-          if (!runtime.subtitlesEnabled || runtime.cues.length === 0) {
-            subOverlay.style.display = "none";
-          } else {
-            const cue = runtime.cues.find((c) => cur >= c.from && cur <= c.to);
-            if (cue && cue.content) {
-              subOverlay.textContent = cue.content;
-              subOverlay.style.display = "block";
-            } else {
-              subOverlay.style.display = "none";
-            }
-          }
-        }
-      };
-
-      videoEl.onplay = () => {
-        if (playBtn) playBtn.textContent = "⏸";
-      };
-      videoEl.onpause = () => {
-        if (playBtn) playBtn.textContent = "▶";
-        runtime.flushProgress?.();
-      };
     } catch (err) {
       if (runtime.aborted) return;
       if (tipEl && subTipEl) {
@@ -2928,15 +3056,16 @@
       const playBtn = wrapper.querySelector(".bw-vod-playbtn");
       const seekEl = wrapper.querySelector(".bw-vod-seek");
       const muteBtn = wrapper.querySelector(".bw-vod-mutebtn");
+      if (muteBtn) muteBtn.textContent = getAudioPref(VOD_SLOT_ID).muted ? "🔇" : "🔊";
 
       videoEl.addEventListener("click", () => {
-        if (videoEl.paused) videoEl.play().catch(() => {});
+        if (videoEl.paused) videoEl.play().catch(() => { });
         else videoEl.pause();
       });
 
       playBtn?.addEventListener("click", (e) => {
         e.stopPropagation();
-        if (videoEl.paused) videoEl.play().catch(() => {});
+        if (videoEl.paused) videoEl.play().catch(() => { });
         else videoEl.pause();
       });
 
@@ -2956,47 +3085,63 @@
         saveState();
       });
 
+      // 替换 createVodTileWrapper 中 seekEl 的 pointerdown / input / change 事件：
       seekEl?.addEventListener("pointerdown", (e) => {
         e.stopPropagation();
         seekEl.dataset.dragging = "1";
+        seekEl.dataset.pendingRatio = String(Number(seekEl.value) / 1000);
+        const clearDragFlag = () => {
+          setTimeout(() => {
+            delete seekEl.dataset.dragging;
+            delete seekEl.dataset.pendingRatio;
+          }, 0);
+        };
+        window.addEventListener("pointerup", clearDragFlag, { once: true });
+        window.addEventListener("pointercancel", clearDragFlag, { once: true });
       });
 
       seekEl?.addEventListener("input", (e) => {
         e.stopPropagation();
+        const ratio = Number(seekEl.value) / 1000;
+        seekEl.dataset.pendingRatio = String(ratio);
         const rt = vodPlayerRuntime;
-        const dur = Number.isFinite(videoEl.duration) && videoEl.duration > 0
-          ? videoEl.duration
-          : (rt?.streamData?.duration || 0);
+        const dur =
+          Number.isFinite(videoEl.duration) && videoEl.duration > 0
+            ? videoEl.duration
+            : rt?.streamData?.duration || 0;
         if (!Number.isFinite(dur) || dur <= 0) return;
-
-        const previewSec = Math.max(0, Math.min(dur, (Number(seekEl.value) / 1000) * dur));
+        const previewSec = Math.max(0, Math.min(dur, ratio * dur));
         const timeEl = wrapper.querySelector(".bw-vod-time");
-        if (timeEl && typeof formatDurationSec === "function") {
+        if (timeEl) {
           timeEl.textContent = `${formatDurationSec(previewSec)} / ${formatDurationSec(dur)}`;
         }
       });
 
       seekEl?.addEventListener("change", async (e) => {
         e.stopPropagation();
+        const ratio = seekEl.dataset.pendingRatio !== undefined
+          ? Number(seekEl.dataset.pendingRatio)
+          : Number(seekEl.value) / 1000;
         delete seekEl.dataset.dragging;
+        delete seekEl.dataset.pendingRatio;
         seekEl.blur();
+
         const rt = vodPlayerRuntime;
-        const dur = Number.isFinite(videoEl.duration) && videoEl.duration > 0
-          ? videoEl.duration
-          : (rt?.streamData?.duration || 0);
+        const dur =
+          Number.isFinite(videoEl.duration) && videoEl.duration > 0
+            ? videoEl.duration
+            : rt?.streamData?.duration || 0;
         if (!rt || rt.aborted || !Number.isFinite(dur) || dur <= 0) return;
 
-        const targetTime = Math.max(0, Math.min(dur - 0.5, (Number(seekEl.value) / 1000) * dur));
-        if (rt) {
-          rt._pendingSeekTarget = targetTime;
-          rt._pendingSeekAt = Date.now();
-        }
+        const targetTime = Math.max(0, Math.min(dur - 0.5, ratio * dur));
+        rt._pendingSeekTarget = targetTime;
+        rt._pendingSeekAt = Date.now();
         if (rt.dashPlayer && typeof rt.dashPlayer.seek === "function") {
           rt.dashPlayer.seek(targetTime);
         } else {
           videoEl.currentTime = targetTime;
         }
-        await videoEl.play().catch(() => {});
+        await videoEl.play().catch(() => { });
       });
 
       muteBtn?.addEventListener("click", (e) => {
@@ -3317,7 +3462,7 @@
             resultMap.set(shortId, item);
           }
         }
-      } catch (_) {}
+      } catch (_) { }
     }
     return resultMap;
   }
@@ -3343,7 +3488,7 @@
         osc.start(now + idx * 0.14);
         osc.stop(now + idx * 0.14 + 0.3);
       });
-    } catch (_) {}
+    } catch (_) { }
   }
 
   async function requestDesktopNotifyPermission() {
@@ -3466,7 +3611,7 @@
           addWatchingRoom(rid);
           n.close();
         };
-      } catch (_) {}
+      } catch (_) { }
     }
 
     const saved = state.savedRooms.find((r) => Number(r.room_id) === rid);
@@ -3522,7 +3667,7 @@
     if (state.notifySound && typeof playLiveAlertChime === "function") {
       try {
         playLiveAlertChime();
-      } catch (_) {}
+      } catch (_) { }
     }
 
     if (state.notifyDesktop) {
@@ -3539,7 +3684,7 @@
         ) {
           new Notification("BWatch 下播提醒", { body: msg });
         }
-      } catch (_) {}
+      } catch (_) { }
     }
 
     if (autoClose) {
@@ -3681,7 +3826,7 @@
             autoWatchedInSession.delete(rid);
           }
         }
-      } catch (_) {}
+      } catch (_) { }
     }
 
     if (!isBaseline && hasWatching) {
@@ -3713,7 +3858,7 @@
 
   function startLiveMonitorLoop() {
     if (liveMonitorTimer) clearInterval(liveMonitorTimer);
-    setTimeout(() => checkLiveStatusChanges(true), 3500);
+    setTimeout(() => checkLiveStatusChanges(!liveBaselineReady), 3500);
     const intervalMs =
       Math.max(15, Number(state.notifyIntervalSec || 30)) * 1000;
     liveMonitorTimer = setInterval(
@@ -3971,15 +4116,15 @@
     if (instRecord.player) {
       const p = instRecord.player;
       instRecord.player = null;
-      try { p.pause(); } catch (_) {}
-      try { p.unload(); } catch (_) {}
-      try { p.detachMediaElement(); } catch (_) {}
-      try { p.destroy(); } catch (_) {}
+      try { p.pause(); } catch (_) { }
+      try { p.unload(); } catch (_) { }
+      try { p.detachMediaElement(); } catch (_) { }
+      try { p.destroy(); } catch (_) { }
     }
     if (instRecord.hls) {
       const h = instRecord.hls;
       instRecord.hls = null;
-      try { h.destroy(); } catch (_) {}
+      try { h.destroy(); } catch (_) { }
     }
     if (instRecord.video) {
       try {
@@ -3987,7 +4132,7 @@
         instRecord.video.srcObject = null;
         instRecord.video.removeAttribute("src");
         instRecord.video.load();
-      } catch (_) {}
+      } catch (_) { }
     }
   }
 
@@ -4006,7 +4151,7 @@
       try {
         clearInterval(inst.wsHeartbeat);
         inst.ws.close();
-      } catch (_) {}
+      } catch (_) { }
       inst.ws = null;
     }
     if (inst.wrapper && inst.wrapper.parentNode) {
@@ -4034,7 +4179,7 @@
           handleWatchedRoomOffline(rid, info);
           return;
         }
-      } catch (_) {}
+      } catch (_) { }
 
       const curInst = activeInstances.get(rid);
       if (!curInst || (curInst.loadSeq || 0) !== startSeq) return;
@@ -4046,9 +4191,8 @@
       let switchHint = "正在刷新重连";
       if (lines.length > 1) {
         const sPref = getStreamPref(rid);
-        const curIdx = Number.isFinite(Number(sPref.lineIdx))
-          ? Number(sPref.lineIdx)
-          : 0;
+        const rawIdx = Number(sPref.lineIdx);
+        const curIdx = Number.isFinite(rawIdx) && rawIdx >= 0 ? rawIdx : 0;
         const nextIdx = (curIdx + 1) % lines.length;
         sPref.lineIdx = nextIdx;
         saveState();
@@ -4129,8 +4273,8 @@
           ) {
             try {
               videoEl.currentTime = hls.liveSyncPosition;
-              videoEl.play().catch(() => {});
-            } catch (_) {}
+              videoEl.play().catch(() => { });
+            } catch (_) { }
           }
         }, 1800);
       };
@@ -4162,7 +4306,7 @@
         ) {
           try {
             hls.startLoad();
-          } catch (_) {}
+          } catch (_) { }
           return;
         }
 
@@ -4172,12 +4316,12 @@
             try {
               hls.startLoad();
               return;
-            } catch (_) {}
+            } catch (_) { }
           } else if (data.type === HlsLib.ErrorTypes.MEDIA_ERROR) {
             try {
               hls.recoverMediaError();
               return;
-            } catch (_) {}
+            } catch (_) { }
           }
 
           if (instRecord.bufferTimer) {
@@ -4187,7 +4331,7 @@
           instRecord.statusText = "线路异常";
           try {
             hls.destroy();
-          } catch (_) {}
+          } catch (_) { }
           if (instRecord.hls === hls) instRecord.hls = null;
           handleStreamDisconnectOrError(
             instRecord.roomId,
@@ -4248,6 +4392,7 @@
     const btnAudio = wrapper.querySelector(".bw-btn-audio");
     const btnMute = wrapper.querySelector(".bw-btn-mute");
     const btnClose = wrapper.querySelector(".bw-btn-close");
+    btnMute.textContent = getAudioPref(rid).muted ? "🔇" : "🔊";
 
     video.addEventListener("playing", () => {
       const inst = activeInstances.get(rid);
@@ -4501,6 +4646,7 @@
         }, 2000);
       };
 
+      instRecord.isHandlingDisconnect = false;
       if (streamInfo.proto === "http_stream") {
         const MpegtsLib = await loadExternalLib(
           "mpegts",
@@ -4550,7 +4696,7 @@
                 subEl,
                 instRecord,
               );
-              videoEl.play().catch(() => {});
+              videoEl.play().catch(() => { });
               return;
             }
 
@@ -4580,17 +4726,20 @@
 
       startStreamWatchdog();
 
-      await videoEl.play().catch(() => {
-        centerEl.dataset.autoplayBlocked = "1";
-        centerEl.style.display = "flex";
-        subEl.textContent = "点击页面任意处恢复音频播放";
+      await videoEl.play().catch((err) => {
+        if (err && err.name === "NotAllowedError") {
+          centerEl.dataset.autoplayBlocked = "1";
+          centerEl.style.display = "flex";
+          subEl.textContent = "点击页面任意处恢复音频播放";
+        } else if (err && err.name !== "AbortError") {
+          console.warn(`[BWatch] 房间 ${roomId} 播放启动异常:`, err);
+        }
       });
 
       if (centerEl.dataset.autoplayBlocked !== "1") {
         updateTileAudioOnlyVisual(rid);
       }
 
-      instRecord.isHandlingDisconnect = false;
     } catch (err) {
       if (!activeInstances.has(rid) || instRecord.loadSeq !== loadSeq) return;
       if (instRecord.bufferTimer) clearTimeout(instRecord.bufferTimer);
@@ -4670,13 +4819,13 @@
           try {
             const inflated = await decompressZlib(bodySlice);
             if (inflated) await parseWsBuffer(inflated.buffer, roomId);
-          } catch (_) {}
+          } catch (_) { }
         } else if (protoVer === 0) {
           try {
             const text = sharedTextDecoder.decode(bodySlice);
             const json = JSON.parse(text);
             handleDanmuCmd(json, roomId);
-          } catch (_) {}
+          } catch (_) { }
         }
       }
       offset += packetLen;
@@ -4783,9 +4932,18 @@
 
       ws.onclose = () => {
         clearInterval(inst.wsHeartbeat);
-        if (inst.ws === ws) inst.ws = null;
+        if (inst.ws === ws) {
+          inst.ws = null;
+          if (activeInstances.has(rid) && state.watchingIds.includes(rid)) {
+            connectRoomDanmakuWs(rid, 3000);
+          }
+        }
       };
-    } catch (_) {}
+    } catch (_) {
+      if (activeInstances.has(rid) && state.watchingIds.includes(rid)) {
+        setTimeout(() => connectRoomDanmakuWs(rid, 0), 5000);
+      }
+    }
   }
 
   // ==================== 多画面网格与音频池同步 ====================
@@ -4855,7 +5013,7 @@
         gridEl.style.gridTemplateRows = "1fr";
       } else if (preset.mode === "focus") {
         gridEl.style.gridTemplateColumns = preset.gridCols;
-        gridEl.style.gridRows = preset.gridRows;
+        gridEl.style.gridTemplateRows = preset.gridRows;
       } else {
         const count = slottedItems.length;
         const cols =
@@ -4899,9 +5057,9 @@
       const isMain = slotItem === effectiveMainSlot && slottedItems.length > 1;
       const area =
         slottedItems.length > 1 &&
-        preset.mode === "focus" &&
-        preset.areas &&
-        preset.areas[idx]
+          preset.mode === "focus" &&
+          preset.areas &&
+          preset.areas[idx]
           ? preset.areas[idx]
           : null;
 
@@ -4918,9 +5076,9 @@
           vEl &&
           vEl.paused &&
           vodPlayerRuntime &&
-          vodPlayerRuntime.dashPlayer
+          (vodPlayerRuntime.dashPlayer || vEl.currentSrc)
         ) {
-          vEl.play().catch(() => {});
+          vEl.play().catch(() => { });
         }
       } else {
         const inst = activeInstances.get(Number(slotItem));
@@ -4941,7 +5099,7 @@
             inst.video.paused &&
             (inst.player || inst.hls)
           ) {
-            inst.video.play().catch(() => {});
+            inst.video.play().catch(() => { });
           }
         }
       }
@@ -4957,7 +5115,7 @@
           audioPoolEl.appendChild(inst.wrapper);
         }
         if (inst.video && inst.video.paused && (inst.player || inst.hls)) {
-          inst.video.play().catch(() => {});
+          inst.video.play().catch(() => { });
         }
       }
     }
@@ -4975,9 +5133,9 @@
         vEl &&
         vEl.paused &&
         vodPlayerRuntime &&
-        vodPlayerRuntime.dashPlayer
+        (vodPlayerRuntime.dashPlayer || vEl.currentSrc)
       ) {
-        vEl.play().catch(() => {});
+        vEl.play().catch(() => { });
       }
     }
   }
@@ -5148,7 +5306,7 @@
     if (targetRid) {
       try {
         pkgs = await fetchRoomEmoticons(targetRid);
-      } catch (_) {}
+      } catch (_) { }
     }
     if (activePopupType !== "emoticon") return;
 
@@ -5259,7 +5417,6 @@
           const payload = isRoomEmoticon ? item.emoticon_unique : item.emoji;
           await sendLiveDanmaku(targetRid, payload, {
             dmType: isRoomEmoticon ? 1 : 0,
-            emoticonOptions: isRoomEmoticon ? "1" : "",
           });
           showToast(`已发送表情：${item.emoji}`);
         } catch (err) {
@@ -5306,8 +5463,8 @@
       filtered.length === 0
         ? `<div class="bw-pop-loading">暂无匹配的粉丝勋章</div>`
         : filtered
-            .map(
-              (m) => `
+          .map(
+            (m) => `
           <div class="bw-medal-row ${m.wearing_status === 1 ? "wearing" : ""}" data-wear-id="${m.medal_id}">
             <div class="bw-medal-left">
               <span class="bw-medal-badge">${escapeHtml(m.medal_name)} <b>${m.level}</b></span>
@@ -5316,8 +5473,8 @@
             <span class="bw-medal-action">${m.wearing_status === 1 ? "佩戴中" : "佩戴"}</span>
           </div>
         `,
-            )
-            .join("");
+          )
+          .join("");
 
     pop.innerHTML = `
       <div class="bw-medal-toolbar">
@@ -5536,14 +5693,14 @@
             list.length === 0
               ? `<div class="bw-pop-loading">当前暂无关注主播开播</div>`
               : `<div class="bw-room-grid">` +
-                list
-                  .map((r) => {
-                    const watching = state.watchingIds.includes(r.room_id);
-                    const savedItem = state.savedRooms.find(
-                      (s) => Number(s.room_id) === r.room_id,
-                    );
-                    const notifyOn = Boolean(savedItem?.notify);
-                    return `
+              list
+                .map((r) => {
+                  const watching = state.watchingIds.includes(r.room_id);
+                  const savedItem = state.savedRooms.find(
+                    (s) => Number(s.room_id) === r.room_id,
+                  );
+                  const notifyOn = Boolean(savedItem?.notify);
+                  return `
                 <div class="bw-room-card ${watching ? "watching" : ""}">
                   <img class="bw-avatar" src="${formatAvatarUrl(r.face)}" alt="" />
                   <div class="bw-room-info">
@@ -5556,9 +5713,9 @@
                   </div>
                 </div>
               `;
-                  })
-                  .join("") +
-                `</div>`;
+                })
+                .join("") +
+              `</div>`;
           container.innerHTML = `${subTabsHtml}${cards}`;
           bindRoomSubEvents(container);
 
@@ -5644,9 +5801,9 @@
         liveAlertLogs.length === 0
           ? `<div class="bw-pop-loading">暂无新的开播动态。当收藏或关注的主播开播时，这里和桌面会立即通知你。</div>`
           : `<div class="bw-room-grid">` +
-            liveAlertLogs
-              .map(
-                (a) => `
+          liveAlertLogs
+            .map(
+              (a) => `
             <div class="bw-room-card">
               <img class="bw-avatar" src="${formatAvatarUrl(a.face)}" alt="" />
               <div class="bw-room-info">
@@ -5659,9 +5816,9 @@
               </div>
             </div>
           `,
-              )
-              .join("") +
-            `</div>`;
+            )
+            .join("") +
+          `</div>`;
 
       container.innerHTML = `${subTabsHtml}${headerBar}${logsHtml}`;
 
@@ -5731,16 +5888,16 @@
             const sectionTabsHtml =
               col.sections.length > 1
                 ? `<div class="bw-vod-sec-tabs">` +
-                  col.sections
-                    .map(
-                      (sec, idx) => `
+                col.sections
+                  .map(
+                    (sec, idx) => `
                   <button type="button" class="bw-mini-btn ${idx === safeSecIdx ? "active" : ""}" data-vod-sec="${idx}">
                     ${escapeHtml(sec.title)}
                   </button>
                 `,
-                    )
-                    .join("") +
-                  `</div>`
+                  )
+                  .join("") +
+                `</div>`
                 : "";
 
             const epRowsHtml = currentEpisodes
@@ -5749,7 +5906,7 @@
                   (state.activeVod.bvid &&
                     ep.bvid === state.activeVod.bvid &&
                     Number(state.activeVod.page || 1) ===
-                      Number(ep.page || 1)) ||
+                    Number(ep.page || 1)) ||
                   (!state.activeVod.bvid &&
                     ep.aid &&
                     Number(ep.aid) === Number(state.activeVod.aid) &&
@@ -5763,11 +5920,16 @@
               })
               .join("");
 
+            const displayPos =
+              col.kind === "pages"
+                ? Number(state.activeVod.page || 1)
+                : col.currentPos;
+
             collectionHtml = `
               <div class="bw-vod-col-box">
                 <div class="bw-vod-col-head">
                   <span class="bw-vod-col-title">${escapeHtml(col.title)}</span>
-                  <span class="bw-hint">${col.currentPos ? `${col.currentPos}/` : ""}${col.totalCount}集</span>
+                  <span class="bw-hint">${displayPos ? `${displayPos}/` : ""}${col.totalCount}集</span>
                 </div>
                 ${sectionTabsHtml}
                 <div class="bw-vod-ep-list">${epRowsHtml}</div>
@@ -5802,9 +5964,9 @@
                 ? `<div id="bw-vod-recent-mount"></div>`
                 : `<div class="bw-pop-loading">输入关键词、BV号或 av号搜索主站视频，点击「同屏」即可边看直播边看视频（支持倍速与CC字幕）</div>`
               : `<div class="bw-vod-list">` +
-                vodSearchResults
-                  .map(
-                    (v, idx) => `
+              vodSearchResults
+                .map(
+                  (v, idx) => `
                   <div class="bw-vod-item">
                     <img class="bw-vod-thumb" src="${formatCoverUrl(v.pic)}" alt="" loading="lazy" />
                     <div class="bw-room-info">
@@ -5814,9 +5976,9 @@
                     <button type="button" class="bw-mini-btn active" data-vod-play-idx="${idx}">同屏</button>
                   </div>
                 `,
-                  )
-                  .join("") +
-                `</div>`;
+                )
+                .join("") +
+              `</div>`;
 
         container.innerHTML = `
           ${subTabsHtml}
@@ -5908,10 +6070,10 @@
               const payload =
                 col && col.kind === "pages"
                   ? Object.assign({}, ep, {
-                      title: col.title || state.activeVod.title,
-                      partTitle: ep.title,
-                      totalPages: col.totalCount,
-                    })
+                    title: col.title || state.activeVod.title,
+                    partTitle: ep.title,
+                    totalPages: col.totalCount,
+                  })
                   : ep;
               playVodSideBySide(payload, { keepSectionIdx: true });
             }
@@ -5936,9 +6098,9 @@
 
       const vodQuickRowHtml = hasActiveVod()
         ? (() => {
-            const vodIsMain = effectiveMain === VOD_SLOT_ID;
-            const vodAo = Boolean(state.vodAudioOnly);
-            return `
+          const vodIsMain = effectiveMain === VOD_SLOT_ID;
+          const vodAo = Boolean(state.vodAudioOnly);
+          return `
               <div class="bw-room-card watching">
                 <div class="bw-room-info">
                   <div class="bw-room-name"><span class="bw-badge-vod">主站视频</span> ${escapeHtml(state.activeVod.title)}</div>
@@ -5952,49 +6114,49 @@
                 </div>
               </div>
             `;
-          })()
+        })()
         : "";
 
       const quickRowsHtml =
         watchingList.length === 0 && !hasActiveVod()
           ? `<div class="bw-pop-loading">当前没有正在观看的直播间或主站视频</div>`
           : watchingList
-              .map((rid) => {
-                const name = getRoomDisplayName(rid);
-                const isMain = Number(effectiveMain) === rid;
-                const ao = isRoomAudioOnly(rid);
-                const inst = activeInstances.get(rid);
-                const sPref = getStreamPref(rid);
-                const info = inst?.streamInfo;
+            .map((rid) => {
+              const name = getRoomDisplayName(rid);
+              const isMain = Number(effectiveMain) === rid;
+              const ao = isRoomAudioOnly(rid);
+              const inst = activeInstances.get(rid);
+              const sPref = getStreamPref(rid);
+              const info = inst?.streamInfo;
 
-                const qnList = info?.acceptQn?.length
-                  ? info.acceptQn
-                  : [10000, 400, 250, 150];
-                const curQn = Number(
-                  sPref.qn || info?.currentQn || state.defaultQn || 10000,
-                );
-                const qnOpts = qnList
+              const qnList = info?.acceptQn?.length
+                ? info.acceptQn
+                : [10000, 400, 250, 150];
+              const curQn = Number(
+                sPref.qn || info?.currentQn || state.defaultQn || 10000,
+              );
+              const qnOpts = qnList
+                .map(
+                  (q) =>
+                    `<option value="${q}" ${Number(q) === curQn ? "selected" : ""}>${QN_LABELS[q] || q}</option>`,
+                )
+                .join("");
+
+              const lineIdx = info?.lines?.length
+                ? sPref.lineIdx >= 0 && sPref.lineIdx < info.lines.length
+                  ? sPref.lineIdx
+                  : 0
+                : 0;
+              const lineOpts = info?.lines?.length
+                ? info.lines
                   .map(
-                    (q) =>
-                      `<option value="${q}" ${Number(q) === curQn ? "selected" : ""}>${QN_LABELS[q] || q}</option>`,
+                    (l, idx) =>
+                      `<option value="${idx}" ${idx === lineIdx ? "selected" : ""}>${escapeHtml(l.label)}</option>`,
                   )
-                  .join("");
+                  .join("")
+                : `<option value="0">默认线路</option>`;
 
-                const lineIdx = info?.lines?.length
-                  ? sPref.lineIdx >= 0 && sPref.lineIdx < info.lines.length
-                    ? sPref.lineIdx
-                    : 0
-                  : 0;
-                const lineOpts = info?.lines?.length
-                  ? info.lines
-                      .map(
-                        (l, idx) =>
-                          `<option value="${idx}" ${idx === lineIdx ? "selected" : ""}>${escapeHtml(l.label)}</option>`,
-                      )
-                      .join("")
-                  : `<option value="0">默认线路</option>`;
-
-                return `
+              return `
               <div class="bw-room-card watching">
                 <div class="bw-room-info">
                   <div class="bw-room-name">${escapeHtml(name)} (${rid})</div>
@@ -6011,8 +6173,8 @@
                 </div>
               </div>
             `;
-              })
-              .join("");
+            })
+            .join("");
 
       container.innerHTML = `
         ${subTabsHtml}
@@ -6170,16 +6332,16 @@
         filtered.length === 0
           ? `<div class="bw-pop-loading">暂无符合条件的主播，点击「+ 添加」或「关注开播」添加</div>`
           : `<div class="bw-room-grid">` +
-            filtered
-              .map((r, idx) => {
-                const rawRid = r.room_id ?? r.roomid ?? r.id ?? "";
-                const rid = Number(rawRid) || -(idx + 1);
-                const matchRid = Number(rawRid) || 0;
-                const watching = state.watchingIds.includes(matchRid);
-                const isLive = Number(r.live_status ?? r.liveStatus ?? 0) === 1;
-                const isMain =
-                  Number(getEffectiveMainSlotId()) === matchRid && watching;
-                return `
+          filtered
+            .map((r, idx) => {
+              const rawRid = r.room_id ?? r.roomid ?? r.id ?? "";
+              const rid = Number(rawRid) || -(idx + 1);
+              const matchRid = Number(rawRid) || 0;
+              const watching = state.watchingIds.includes(matchRid);
+              const isLive = Number(r.live_status ?? r.liveStatus ?? 0) === 1;
+              const isMain =
+                Number(getEffectiveMainSlotId()) === matchRid && watching;
+              return `
               <div class="bw-room-card ${watching ? "watching" : ""}">
                 <img class="bw-avatar" src="${formatAvatarUrl(r.face)}" alt="" />
                 <div class="bw-room-info">
@@ -6198,9 +6360,9 @@
                 </div>
               </div>
             `;
-              })
-              .join("") +
-            `</div>`;
+            })
+            .join("") +
+          `</div>`;
 
       container.innerHTML = `
         ${subTabsHtml}
@@ -6316,11 +6478,18 @@
       container.querySelectorAll("[data-del-room]").forEach((b) => {
         b.addEventListener("click", () => {
           const rid = Number(b.dataset.delRoom);
-          state.savedRooms = state.savedRooms.filter(
-            (r) => Number(r.room_id) !== rid,
-          );
-          lastLiveStatusMap.delete(rid);
-          removeWatchingRoom(rid);
+          state.savedRooms = state.savedRooms.filter((r, idx) => {
+            const rawId = Number(r.room_id ?? r.roomid ?? r.id ?? 0);
+            const itemKey = rawId || -(idx + 1);
+            return itemKey !== rid && rawId !== rid;
+          });
+          if (rid > 0) {
+            lastLiveStatusMap.delete(rid);
+            removeWatchingRoom(rid);
+          } else {
+            saveState();
+            renderRoomsTab(container);
+          }
         });
       });
     }
@@ -6523,11 +6692,11 @@
 
     const vodCardHtml = hasVodNative
       ? (() => {
-          const aPref = getAudioPref(VOD_SLOT_ID);
-          const audioOnly = Boolean(state.vodAudioOnly);
-          const volPct = Math.round(aPref.volume * 100);
-          const panVal = Math.round(aPref.pan * 100);
-          return `
+        const aPref = getAudioPref(VOD_SLOT_ID);
+        const audioOnly = Boolean(state.vodAudioOnly);
+        const volPct = Math.round(aPref.volume * 100);
+        const panVal = Math.round(aPref.pan * 100);
+        return `
             <div class="bw-card bw-mixer-card">
               <div class="bw-mixer-head">
                 <span class="bw-room-name"><span class="bw-badge-vod">主站视频</span> ${escapeHtml(state.activeVod.title)}</span>
@@ -6546,7 +6715,7 @@
               </div>
             </div>
           `;
-        })()
+      })()
       : "";
 
     const cards = state.watchingIds
@@ -6608,7 +6777,10 @@
         aPref.muted = !aPref.muted;
         saveState();
         applyRoomAudioState(key);
-        if (key !== VOD_SLOT_ID) {
+        if (key === VOD_SLOT_ID) {
+          const vodMuteBtn = document.querySelector("[data-vod-tile] .bw-vod-mutebtn");
+          if (vodMuteBtn) vodMuteBtn.textContent = aPref.muted ? "🔇" : "🔊";
+        } else {
           const inst = activeInstances.get(key);
           if (inst) inst.btnMute.textContent = aPref.muted ? "🔇" : "🔊";
         }
@@ -6696,12 +6868,12 @@
           <div class="bw-card-title">侧边栏吸附位置</div>
           <div class="bw-seg-group">
             ${dockOpts
-              .map(
-                (d) => `
+        .map(
+          (d) => `
               <button class="bw-mini-btn ${state.sidebarDock === d.id ? "active" : ""}" data-set-dock-cfg="${d.id}">${d.label}</button>
             `,
-              )
-              .join("")}
+        )
+        .join("")}
           </div>
           <div class="bw-hint">提示：吸附顶部或底部时自动切换为横向导播坞，拖拽分隔边可自由缩放大小。</div>
         </div>
