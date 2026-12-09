@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BWatch Lite - B站多路直播导播台
 // @namespace    https://live.bilibili.com/
-// @version      3.9.0
+// @version      3.10.0
 // @description  B站多路直播导播台（入口：https://live.bilibili.com/bwatch），支持主站视频DASH原生流播放（倍速/CC字幕/画质/主屏/纯音频/合集选集）与多路直播导播
 // @match        https://live.bilibili.com/*
 // @connect      bilibili.com
@@ -254,6 +254,22 @@
 
   const FOCUS_PRESETS = [
     {
+      id: "main-left-1",
+      name: "二画面 · 左主右副",
+      mode: "focus",
+      slots: 2,
+      gridCols: "2fr 1fr",
+      gridRows: "1fr",
+      areas: [
+        { col: "1 / 2", row: "1 / 2" },
+        { col: "2 / 3", row: "1 / 2" },
+      ],
+      boxes: [
+        [0, 0, 66, 100],
+        [66, 0, 34, 100],
+      ],
+    },
+    {
       id: "main-left-2",
       name: "三画面 · 左主右二",
       mode: "focus",
@@ -486,6 +502,10 @@
     state.audioPrefs = {};
   if (!state.streamPrefs || typeof state.streamPrefs !== "object")
     state.streamPrefs = {};
+  if (state.mainRoomId === null && getActivePreset().mode === "focus") {
+    state.layoutPreset = "auto";
+    state.layoutSubTab = "equal";
+  }
 
   function normalizeSavedRooms(rooms) {
     const mergedMap = new Map();
@@ -833,8 +853,42 @@
   function getEffectiveMainSlotId(visibleItems = getVisibleStageItems()) {
     if (visibleItems.length === 0) return null;
     const mainVal = state.mainRoomId;
+    if (mainVal === null || mainVal === undefined || mainVal === "") return null;
     const found = visibleItems.find((x) => isMainSlotMatch(x, mainVal));
-    return found !== undefined ? found : visibleItems[0];
+    return found !== undefined ? found : null;
+  }
+
+  function pickSmartFocusPresetId(count) {
+    const preferTop =
+      state.layoutPreset === "main-top-2" ||
+      state.layoutPreset === "main-top-3" ||
+      state.lastFocusPreset === "main-top-2" ||
+      state.lastFocusPreset === "main-top-3";
+
+    if (count <= 2) return "main-left-1";
+    if (count === 3) return preferTop ? "main-top-2" : "main-left-2";
+    if (count === 4) return preferTop ? "main-top-3" : "main-left-3";
+    if (count === 5) return "dual-left-3";
+    if (count === 6) return "main-tl-5";
+    if (count === 7) return "main-center-6";
+    return "main-tl-8";
+  }
+
+  function clearMainSlot(resetToAuto = true) {
+    state.mainRoomId = null;
+    if (resetToAuto) {
+      state.layoutPreset = "auto";
+      state.layoutSubTab = "equal";
+    }
+    saveState();
+    syncGridSlots();
+    if (
+      state.activeTab === "layout" ||
+      (state.activeTab === "rooms" && state.roomSubTab === "quick")
+    ) {
+      renderSidebarContent();
+    }
+    if (state.activeTab === "danmaku") renderDanmakuHeaderOnly();
   }
 
   function setMainSlot(slotId, autoSwitchToFocusLayout = false) {
@@ -859,11 +913,12 @@
 
     if (
       autoSwitchToFocusLayout &&
-      getActivePreset().mode === "equal" &&
       getVisibleStageItems().length > 1
     ) {
-      const targetFocusId = state.lastFocusPreset || "main-left-2";
+      const visibleCount = getVisibleStageItems().length;
+      const targetFocusId = pickSmartFocusPresetId(visibleCount);
       state.layoutPreset = targetFocusId;
+      state.lastFocusPreset = targetFocusId;
       state.layoutSubTab = "focus";
     }
 
@@ -1652,6 +1707,11 @@
       typeof startVodDashPlayback === "function" &&
       startVodDashPlayback._cleanupDash
     ) {
+      if (typeof startVodDashPlayback._cleanupDash === "function") {
+        try {
+          startVodDashPlayback._cleanupDash();
+        } catch (_) { }
+      }
       startVodDashPlayback._cleanupDash = null;
     }
     if (
@@ -2853,6 +2913,8 @@
         videoEl.play().catch(() => { });
         if (tipEl && !state.vodAudioOnly) {
           tipEl.style.display = "none";
+        } else if (vodTile) {
+          updateVodTileVisual(vodTile);
         }
       });
 
@@ -2961,7 +3023,9 @@
     state.vodAudioOnly = false;
     activeSeasonSectionIdx = 0;
     if (state.mainRoomId === VOD_SLOT_ID) {
-      state.mainRoomId = state.watchingIds[0] || null;
+      state.mainRoomId = null;
+      state.layoutPreset = "auto";
+      state.layoutSubTab = "equal";
     }
     saveState();
     syncGridSlots();
@@ -4983,6 +5047,30 @@
 
     const visibleItems = getVisibleStageItems();
     const effectiveMainSlot = getEffectiveMainSlotId(visibleItems);
+    if (
+      state.mainRoomId !== null &&
+      state.mainRoomId !== undefined &&
+      effectiveMainSlot === null
+    ) {
+      state.mainRoomId = null;
+      if (getActivePreset().mode === "focus") {
+        state.layoutPreset = "auto";
+        state.layoutSubTab = "equal";
+      }
+      saveState();
+    } else if (effectiveMainSlot !== null && visibleItems.length > 1) {
+      const curPreset = getActivePreset();
+      const expectedSlots = Math.min(visibleItems.length, 9);
+      if (curPreset.mode !== "focus" || curPreset.slots !== expectedSlots) {
+        const nextFocusId = pickSmartFocusPresetId(visibleItems.length);
+        if (state.layoutPreset !== nextFocusId) {
+          state.layoutPreset = nextFocusId;
+          state.lastFocusPreset = nextFocusId;
+          state.layoutSubTab = "focus";
+          saveState();
+        }
+      }
+    }
     const preset = getActivePreset();
     const vodExists = hasActiveVod();
 
@@ -5151,7 +5239,6 @@
       state.watchingIds.push(rid);
     }
     if (!state.focusedRoomId) state.focusedRoomId = rid;
-    if (!state.mainRoomId) state.mainRoomId = rid;
     getRoomDisplayName(rid);
     saveState();
     syncGridSlots();
@@ -5162,8 +5249,9 @@
     const rid = Number(roomId);
     state.watchingIds = state.watchingIds.filter((id) => Number(id) !== rid);
     if (Number(state.mainRoomId) === rid) {
-      state.mainRoomId =
-        state.watchingIds[0] || (hasActiveVod() ? VOD_SLOT_ID : null);
+      state.mainRoomId = null;
+      state.layoutPreset = "auto";
+      state.layoutSubTab = "equal";
     }
     if (Number(state.focusedRoomId) === rid) {
       state.focusedRoomId = state.watchingIds[0] || null;
@@ -6040,7 +6128,8 @@
         container
           .querySelector("#bw-vod-main-btn")
           ?.addEventListener("click", () => {
-            setMainSlot(VOD_SLOT_ID, true);
+            if (getEffectiveMainSlotId() === VOD_SLOT_ID) clearMainSlot(true);
+            else setMainSlot(VOD_SLOT_ID, true);
           });
 
         container
@@ -6200,7 +6289,8 @@
       container
         .querySelector("#bw-qk-vod-main")
         ?.addEventListener("click", () => {
-          setMainSlot(VOD_SLOT_ID, true);
+          if (getEffectiveMainSlotId() === VOD_SLOT_ID) clearMainSlot(true);
+          else setMainSlot(VOD_SLOT_ID, true);
         });
 
       container
@@ -6275,7 +6365,9 @@
 
       container.querySelectorAll("[data-qk-main]").forEach((b) => {
         b.addEventListener("click", () => {
-          setMainRoom(Number(b.dataset.qkMain), true);
+          const rid = Number(b.dataset.qkMain);
+          if (Number(getEffectiveMainSlotId()) === rid) clearMainSlot(true);
+          else setMainRoom(rid, true);
           renderRoomsTab(container);
         });
       });
@@ -6675,7 +6767,15 @@
       b.addEventListener("click", () => {
         state.layoutPreset = b.dataset.presetId;
         const found = ALL_PRESETS.find((x) => x.id === state.layoutPreset);
-        if (found && found.mode === "focus") state.lastFocusPreset = found.id;
+        if (found && found.mode === "focus") {
+          state.lastFocusPreset = found.id;
+          if (!getEffectiveMainSlotId()) {
+            const firstVisible = getVisibleStageItems()[0];
+            if (firstVisible !== undefined) state.mainRoomId = firstVisible;
+          }
+        } else if (found && found.mode === "equal") {
+          state.mainRoomId = null;
+        }
         saveState();
         syncGridSlots();
         renderLayoutTab(container);
