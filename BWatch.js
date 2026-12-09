@@ -3630,6 +3630,7 @@
         triggerLiveStartAlert(saved);
       } else if (
         shouldAutoWatch &&
+        watchingSet.size < MAX_WATCHING &&
         !watchingSet.has(rid) &&
         !watchingSet.has(realRid) &&
         !autoWatchedInSession.has(rid) &&
@@ -4010,6 +4011,7 @@
     const instRecord = activeInstances.get(rid);
     if (!instRecord || instRecord.isHandlingDisconnect) return;
     instRecord.isHandlingDisconnect = true;
+    const startSeq = instRecord.loadSeq || 0;
 
     if (instRecord.stallWatchdogTimer) {
       clearInterval(instRecord.stallWatchdogTimer);
@@ -4017,7 +4019,6 @@
     }
 
     try {
-      // 第一优先级：每次断流/卡顿先核验是否下播，确认已下播立即走关闭与提醒，不执行换线
       try {
         const info = await fetchRoomInfo(rid);
         if (info && Number(info.live_status) !== 1) {
@@ -4026,14 +4027,13 @@
         }
       } catch (_) {}
 
-      if (!activeInstances.has(rid)) return;
+      const curInst = activeInstances.get(rid);
+      if (!curInst || (curInst.loadSeq || 0) !== startSeq) return;
 
-      instRecord.reconnectAttempts =
-        Number(instRecord.reconnectAttempts || 0) + 1;
-      const attempt = instRecord.reconnectAttempts;
+      curInst.reconnectAttempts = Number(curInst.reconnectAttempts || 0) + 1;
+      const attempt = curInst.reconnectAttempts;
 
-      // 主播仍在播：自动切换到下一条可用 CDN 线路
-      const lines = instRecord.streamInfo?.lines || [];
+      const lines = curInst.streamInfo?.lines || [];
       let switchHint = "正在刷新重连";
       if (lines.length > 1) {
         const sPref = getStreamPref(rid);
@@ -4047,20 +4047,25 @@
         switchHint = `正在自动切换至 [${nextLabel}] 并刷新`;
       }
 
-      if (instRecord.tipEl && instRecord.subEl) {
-        instRecord.tipEl.style.display = "flex";
-        instRecord.subEl.textContent = `${reasonText}，${switchHint} (第 ${attempt} 次)…`;
+      if (curInst.tipEl && curInst.subEl) {
+        curInst.tipEl.style.display = "flex";
+        curInst.subEl.textContent = `${reasonText}，${switchHint} (第 ${attempt} 次)…`;
       }
 
       const backoffMs =
         attempt <= 3 ? 1200 * attempt : Math.min(8000, 1500 * attempt);
       await sleep(backoffMs);
-      if (!activeInstances.has(rid)) return;
 
-      instRecord.isHandlingDisconnect = false;
+      const afterSleepInst = activeInstances.get(rid);
+      if (!afterSleepInst || (afterSleepInst.loadSeq || 0) !== startSeq) return;
+
+      afterSleepInst.isHandlingDisconnect = false;
       await loadStreamIntoInstance(rid, true, 0);
     } catch (_) {
-      instRecord.isHandlingDisconnect = false;
+      const errInst = activeInstances.get(rid);
+      if (errInst && (errInst.loadSeq || 0) === startSeq) {
+        errInst.isHandlingDisconnect = false;
+      }
     }
   }
 
@@ -4466,7 +4471,7 @@
 
           healthySec = 0;
           stalledSec += 2;
-          const timeoutSec = curTime <= 0 ? 8 : 6;
+          const timeoutSec = curTime <= 0 ? 12 : 6;
           if (stalledSec >= timeoutSec) {
             clearInterval(curInst.stallWatchdogTimer);
             curInst.stallWatchdogTimer = null;
