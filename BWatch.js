@@ -1623,7 +1623,6 @@
   }
 
   function destroyVodPlayerRuntime() {
-    document.getElementById("bw-vod-seek-preview-box")?.remove();
     document
       .querySelectorAll(".bw-vod-seek-preview")
       .forEach((el) => el.remove());
@@ -2829,6 +2828,7 @@
 
   function closeVodSideBySide() {
     destroyVodPlayerRuntime();
+    document.getElementById("bw-vod-seek-preview-box")?.remove();
     state.activeVod = null;
     state.vodAudioOnly = false;
     activeSeasonSectionIdx = 0;
@@ -3470,12 +3470,21 @@
     }
 
     const saved = state.savedRooms.find((r) => Number(r.room_id) === rid);
+    const realRid = realRoomIdCache.get(rid) || rid;
     const watchingSet = new Set((state.watchingIds || []).map(Number));
-    if (!isTest && saved && saved.autoWatch && !watchingSet.has(rid)) {
+    if (
+      !isTest &&
+      saved &&
+      saved.autoWatch &&
+      watchingSet.size < MAX_WATCHING &&
+      !watchingSet.has(rid) &&
+      !watchingSet.has(realRid)
+    ) {
       addWatchingRoom(rid);
       const updatedSet = new Set((state.watchingIds || []).map(Number));
-      if (updatedSet.has(rid)) {
+      if (updatedSet.has(rid) || updatedSet.has(realRid)) {
         autoWatchedInSession.add(rid);
+        autoWatchedInSession.add(realRid);
         showToast(`已自动将 ${alertObj.uname} 加入导播画面`);
       }
     }
@@ -4249,9 +4258,16 @@
     });
 
     wrapper.addEventListener("click", () => {
+      const changed = Number(state.focusedRoomId) !== rid;
       state.focusedRoomId = rid;
       saveState();
-      if (state.activeTab === "danmaku") renderDanmakuHeaderOnly();
+      if (state.activeTab === "danmaku") {
+        if (changed && state.dmScope === "current") {
+          renderSidebarContent();
+        } else {
+          renderDanmakuHeaderOnly();
+        }
+      }
     });
 
     btnMain.addEventListener("click", (e) => {
