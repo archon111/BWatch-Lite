@@ -3959,23 +3959,22 @@
       instRecord.bufferTimer = null;
     }
     if (instRecord.player) {
-      try {
-        instRecord.player.pause();
-        instRecord.player.unload();
-        instRecord.player.detachMediaElement();
-        instRecord.player.destroy();
-      } catch (_) {}
+      const p = instRecord.player;
       instRecord.player = null;
+      try { p.pause(); } catch (_) {}
+      try { p.unload(); } catch (_) {}
+      try { p.detachMediaElement(); } catch (_) {}
+      try { p.destroy(); } catch (_) {}
     }
     if (instRecord.hls) {
-      try {
-        instRecord.hls.destroy();
-      } catch (_) {}
+      const h = instRecord.hls;
       instRecord.hls = null;
+      try { h.destroy(); } catch (_) {}
     }
     if (instRecord.video) {
       try {
         instRecord.video.pause();
+        instRecord.video.srcObject = null;
         instRecord.video.removeAttribute("src");
         instRecord.video.load();
       } catch (_) {}
@@ -4342,7 +4341,7 @@
     };
   }
 
-async function loadStreamIntoInstance(
+  async function loadStreamIntoInstance(
     roomId,
     forceReload = false,
     delayMs = 0,
@@ -4354,35 +4353,51 @@ async function loadStreamIntoInstance(
     const sPref = getStreamPref(rid);
     const targetQn = Number(sPref.qn || state.defaultQn || 10000);
     const roomAudioOnly = isRoomAudioOnly(rid);
+    const requestKey = `${targetQn}_${roomAudioOnly ? 1 : 0}`;
 
     if (
       !forceReload &&
       instRecord.loadedQn === targetQn &&
+      instRecord.loadedAudioOnly === roomAudioOnly &&
       (instRecord.player || instRecord.hls)
     ) {
       return;
     }
+
+    if (instRecord.isLoadingStream && instRecord.inFlightKey === requestKey) {
+      return;
+    }
+
+    const loadSeq = (instRecord.loadSeq = (instRecord.loadSeq || 0) + 1);
+    instRecord.isLoadingStream = true;
+    instRecord.inFlightKey = requestKey;
+    instRecord.loadedQn = null;
+    instRecord.loadedAudioOnly = null;
 
     if (instRecord.stallWatchdogTimer) {
       clearInterval(instRecord.stallWatchdogTimer);
       instRecord.stallWatchdogTimer = null;
     }
 
+    // 切流前立即卸载旧引擎，释放 <video> 上的旧 MediaSource
+    destroyMediaEngine(instRecord);
+
     const { video: videoEl, tipEl: centerEl, subEl } = instRecord;
     centerEl.dataset.autoplayBlocked = "0";
     centerEl.style.display = "flex";
     subEl.textContent = "正在连接直播流…";
 
-    if (delayMs > 0) {
-      await sleep(delayMs);
-      if (!activeInstances.has(rid)) return;
-    }
-
     try {
+      if (delayMs > 0) {
+        await sleep(delayMs);
+        if (!activeInstances.has(rid) || instRecord.loadSeq !== loadSeq) return;
+      }
+
       const streamInfo = await fetchPlayStream(rid, targetQn);
-      if (!activeInstances.has(rid)) return;
+      if (!activeInstances.has(rid) || instRecord.loadSeq !== loadSeq) return;
 
       instRecord.loadedQn = streamInfo.currentQn;
+      instRecord.loadedAudioOnly = roomAudioOnly;
       instRecord.streamInfo = streamInfo;
 
       instRecord.selQn.innerHTML = streamInfo.acceptQn
@@ -4424,15 +4439,16 @@ async function loadStreamIntoInstance(
 
         instRecord.stallWatchdogTimer = setInterval(async () => {
           const curInst = activeInstances.get(rid);
-          if (!curInst || curInst !== instRecord) {
+          if (
+            !curInst ||
+            curInst !== instRecord ||
+            curInst.loadSeq !== loadSeq
+          ) {
             clearInterval(instRecord.stallWatchdogTimer);
             return;
           }
-          if (curInst.isHandlingDisconnect) return;
-          if (
-            centerEl.dataset.autoplayBlocked === "1" ||
-            videoEl.paused
-          ) {
+          if (curInst.isHandlingDisconnect || curInst.isLoadingStream) return;
+          if (centerEl.dataset.autoplayBlocked === "1" || videoEl.paused) {
             stalledSec = 0;
             return;
           }
@@ -4465,12 +4481,11 @@ async function loadStreamIntoInstance(
       };
 
       if (streamInfo.proto === "http_stream") {
-        destroyMediaEngine(instRecord);
         const MpegtsLib = await loadExternalLib(
           "mpegts",
           "https://cdn.jsdelivr.net/npm/mpegts.js@1.7.3/dist/mpegts.min.js",
         );
-        if (!activeInstances.has(rid)) return;
+        if (!activeInstances.has(rid) || instRecord.loadSeq !== loadSeq) return;
 
         const player = MpegtsLib.createPlayer(
           {
@@ -4496,7 +4511,8 @@ async function loadStreamIntoInstance(
         player.on(
           MpegtsLib.Events.ERROR,
           async (errType, errDetail, errInfo) => {
-            if (!activeInstances.has(rid)) return;
+            if (!activeInstances.has(rid) || instRecord.loadSeq !== loadSeq)
+              return;
             if (
               !fellBackToHls &&
               errDetail === "FormatUnsupported" &&
@@ -4555,10 +4571,15 @@ async function loadStreamIntoInstance(
 
       instRecord.isHandlingDisconnect = false;
     } catch (err) {
-      if (!activeInstances.has(rid)) return;
+      if (!activeInstances.has(rid) || instRecord.loadSeq !== loadSeq) return;
       if (instRecord.bufferTimer) clearTimeout(instRecord.bufferTimer);
       instRecord.statusText = "线路不可用";
       await handleStreamDisconnectOrError(rid, `加载失败: ${err.message}`);
+    } finally {
+      if (instRecord.loadSeq === loadSeq) {
+        instRecord.isLoadingStream = false;
+        instRecord.inFlightKey = "";
+      }
     }
   }
 
@@ -4889,8 +4910,11 @@ async function loadStreamIntoInstance(
           inst.wrapper.style.gridColumn = area ? area.col : "auto";
           inst.wrapper.style.gridRow = area ? area.row : "auto";
           gridEl.appendChild(inst.wrapper);
-          if (wasInAudioPool) {
-            loadStreamIntoInstance(Number(slotItem));
+          if (
+            wasInAudioPool ||
+            inst.loadedAudioOnly !== isRoomAudioOnly(Number(slotItem))
+          ) {
+            loadStreamIntoInstance(Number(slotItem), true);
           } else if (
             inst.video &&
             inst.video.paused &&
