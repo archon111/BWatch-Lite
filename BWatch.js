@@ -3298,7 +3298,7 @@
         for (const key of Object.keys(byRoom)) {
           const info = byRoom[key];
           const rid = Number(info.room_id || key);
-          resultMap.set(rid, {
+          const item = {
             room_id: rid,
             uid: Number(info.uid || 0),
             uname: info.uname || "",
@@ -3306,7 +3306,16 @@
             area_name: info.area_name || "",
             cover: info.cover || "",
             live_status: Number(info.live_status || 0),
-          });
+          };
+          resultMap.set(rid, item);
+          const queryKey = Number(key);
+          if (queryKey && queryKey !== rid) {
+            resultMap.set(queryKey, item);
+          }
+          const shortId = Number(info.short_id || 0);
+          if (shortId && shortId !== rid) {
+            resultMap.set(shortId, item);
+          }
         }
       } catch (_) {}
     }
@@ -3461,14 +3470,14 @@
     }
 
     const saved = state.savedRooms.find((r) => Number(r.room_id) === rid);
-    if (
-      !isTest &&
-      saved &&
-      saved.autoWatch &&
-      !state.watchingIds.includes(rid)
-    ) {
+    const watchingSet = new Set((state.watchingIds || []).map(Number));
+    if (!isTest && saved && saved.autoWatch && !watchingSet.has(rid)) {
       addWatchingRoom(rid);
-      showToast(`已自动将 ${alertObj.uname} 加入导播画面`);
+      const updatedSet = new Set((state.watchingIds || []).map(Number));
+      if (updatedSet.has(rid)) {
+        autoWatchedInSession.add(rid);
+        showToast(`已自动将 ${alertObj.uname} 加入导播画面`);
+      }
     }
 
     if (state.activeTab === "rooms") renderSidebarContent();
@@ -3539,13 +3548,26 @@
     }
   }
 
+  const autoWatchedInSession = new Set();
+
   async function checkLiveStatusChanges(isBaseline = false) {
     const watchingIds = (state.watchingIds || []).map(Number).filter(Boolean);
     const hasWatching = watchingIds.length > 0;
+    const hasAutoWatch = (state.savedRooms || []).some((r) =>
+      Boolean(r.autoWatch),
+    );
 
-    if (!state.notifyEnabled && !isBaseline && !hasWatching) return;
-    if (document.hidden && !state.notifyDesktop && !isBaseline && !hasWatching)
+    if (!state.notifyEnabled && !isBaseline && !hasWatching && !hasAutoWatch)
       return;
+    if (
+      document.hidden &&
+      !state.notifyDesktop &&
+      !isBaseline &&
+      !hasWatching &&
+      !hasAutoWatch
+    ) {
+      return;
+    }
 
     const savedIds = state.savedRooms.map((r) => Number(r.room_id));
     const queryIds = [...new Set([...savedIds, ...watchingIds])];
@@ -3562,11 +3584,16 @@
       const fresh = statusMap.get(rid);
       if (!fresh) continue;
 
-      const prevStatus = lastLiveStatusMap.get(rid);
-      const currStatus = fresh.live_status;
+      const realRid = Number(fresh.room_id || rid);
+      const prevStatus = lastLiveStatusMap.has(rid)
+        ? Number(lastLiveStatusMap.get(rid))
+        : saved.live_status !== undefined
+          ? Number(saved.live_status)
+          : undefined;
+      const currStatus = Number(fresh.live_status);
 
       if (
-        saved.live_status !== currStatus ||
+        Number(saved.live_status) !== currStatus ||
         (fresh.title && saved.title !== fresh.title)
       ) {
         saved.live_status = currStatus;
@@ -3577,15 +3604,43 @@
       }
 
       lastLiveStatusMap.set(rid, currStatus);
+      if (realRid !== rid) lastLiveStatusMap.set(realRid, currStatus);
 
-      if (
+      if (currStatus !== 1) {
+        autoWatchedInSession.delete(rid);
+        autoWatchedInSession.delete(realRid);
+        continue;
+      }
+
+      const justWentLive =
         !isBaseline &&
         liveBaselineReady &&
-        state.notifyEnabled &&
-        saved.notify
+        prevStatus !== undefined &&
+        prevStatus !== 1;
+      const shouldNotify = Boolean(state.notifyEnabled && saved.notify);
+      const shouldAutoWatch = Boolean(saved.autoWatch);
+
+      const watchingSet = new Set((state.watchingIds || []).map(Number));
+      if (watchingSet.has(rid) || watchingSet.has(realRid)) {
+        autoWatchedInSession.add(rid);
+        autoWatchedInSession.add(realRid);
+      }
+
+      if (justWentLive && shouldNotify) {
+        triggerLiveStartAlert(saved);
+      } else if (
+        shouldAutoWatch &&
+        !watchingSet.has(rid) &&
+        !watchingSet.has(realRid) &&
+        !autoWatchedInSession.has(rid) &&
+        !autoWatchedInSession.has(realRid)
       ) {
-        if (prevStatus !== undefined && prevStatus !== 1 && currStatus === 1) {
-          triggerLiveStartAlert(saved);
+        addWatchingRoom(rid);
+        const updatedSet = new Set((state.watchingIds || []).map(Number));
+        if (updatedSet.has(rid) || updatedSet.has(realRid)) {
+          autoWatchedInSession.add(rid);
+          autoWatchedInSession.add(realRid);
+          showToast(`已自动将 ${saved.uname || `主播 ${rid}`} 加入导播画面`);
         }
       }
     }
@@ -3613,6 +3668,7 @@
         for (const [rid, st] of lastLiveStatusMap.entries()) {
           if (st === 1 && !liveSet.has(rid) && !statusMap.has(rid)) {
             lastLiveStatusMap.set(rid, 0);
+            autoWatchedInSession.delete(rid);
           }
         }
       } catch (_) {}
@@ -3626,6 +3682,7 @@
           const wasLive = prevStatusSnapshot.get(wid) === 1;
           if (autoClose || wasLive) {
             savedDirty = true;
+            autoWatchedInSession.delete(wid);
             handleWatchedRoomOffline(wid, fresh);
           }
         }
@@ -3639,7 +3696,7 @@
       }
     }
 
-    if (isBaseline) {
+    if (isBaseline && (queryIds.length === 0 || statusMap.size > 0)) {
       liveBaselineReady = true;
     }
   }
