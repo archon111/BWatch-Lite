@@ -473,6 +473,8 @@
     dmScope: "current",
     dmType: "normal",
     focusedRoomId: null,
+    dmAggregateIds: null,
+    dmSendRoomId: null,
     notifyEnabled: true,
     notifyDesktop: true,
     notifySound: true,
@@ -502,6 +504,8 @@
     state.audioPrefs = {};
   if (!state.streamPrefs || typeof state.streamPrefs !== "object")
     state.streamPrefs = {};
+  if (state.dmAggregateIds !== null && !Array.isArray(state.dmAggregateIds))
+    state.dmAggregateIds = null;
   if (state.mainRoomId === null && getActivePreset().mode === "focus") {
     state.layoutPreset = "auto";
     state.layoutSubTab = "equal";
@@ -4469,6 +4473,9 @@
     wrapper.addEventListener("click", () => {
       const changed = Number(state.focusedRoomId) !== rid;
       state.focusedRoomId = rid;
+      if (state.dmScope === "current") {
+        state.dmSendRoomId = rid;
+      }
       saveState();
       if (state.activeTab === "danmaku") {
         if (changed && state.dmScope === "current") {
@@ -5060,15 +5067,12 @@
       saveState();
     } else if (effectiveMainSlot !== null && visibleItems.length > 1) {
       const curPreset = getActivePreset();
-      const expectedSlots = Math.min(visibleItems.length, 9);
-      if (curPreset.mode !== "focus" || curPreset.slots !== expectedSlots) {
-        const nextFocusId = pickSmartFocusPresetId(visibleItems.length);
-        if (state.layoutPreset !== nextFocusId) {
-          state.layoutPreset = nextFocusId;
-          state.lastFocusPreset = nextFocusId;
-          state.layoutSubTab = "focus";
-          saveState();
-        }
+      const nextFocusId = pickSmartFocusPresetId(visibleItems.length);
+      if (curPreset.mode !== "focus" || state.layoutPreset !== nextFocusId) {
+        state.layoutPreset = nextFocusId;
+        state.lastFocusPreset = nextFocusId;
+        state.layoutSubTab = "focus";
+        saveState();
       }
     }
     const preset = getActivePreset();
@@ -5239,6 +5243,10 @@
       state.watchingIds.push(rid);
     }
     if (!state.focusedRoomId) state.focusedRoomId = rid;
+    if (!state.dmSendRoomId) state.dmSendRoomId = rid;
+    if (Array.isArray(state.dmAggregateIds) && !state.dmAggregateIds.includes(rid)) {
+      state.dmAggregateIds.push(rid);
+    }
     getRoomDisplayName(rid);
     saveState();
     syncGridSlots();
@@ -5248,6 +5256,12 @@
   function removeWatchingRoom(roomId) {
     const rid = Number(roomId);
     state.watchingIds = state.watchingIds.filter((id) => Number(id) !== rid);
+    if (Array.isArray(state.dmAggregateIds)) {
+      state.dmAggregateIds = state.dmAggregateIds.filter((id) => Number(id) !== rid);
+    }
+    if (Number(state.dmSendRoomId) === rid) {
+      state.dmSendRoomId = state.watchingIds[0] || null;
+    }
     if (Number(state.mainRoomId) === rid) {
       state.mainRoomId = null;
       state.layoutPreset = "auto";
@@ -5293,6 +5307,28 @@
     `;
   }
 
+  function getDmAggregateRoomSet() {
+    const watching = (state.watchingIds || []).map(Number).filter(Boolean);
+    if (!Array.isArray(state.dmAggregateIds)) {
+      return new Set(watching);
+    }
+    return new Set(
+      state.dmAggregateIds.map(Number).filter((id) => watching.includes(id)),
+    );
+  }
+
+  function getDmSendRoomId() {
+    const watching = (state.watchingIds || []).map(Number).filter(Boolean);
+    if (watching.length === 0) return 0;
+    const sendId = Number(state.dmSendRoomId);
+    if (sendId && watching.includes(sendId)) return sendId;
+    const focused = Number(state.focusedRoomId);
+    if (focused && watching.includes(focused)) return focused;
+    const main = Number(state.mainRoomId);
+    if (main && watching.includes(main)) return main;
+    return watching[0];
+  }
+
   function enqueueDanmuRender(item) {
     if (state.activeTab !== "danmaku") return;
     pendingDmBatch.push(item);
@@ -5310,18 +5346,18 @@
       const fallbackMain =
         Number(state.mainRoomId) || state.watchingIds[0] || 0;
       const targetRid = Number(state.focusedRoomId || fallbackMain);
+      const aggSet = state.dmScope === "all" ? getDmAggregateRoomSet() : null;
       const isNearBottom =
         listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight < 64;
 
       const fragHtml = [];
       for (const dm of pendingDmBatch) {
         if (state.dmType === "sc" && dm.type !== "sc") continue;
-        if (
-          state.dmScope === "current" &&
-          targetRid &&
-          Number(dm.roomId) !== targetRid
-        )
+        if (state.dmScope === "current") {
+          if (targetRid && Number(dm.roomId) !== targetRid) continue;
+        } else if (aggSet && !aggSet.has(Number(dm.roomId))) {
           continue;
+        }
         fragHtml.push(renderDanmuItemHtml(dm));
       }
       pendingDmBatch = [];
@@ -5340,16 +5376,39 @@
 
   function renderDanmakuHeaderOnly() {
     const sel = document.getElementById("bw-dm-room-select");
-    if (!sel) return;
-    const fallbackMain = Number(state.mainRoomId) || state.watchingIds[0] || 0;
-    const targetRid = Number(state.focusedRoomId || fallbackMain);
-    sel.innerHTML =
-      state.watchingIds
-        .map((id) => {
-          const label = `${getRoomDisplayName(id)} (${id})`;
-          return `<option value="${id}" ${Number(id) === targetRid ? "selected" : ""}>${escapeHtml(label)}</option>`;
-        })
-        .join("") || `<option value="">未选择直播间</option>`;
+    if (sel) {
+      const fallbackMain = Number(state.mainRoomId) || state.watchingIds[0] || 0;
+      const targetRid = Number(state.focusedRoomId || fallbackMain);
+      sel.innerHTML =
+        state.watchingIds
+          .map((id) => {
+            const label = `${getRoomDisplayName(id)} (${id})`;
+            return `<option value="${id}" ${Number(id) === targetRid ? "selected" : ""}>${escapeHtml(label)}</option>`;
+          })
+          .join("") || `<option value="">未选择直播间</option>`;
+    }
+
+    const aggBtn = document.getElementById("bw-dm-agg-btn");
+    if (aggBtn) {
+      const watchingCount = state.watchingIds.length;
+      const selectedCount = getDmAggregateRoomSet().size;
+      aggBtn.textContent =
+        watchingCount === 0
+          ? "暂无直播间 ▾"
+          : `聚合 (${selectedCount}/${watchingCount}) ▾`;
+    }
+
+    const sendSel = document.getElementById("bw-dm-send-room-select");
+    if (sendSel) {
+      const sendTargetRid = getDmSendRoomId();
+      sendSel.innerHTML =
+        state.watchingIds
+          .map((id) => {
+            const label = `${getRoomDisplayName(id)} (${id})`;
+            return `<option value="${id}" ${Number(id) === sendTargetRid ? "selected" : ""}>${escapeHtml(label)}</option>`;
+          })
+          .join("") || `<option value="">未选择直播间</option>`;
+    }
   }
 
   function closeComposerPopup() {
@@ -5386,8 +5445,7 @@
     const pop = document.getElementById("bw-composer-popup");
     if (!pop || activePopupType !== "emoticon") return;
 
-    const fallbackMain = Number(state.mainRoomId) || state.watchingIds[0] || 0;
-    const targetRid = Number(state.focusedRoomId || fallbackMain);
+    const targetRid = getDmSendRoomId();
     pop.innerHTML = `<div class="bw-pop-loading">正在加载房间表情包…</div>`;
 
     let pkgs = [];
@@ -6190,7 +6248,7 @@
           const vodIsMain = effectiveMain === VOD_SLOT_ID;
           const vodAo = Boolean(state.vodAudioOnly);
           return `
-              <div class="bw-room-card watching">
+              <div class="bw-room-card watching bw-qk-card">
                 <div class="bw-room-info">
                   <div class="bw-room-name"><span class="bw-badge-vod">主站视频</span> ${escapeHtml(state.activeVod.title)}</div>
                   <div class="bw-room-title">${escapeHtml(state.activeVod.author || "")}${state.activeVod.bvid ? ` · ${escapeHtml(state.activeVod.bvid)}` : ""}</div>
@@ -6246,7 +6304,7 @@
                 : `<option value="0">默认线路</option>`;
 
               return `
-              <div class="bw-room-card watching">
+              <div class="bw-room-card watching bw-qk-card">
                 <div class="bw-room-info">
                   <div class="bw-room-name">${escapeHtml(name)} (${rid})</div>
                   <div class="bw-row-gap sm" style="margin-top:6px;">
@@ -6602,6 +6660,9 @@
   function renderDanmakuTab(container) {
     const fallbackMain = Number(state.mainRoomId) || state.watchingIds[0] || 0;
     const targetRid = Number(state.focusedRoomId || fallbackMain);
+    const sendTargetRid = getDmSendRoomId();
+    const aggSet = getDmAggregateRoomSet();
+
     const roomOpts =
       state.watchingIds
         .map((id) => {
@@ -6610,15 +6671,57 @@
         })
         .join("") || `<option value="">未选择直播间</option>`;
 
+    const sendRoomOpts =
+      state.watchingIds
+        .map((id) => {
+          const label = `${getRoomDisplayName(id)} (${id})`;
+          return `<option value="${id}" ${Number(id) === sendTargetRid ? "selected" : ""}>${escapeHtml(label)}</option>`;
+        })
+        .join("") || `<option value="">未选择直播间</option>`;
+
+    const aggItemsHtml =
+      state.watchingIds.length === 0
+        ? `<div class="bw-pop-loading" style="padding:12px 8px;">暂无正在观看的直播间</div>`
+        : state.watchingIds
+          .map((id) => {
+            const rid = Number(id);
+            const checked = aggSet.has(rid) ? "checked" : "";
+            const label = `${getRoomDisplayName(rid)} (${rid})`;
+            return `
+                <label class="bw-dm-agg-item">
+                  <input type="checkbox" value="${rid}" ${checked} />
+                  <span title="${escapeHtml(label)}">${escapeHtml(label)}</span>
+                </label>
+              `;
+          })
+          .join("");
+
+    const topSelectorHtml =
+      state.dmScope === "all"
+        ? `
+          <div class="bw-dm-agg-wrap" id="bw-dm-agg-wrap">
+            <button type="button" id="bw-dm-agg-btn" class="bw-select sm bw-dm-agg-btn">
+              ${state.watchingIds.length === 0 ? "暂无直播间 ▾" : `聚合 (${aggSet.size}/${state.watchingIds.length}) ▾`}
+            </button>
+            <div id="bw-dm-agg-menu" class="bw-dm-agg-menu" style="display:none;">
+              <div class="bw-dm-agg-actions">
+                <button type="button" class="bw-mini-btn" id="bw-dm-agg-all">全选</button>
+                <button type="button" class="bw-mini-btn" id="bw-dm-agg-none">清空</button>
+              </div>
+              <div class="bw-dm-agg-list">${aggItemsHtml}</div>
+            </div>
+          </div>
+        `
+        : `<select id="bw-dm-room-select" class="bw-select sm">${roomOpts}</select>`;
+
     const filteredDms = danmakuHistory
       .filter((dm) => {
         if (state.dmType === "sc" && dm.type !== "sc") return false;
-        if (
-          state.dmScope === "current" &&
-          targetRid &&
-          Number(dm.roomId) !== targetRid
-        )
+        if (state.dmScope === "current") {
+          if (targetRid && Number(dm.roomId) !== targetRid) return false;
+        } else if (!aggSet.has(Number(dm.roomId))) {
           return false;
+        }
         return true;
       })
       .slice(-120);
@@ -6628,10 +6731,10 @@
     container.innerHTML = `
       <div class="bw-dm-stream-pane">
         <div class="bw-dm-top">
-          <select id="bw-dm-room-select" class="bw-select sm">${roomOpts}</select>
+          ${topSelectorHtml}
           <div class="bw-dm-pills">
             <button class="bw-mini-btn ${state.dmScope === "current" ? "active" : ""}" data-dm-scope="current">当前房</button>
-            <button class="bw-mini-btn ${state.dmScope === "all" ? "active" : ""}" data-dm-scope="all">全聚合</button>
+            <button class="bw-mini-btn ${state.dmScope === "all" ? "active" : ""}" data-dm-scope="all">聚合</button>
             <button class="bw-mini-btn ${state.dmType === "sc" ? "active" : ""}" id="bw-dm-sc-toggle">仅SC</button>
           </div>
         </div>
@@ -6643,9 +6746,10 @@
         <div class="bw-composer-tools">
           <button type="button" class="bw-tool-btn" id="bw-btn-medal">🏅 粉丝牌</button>
           <button type="button" class="bw-tool-btn" id="bw-btn-emo">😊 表情</button>
+          <select id="bw-dm-send-room-select" class="bw-select sm bw-dm-send-select" title="选择发送弹幕的目标直播间">${sendRoomOpts}</select>
         </div>
         <div class="bw-composer-input-row">
-          <input type="text" id="bw-dm-input" class="bw-input" maxlength="40" placeholder="发送弹幕到当前房间（回车）…" />
+          <input type="text" id="bw-dm-input" class="bw-input" maxlength="40" placeholder="输入弹幕内容（回车发送）…" />
           <button type="button" id="bw-dm-send" class="bw-primary-btn">发送</button>
         </div>
       </div>
@@ -6658,13 +6762,87 @@
     popupEl.addEventListener("click", (e) => e.stopPropagation());
     popupEl.addEventListener("pointerdown", (e) => e.stopPropagation());
 
-    container
-      .querySelector("#bw-dm-room-select")
-      .addEventListener("change", (e) => {
-        state.focusedRoomId = Number(e.target.value);
+    const roomSel = container.querySelector("#bw-dm-room-select");
+    if (roomSel) {
+      roomSel.addEventListener("change", (e) => {
+        const nextRid = Number(e.target.value);
+        state.focusedRoomId = nextRid;
+        state.dmSendRoomId = nextRid;
         saveState();
         renderDanmakuTab(container);
       });
+    }
+
+    const aggWrap = container.querySelector("#bw-dm-agg-wrap");
+    const aggBtn = container.querySelector("#bw-dm-agg-btn");
+    const aggMenu = container.querySelector("#bw-dm-agg-menu");
+    if (aggWrap && aggBtn && aggMenu) {
+      const refreshAggregatedListOnly = () => {
+        const nextSet = getDmAggregateRoomSet();
+        aggBtn.textContent =
+          state.watchingIds.length === 0
+            ? "暂无直播间 ▾"
+            : `聚合 (${nextSet.size}/${state.watchingIds.length}) ▾`;
+        if (listEl) {
+          const nextHtml = danmakuHistory
+            .filter((dm) => {
+              if (state.dmType === "sc" && dm.type !== "sc") return false;
+              return nextSet.has(Number(dm.roomId));
+            })
+            .slice(-120)
+            .map(renderDanmuItemHtml)
+            .join("");
+          listEl.innerHTML = nextHtml;
+          listEl.scrollTop = listEl.scrollHeight;
+        }
+      };
+
+      aggWrap.addEventListener("click", (e) => e.stopPropagation());
+      aggBtn.addEventListener("click", () => {
+        const isOpen = aggMenu.style.display !== "none";
+        aggMenu.style.display = isOpen ? "none" : "flex";
+      });
+
+      aggMenu.querySelector("#bw-dm-agg-all")?.addEventListener("click", () => {
+        state.dmAggregateIds = state.watchingIds.map(Number).filter(Boolean);
+        saveState();
+        aggMenu
+          .querySelectorAll('input[type="checkbox"]')
+          .forEach((cb) => (cb.checked = true));
+        refreshAggregatedListOnly();
+      });
+
+      aggMenu.querySelector("#bw-dm-agg-none")?.addEventListener("click", () => {
+        state.dmAggregateIds = [];
+        saveState();
+        aggMenu
+          .querySelectorAll('input[type="checkbox"]')
+          .forEach((cb) => (cb.checked = false));
+        refreshAggregatedListOnly();
+      });
+
+      aggMenu.querySelectorAll('input[type="checkbox"]').forEach((cb) => {
+        cb.addEventListener("change", () => {
+          const checkedIds = [
+            ...aggMenu.querySelectorAll('input[type="checkbox"]:checked'),
+          ].map((el) => Number(el.value));
+          state.dmAggregateIds = checkedIds;
+          saveState();
+          refreshAggregatedListOnly();
+        });
+      });
+    }
+
+    const sendRoomSel = container.querySelector("#bw-dm-send-room-select");
+    if (sendRoomSel) {
+      sendRoomSel.addEventListener("change", (e) => {
+        state.dmSendRoomId = Number(e.target.value);
+        saveState();
+        if (activePopupType === "emoticon") {
+          renderEmoticonPopupContent();
+        }
+      });
+    }
 
     container.querySelectorAll("[data-dm-scope]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -6696,7 +6874,8 @@
     const sendBtn = container.querySelector("#bw-dm-send");
     const doSend = async () => {
       const rid = Number(
-        container.querySelector("#bw-dm-room-select")?.value || targetRid,
+        container.querySelector("#bw-dm-send-room-select")?.value ||
+        getDmSendRoomId(),
       );
       const txt = inputEl.value.trim();
       if (!rid) return showToast("请先选择目标直播间", true);
@@ -7311,10 +7490,12 @@
         min-width: 0;
       }
       [data-qk-qn] {
-        max-width: 72px;
+        flex: 0 0 auto;
+        max-width: 96px;
       }
       [data-qk-line] {
-        max-width: 104px;
+        flex: 1;
+        max-width: none;
       }
       .bw-primary-btn {
         background: #4f46e5; border: 1px solid #6366f1; color: #fff;
@@ -7341,6 +7522,21 @@
         background: #181e2c; border: 1px solid #262f45; border-radius: 8px; padding: 8px;
       }
       .bw-room-card.watching { border-color: #2563eb; background: #172036; }
+      .bw-room-card.bw-qk-card {
+        flex-direction: column; align-items: stretch; gap: 6px;
+      }
+      .bw-qk-card .bw-room-ops {
+        width: 100%; justify-content: flex-end; gap: 4px;
+        padding-top: 6px; border-top: 1px solid rgba(59, 130, 246, 0.22);
+      }
+      .bw-qk-card .bw-room-ops .bw-mini-btn:nth-child(1),
+      .bw-qk-card .bw-room-ops .bw-mini-btn:nth-child(2) {
+        flex: 1; text-align: center;
+      }
+      .bw-qk-card .bw-room-ops .bw-mini-btn:nth-child(3),
+      .bw-qk-card .bw-room-ops .bw-mini-btn:nth-child(4) {
+        padding: 4px 9px;
+      }
       .bw-avatar { width: 36px; height: 36px; border-radius: 50%; object-fit: cover; flex-shrink: 0; background: #0f172a; }
       .bw-vod-thumb { width: 68px; height: 42px; border-radius: 5px; object-fit: cover; flex-shrink: 0; background: #0f172a; }
       .bw-room-info { flex: 1; min-width: 0; }
@@ -7387,9 +7583,36 @@
       .bw-badge-vod  { background: #0284c7; color: #fff; font-size: 9px; padding: 1px 5px; border-radius: 3px; flex-shrink: 0; }
 
       .bw-dm-stream-pane { flex: 1; min-height: 0; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
-      .bw-dm-top { display: flex; gap: 6px; align-items: center; flex-shrink: 0; }
-      .bw-dm-top .bw-select { flex: 1; min-width: 0; }
-      .bw-dm-pills { display: flex; gap: 4px; flex-shrink: 0; }
+       .bw-dm-top { display: flex; gap: 6px; align-items: center; flex-shrink: 0; }
+       .bw-dm-top .bw-select { flex: 1; min-width: 0; }
+      .bw-dm-agg-wrap { position: relative; flex: 1; min-width: 0; }
+      .bw-dm-agg-btn {
+        width: 100%; text-align: left; cursor: pointer;
+        white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+      }
+      .bw-dm-agg-menu {
+        position: absolute; top: calc(100% + 4px); left: 0; right: 0; min-width: 190px;
+        background: #151a26; border: 1px solid #2e3852; border-radius: 8px;
+        box-shadow: 0 10px 24px rgba(0, 0, 0, 0.55); z-index: 65;
+        flex-direction: column; overflow: hidden;
+      }
+      .bw-dm-agg-actions {
+        display: flex; gap: 6px; padding: 6px 8px;
+        background: #10141e; border-bottom: 1px solid #232a3b;
+      }
+      .bw-dm-agg-actions .bw-mini-btn { flex: 1; text-align: center; }
+      .bw-dm-agg-list {
+        max-height: 190px; overflow-y: auto; padding: 6px;
+        display: flex; flex-direction: column; gap: 4px;
+      }
+      .bw-dm-agg-item {
+        display: flex; align-items: center; gap: 6px; padding: 5px 6px;
+        border-radius: 5px; background: #1b2232; font-size: 12px; color: #e5e7eb; cursor: pointer;
+      }
+      .bw-dm-agg-item:hover { background: #232c42; }
+      .bw-dm-agg-item span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .bw-dm-agg-item input[type="checkbox"] { accent-color: #3b82f6; flex-shrink: 0; }
+       .bw-dm-pills { display: flex; gap: 4px; flex-shrink: 0; }
       .bw-dm-list {
         flex: 1; min-height: 0; overflow-y: auto;
         background: #0f131c; border: 1px solid #232a3b; border-radius: 8px;
@@ -7413,6 +7636,7 @@
         padding-top: 6px; border-top: 1px solid #232a3b; flex-shrink: 0;
       }
       .bw-composer-tools { display: flex; gap: 6px; align-items: center; }
+      .bw-dm-send-select { flex: 1; min-width: 0; height: 26px; padding: 2px 6px !important; font-size: 11px !important; }
       .bw-tool-btn {
         background: #181e2c; border: 1px solid #2a3349; color: #e5e7eb;
         border-radius: 6px; padding: 4px 10px; font-size: 12px; cursor: pointer;
@@ -7548,24 +7772,25 @@
         background: rgba(9, 13, 22, 0.85); pointer-events: auto; z-index: 4; padding: 12px;
       }
       .bw-tip-box {
-        background: #182032; border: 1px solid #2e3b59; border-radius: 8px;
-        padding: 10px 14px; color: #e2e8f0; font-size: 12px; text-align: center;
-      }
+         background: #182032; border: 1px solid #2e3b59; border-radius: 8px;
+         padding: 10px 14px; color: #e2e8f0; font-size: 12px; text-align: center;
+       }
 
-      .bw-tile-hud {
-        position: absolute; inset: 0; pointer-events: none; opacity: 0; transition: opacity 0.16s;
-        display: flex; flex-direction: column; justify-content: space-between;
-        background: linear-gradient(180deg, rgba(0, 0, 0, 0.72) 0%, transparent 24%, transparent 76%, rgba(0, 0, 0, 0.78) 100%);
+       .bw-tile-hud {
+         position: absolute; inset: 0; pointer-events: none; opacity: 0; transition: opacity 0.16s;
+         display: flex; flex-direction: column; justify-content: space-between;
+        background: linear-gradient(180deg, rgba(0, 0, 0, 0.78) 0%, transparent 32%, transparent 76%, rgba(0, 0, 0, 0.78) 100%);
         padding: 8px; z-index: 8;
       }
       .bw-tile:hover .bw-tile-hud { opacity: 1; }
-      .bw-tile-top { display: flex; justify-content: space-between; align-items: center; gap: 6px; pointer-events: auto; }
-      .bw-tile-meta { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1; }
+      .bw-tile-top { display: flex; flex-direction: column; align-items: stretch; gap: 5px; pointer-events: auto; }
+      .bw-tile-meta { display: flex; align-items: center; gap: 6px; min-width: 0; width: 100%; }
       .bw-tile-title { font-weight: 600; color: #fff; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
       .bw-tile-up { font-size: 11px; color: #cbd5e1; white-space: nowrap; flex-shrink: 0; }
-      .bw-tile-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; flex-wrap: wrap; justify-content: flex-end; }
+      .bw-tile-actions { display: flex; align-items: center; gap: 4px; width: 100%; flex-wrap: wrap; justify-content: flex-start; }
 
-      .bw-vod-bottom {
+       .bw-vod-bottom {
+         display: flex; align-items: center; gap: 8px; pointer-events: auto;
         display: flex; align-items: center; gap: 8px; pointer-events: auto;
         padding: 2px 4px;
       }
@@ -7594,14 +7819,14 @@
       }
       .bw-vod-time { font-size: 11px; color: #e2e8f0; font-variant-numeric: tabular-nums; white-space: nowrap; }
 
-      .bw-hud-btn, .bw-hud-select {
-        background: rgba(15, 23, 42, 0.86); border: 1px solid rgba(148, 163, 184, 0.35);
-        color: #f8fafc; border-radius: 5px; padding: 3px 7px; font-size: 11px; cursor: pointer;
-        text-decoration: none;
-      }
-      .bw-hud-btn:hover, .bw-hud-select:hover { border-color: #60a5fa; background: #1e293b; }
-      .bw-hud-btn.active { background: #d97706; border-color: #fbbf24; color: #fff; font-weight: 600; }
-      .bw-hud-btn.danger:hover { background: #dc2626; border-color: #f87171; }
+       .bw-hud-btn, .bw-hud-select {
+         background: rgba(15, 23, 42, 0.86); border: 1px solid rgba(148, 163, 184, 0.35);
+         color: #f8fafc; border-radius: 5px; padding: 3px 7px; font-size: 11px; cursor: pointer;
+        text-decoration: none; white-space: nowrap;
+       }
+       .bw-hud-btn:hover, .bw-hud-select:hover { border-color: #60a5fa; background: #1e293b; }
+       .bw-hud-btn.active { background: #d97706; border-color: #fbbf24; color: #fff; font-weight: 600; }
+       .bw-hud-btn.danger:hover { background: #dc2626; border-color: #f87171; }
 
       .bw-audio-pool {
         position: fixed; width: 1px; height: 1px; overflow: hidden; opacity: 0; pointer-events: none; left: -9999px;
@@ -7835,6 +8060,10 @@
     document.addEventListener("click", (e) => {
       if (activePopupType && !e.target.closest(".bw-dm-composer-pane")) {
         closeComposerPopup();
+      }
+      const aggMenu = document.getElementById("bw-dm-agg-menu");
+      if (aggMenu && !e.target.closest("#bw-dm-agg-wrap")) {
+        aggMenu.style.display = "none";
       }
       unlockAllMedia();
     });
