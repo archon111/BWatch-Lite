@@ -5299,9 +5299,10 @@
       state.dmScope === "all"
         ? `<span class="bw-dm-room-tag">[${escapeHtml(item.roomLabel)}]</span>`
         : "";
+    const selfCls = isSelfDanmakuItem(item) ? " is-self" : "";
 
     return `
-      <div class="bw-dm-row">
+      <div class="bw-dm-row${selfCls}">
         ${roomTag}${medalHtml}<span class="bw-dm-user">${escapeHtml(item.uname)}:</span>${stickerHtml}
       </div>
     `;
@@ -5327,6 +5328,39 @@
     const main = Number(state.mainRoomId);
     if (main && watching.includes(main)) return main;
     return watching[0];
+  }
+
+  const recentSelfDanmaku = [];
+
+  function getCurrentUserUid() {
+    const m = document.cookie.match(/(?:^|;\s*)DedeUserID=(\d+)/);
+    return m ? Number(m[1]) : 0;
+  }
+
+  function recordSelfDanmaku(roomId, text) {
+    const now = Date.now();
+    while (recentSelfDanmaku.length > 0 && now - recentSelfDanmaku[0].ts > 15000) {
+      recentSelfDanmaku.shift();
+    }
+    recentSelfDanmaku.push({
+      roomId: Number(roomId),
+      text: String(text || "").trim(),
+      ts: now,
+    });
+  }
+
+  function isSelfDanmakuItem(item) {
+    if (!item) return false;
+    if (item.isSelf) return true;
+    const myUid = getCurrentUserUid();
+    if (myUid && Number(item.uid) === myUid) return true;
+    const now = Date.now();
+    const rid = Number(item.roomId);
+    const txt = String(item.text || item.msg || "").trim();
+    if (!txt) return false;
+    return recentSelfDanmaku.some(
+      (x) => x.roomId === rid && x.text === txt && now - x.ts <= 15000,
+    );
   }
 
   function enqueueDanmuRender(item) {
@@ -5564,7 +5598,9 @@
           await sendLiveDanmaku(targetRid, payload, {
             dmType: isRoomEmoticon ? 1 : 0,
           });
-          showToast(`已发送表情：${item.emoji}`);
+          recordSelfDanmaku(targetRid, item.emoji);
+          const roomLabel = `${getRoomDisplayName(targetRid)} (${targetRid})`;
+          showToast(`已发送表情【${item.emoji}】到【${roomLabel}】`);
         } catch (err) {
           showToast(err.message || "表情发送失败", true);
         }
@@ -6883,6 +6919,7 @@
       sendBtn.disabled = true;
       try {
         await sendLiveDanmaku(rid, txt);
+        recordSelfDanmaku(rid, txt);
         inputEl.value = "";
         const dmListEl = document.getElementById("bw-dm-list");
         if (dmListEl) {
@@ -6890,7 +6927,8 @@
             dmListEl.scrollTop = dmListEl.scrollHeight;
           });
         }
-        showToast("弹幕已发送");
+        const roomLabel = `${getRoomDisplayName(rid)} (${rid})`;
+        showToast(`已发送弹幕到【${roomLabel}】`);
       } catch (err) {
         showToast(err.message || "发送失败", true);
       } finally {
@@ -7619,6 +7657,14 @@
         padding: 8px; display: flex; flex-direction: column; gap: 5px;
       }
       .bw-dm-row { font-size: 12px; line-height: 1.45; word-break: break-all; }
+      .bw-dm-row.is-self {
+        padding: 4px 7px;
+        border: 1px solid #3b82f6;
+        border-left: 3px solid #60a5fa;
+        border-radius: 6px;
+        background: rgba(37, 99, 235, 0.16);
+        box-shadow: 0 0 0 1px rgba(96, 165, 250, 0.12) inset;
+      }
       .bw-dm-room-tag { color: #60a5fa; font-size: 11px; margin-right: 4px; }
       .bw-dm-medal {
         display: inline-block; background: #1e3a8a; border: 1px solid #3b82f6;
