@@ -1914,7 +1914,8 @@
 
     const rowsHtml = list
       .map((item) => {
-        const isMultiPart = item.totalPages > 1 || item.page > 1 || Boolean(item.partTitle);
+        const isMultiPart =
+          item.totalPages > 1 || item.page > 1 || Boolean(item.partTitle);
         const epTag = isMultiPart
           ? `P${item.page}${item.partTitle ? ` · ${escapeHtml(item.partTitle)}` : ""}`
           : "";
@@ -1924,27 +1925,30 @@
             : "刚刚开始";
 
         return `
-          <div class="bw-vod-hist-item" data-series="${escapeHtml(item.seriesKey)}" style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:9px 10px;border-radius:8px;background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.08);margin-bottom:7px;">
-            <div style="min-width:0;flex:1;">
-              <div title="${escapeHtml(item.title)}" style="font-size:12.5px;font-weight:600;color:#e6eaf2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
+          <div class="bw-vod-hist-item" data-series="${escapeHtml(item.seriesKey)}">
+            <div class="bw-vod-hist-info">
+              <div class="bw-vod-hist-title" title="${escapeHtml(item.title)}">
                 ${escapeHtml(item.title)}
               </div>
               ${epTag
-            ? `<div title="${epTag}" style="font-size:11px;color:#9aa7bd;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${epTag}</div>`
+            ? `<div class="bw-vod-hist-ep" title="${epTag}">${epTag}</div>`
             : ""
           }
-              <div style="display:flex;align-items:center;gap:8px;margin-top:4px;font-size:11px;color:#7f8ea3;">
-                <span style="color:#7aa2f7;">⏱ ${timeTag}</span>
-                ${item.author ? `<span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:110px;">${escapeHtml(item.author)}</span>` : ""}
+              <div class="bw-vod-hist-meta">
+                <span class="bw-vod-hist-time">⏱ ${timeTag}</span>
+                ${item.author
+            ? `<span class="bw-vod-hist-author" title="${escapeHtml(item.author)}">${escapeHtml(item.author)}</span>`
+            : ""
+          }
               </div>
             </div>
-            <div style="display:flex;align-items:center;gap:5px;flex-shrink:0;">
-              <button type="button" class="bw-vod-hist-play" data-series="${escapeHtml(item.seriesKey)}" style="padding:5px 9px;border-radius:6px;border:none;background:#4f6ef7;color:#fff;font-size:11.5px;font-weight:600;cursor:pointer;">继续播放</button>
+            <div class="bw-vod-hist-ops">
+              <button type="button" class="bw-mini-btn active bw-vod-hist-play" data-series="${escapeHtml(item.seriesKey)}">继续播放</button>
               ${item.bvid || item.aid
-            ? `<button type="button" class="bw-vod-hist-parts" data-series="${escapeHtml(item.seriesKey)}" title="展开视频/合集分P列表" style="padding:5px 7px;border-radius:6px;border:1px solid rgba(255,255,255,0.14);background:rgba(255,255,255,0.05);color:#cbd5e1;font-size:11px;cursor:pointer;">选集</button>`
+            ? `<button type="button" class="bw-mini-btn bw-vod-hist-parts" data-series="${escapeHtml(item.seriesKey)}" title="展开视频/合集分P列表">选集</button>`
             : ""
           }
-              <button type="button" class="bw-vod-hist-del" data-series="${escapeHtml(item.seriesKey)}" title="移除记录" style="padding:4px 6px;border-radius:6px;border:none;background:transparent;color:#64748b;font-size:13px;cursor:pointer;">×</button>
+              <button type="button" class="bw-mini-btn danger bw-vod-hist-del" data-series="${escapeHtml(item.seriesKey)}" title="移除记录">✕</button>
             </div>
           </div>
         `;
@@ -1952,10 +1956,10 @@
       .join("");
 
     containerEl.innerHTML = `
-      <div class="bw-vod-hist-box" style="padding:6px 2px;">
-        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;padding:0 2px;">
-          <span style="font-size:12px;font-weight:600;color:#cbd5e1;">最近播放 (${list.length})</span>
-          <button type="button" class="bw-vod-hist-clear" style="border:none;background:transparent;color:#7f8ea3;font-size:11px;cursor:pointer;">清空</button>
+      <div class="bw-vod-hist-box">
+        <div class="bw-vod-hist-headbar">
+          <span class="bw-vod-hist-headbar-title">最近播放 (${list.length})</span>
+          <button type="button" class="bw-vod-hist-clear">清空</button>
         </div>
         ${rowsHtml}
       </div>
@@ -1980,7 +1984,8 @@
           author: target.author,
           cover: target.cover,
         };
-        const prevVodKey = document.querySelector("[data-vod-tile]")?.dataset.vodKey || "";
+        const prevVodKey =
+          document.querySelector("[data-vod-tile]")?.dataset.vodKey || "";
         state.activeVod = nextVod;
         saveState();
         syncGridSlots();
@@ -1993,7 +1998,6 @@
 
         const existingTile = document.querySelector("[data-vod-tile]");
         if (
-          !state.vodUseEmbed &&
           existingTile &&
           prevVodKey &&
           existingTile.dataset.vodKey === prevVodKey &&
@@ -2017,7 +2021,6 @@
           partTitle: target.partTitle || "",
           title: target.title || "",
           author: target.author || "",
-          // 修改后（兼容顶层字段与 vodSnapshot）：
           pic: target.cover || target.vodSnapshot?.pic || "",
           duration: target.durSec || target.vodSnapshot?.duration || 0,
           totalPages: target.totalPages || 1,
@@ -2036,13 +2039,15 @@
       });
     });
 
-    containerEl.querySelector(".bw-vod-hist-clear")?.addEventListener("click", (e) => {
-      e.stopPropagation();
-      saveVodHistoryList([]);
-      renderVodRecentHistory(containerEl, searchInputEl, searchBtnEl);
-    });
+    containerEl
+      .querySelector(".bw-vod-hist-clear")
+      ?.addEventListener("click", (e) => {
+        e.stopPropagation();
+        saveVodHistoryList([]);
+        renderVodRecentHistory(containerEl, searchInputEl, searchBtnEl);
+      });
   }
-  // 补充扫描文件末尾 256KB 的 sidx 索引（解决部分分P sidx 在文件尾部的问题）
+
   // 补充扫描文件末尾 256KB 的 sidx 索引（解决部分分P sidx 在文件尾部的问题）
   async function scanTailSidxRange(targetUrl) {
     if (!targetUrl) return "";
@@ -6504,12 +6509,14 @@
                   const notifyOn = Boolean(savedItem?.notify);
                   return `
                 <div class="bw-room-card ${watching ? "watching" : ""}">
-                  <img class="bw-avatar" src="${formatAvatarUrl(r.face)}" alt="" />
-                  <div class="bw-room-info">
-                    <div class="bw-room-name">${escapeHtml(r.uname)} <span class="bw-badge-live">LIVE</span></div>
-                    <div class="bw-room-title">${escapeHtml(r.title)}</div>
+                  <div class="bw-room-head">
+                    <img class="bw-avatar" src="${formatAvatarUrl(r.face)}" alt="" />
+                    <div class="bw-room-info">
+                      <div class="bw-room-name">${escapeHtml(r.uname)} <span class="bw-badge-live">LIVE</span></div>
+                      <div class="bw-room-title">${escapeHtml(r.title)}</div>
+                    </div>
                   </div>
-                  <div class="bw-room-ops">
+                  <div class="bw-room-ops bw-ops-even">
                     <button class="bw-mini-btn ${notifyOn ? "notify-on" : ""}" data-pin-follow="${r.room_id}" title="切换开播提醒">${notifyOn ? "🔔 已设" : "🔔 提醒"}</button>
                     <button class="bw-mini-btn ${watching ? "active" : ""}" data-toggle-follow="${r.room_id}">${watching ? "观看中" : "观看"}</button>
                   </div>
@@ -6607,12 +6614,14 @@
             .map(
               (a) => `
             <div class="bw-room-card">
-              <img class="bw-avatar" src="${formatAvatarUrl(a.face)}" alt="" />
-              <div class="bw-room-info">
-                <div class="bw-room-name">${escapeHtml(a.uname)} <span class="bw-badge-live">${formatTimeShort(a.ts)} 开播</span></div>
-                <div class="bw-room-title">${escapeHtml(a.title)}</div>
+              <div class="bw-room-head">
+                <img class="bw-avatar" src="${formatAvatarUrl(a.face)}" alt="" />
+                <div class="bw-room-info">
+                  <div class="bw-room-name">${escapeHtml(a.uname)} <span class="bw-badge-live">${formatTimeShort(a.ts)} 开播</span></div>
+                  <div class="bw-room-title">${escapeHtml(a.title)}</div>
+                </div>
               </div>
-              <div class="bw-room-ops">
+              <div class="bw-room-ops bw-ops-even">
                 <button class="bw-mini-btn active" data-log-watch="${a.room_id}">观看</button>
                 <button class="bw-mini-btn" data-log-main="${a.room_id}">主屏</button>
               </div>
@@ -6741,16 +6750,14 @@
 
           activeVodCard = `
             <div class="bw-card bw-vod-active-card">
-              <div class="bw-mixer-head">
-                <span class="bw-card-title">正在同屏播放主站视频</span>
-                <div class="bw-row-gap sm">
-                  <button type="button" class="bw-mini-btn ${vodIsMain ? "active" : ""}" id="bw-vod-main-btn">${vodIsMain ? "★ 主屏" : "主屏"}</button>
-                  <button type="button" class="bw-mini-btn ${vodAo ? "active" : ""}" id="bw-vod-ao-btn">${vodAo ? "纯音频" : "画面"}</button>
-                  <button type="button" class="bw-mini-btn danger" id="bw-vod-close-btn" title="关闭视频同屏">✕</button>
-                </div>
-              </div>
+              <div class="bw-card-title">正在同屏播放主站视频</div>
               <div class="bw-vod-active-title">${escapeHtml(state.activeVod.title)}</div>
               <div class="bw-hint">${escapeHtml(state.activeVod.author || "")} ${state.activeVod.bvid ? `· ${escapeHtml(state.activeVod.bvid)}` : ""}</div>
+              <div class="bw-room-ops bw-ops-vod-active">
+                <button type="button" class="bw-mini-btn ${vodIsMain ? "active" : ""}" id="bw-vod-main-btn">${vodIsMain ? "★ 主屏" : "主屏"}</button>
+                <button type="button" class="bw-mini-btn ${vodAo ? "active" : ""}" id="bw-vod-ao-btn">${vodAo ? "纯音频" : "画面"}</button>
+                <button type="button" class="bw-mini-btn danger" id="bw-vod-close-btn" title="关闭视频同屏">✕</button>
+              </div>
               ${collectionHtml}
             </div>
           `;
@@ -6770,11 +6777,16 @@
                 .map(
                   (v, idx) => `
                   <div class="bw-vod-item">
-                    <img class="bw-vod-thumb" src="${formatCoverUrl(v.pic)}" alt="" loading="lazy" />
-                    <div class="bw-room-info">
-                      <div class="bw-vod-title" title="${escapeHtml(v.title)}">${escapeHtml(v.title)}</div>
-                      <div class="bw-vod-meta">${escapeHtml(v.author)}${v.duration ? ` · ${escapeHtml(v.duration)}` : ""}${v.bvid ? ` · ${escapeHtml(v.bvid)}` : ""}</div>
+                    <div class="bw-vod-head">
+                      <img class="bw-vod-thumb" src="${formatCoverUrl(v.pic)}" alt="" loading="lazy" />
+                      <div class="bw-room-info">
+                        <div class="bw-vod-title" title="${escapeHtml(v.title)}">${escapeHtml(v.title)}</div>
+                        <div class="bw-vod-meta">${escapeHtml(v.author)}${v.duration ? ` · ${escapeHtml(v.duration)}` : ""}${v.bvid ? ` · ${escapeHtml(v.bvid)}` : ""}</div>
+                      </div>
                     </div>
+                    <div class="bw-vod-ops">
+                      <button type="button" class="bw-mini-btn active" data-vod-play-idx="${idx}">同屏</button>
+                  </div>
                     <button type="button" class="bw-mini-btn active" data-vod-play-idx="${idx}">同屏</button>
                   </div>
                 `,
@@ -7149,16 +7161,18 @@
                 Number(getEffectiveMainSlotId()) === matchRid && watching;
               return `
               <div class="bw-room-card ${watching ? "watching" : ""}">
-                <img class="bw-avatar" src="${formatAvatarUrl(r.face)}" alt="" />
-                <div class="bw-room-info">
-                  <div class="bw-room-name">
-                    ${escapeHtml(r.uname)}
-                    ${isLive ? '<span class="bw-badge-live">LIVE</span>' : '<span class="bw-badge-off">未播</span>'}
-                    ${isMain ? '<span class="bw-badge-main">主屏</span>' : ""}
-                  </div>
-                  <div class="bw-room-title">${escapeHtml(r.title || `房间 ${matchRid || rid}`)}</div>
+                <div class="bw-room-head">
+                  <img class="bw-avatar" src="${formatAvatarUrl(r.face)}" alt="" />
+                  <div class="bw-room-info">
+                    <div class="bw-room-name">
+                      ${escapeHtml(r.uname)}
+                      ${isLive ? '<span class="bw-badge-live">LIVE</span>' : '<span class="bw-badge-off">未播</span>'}
+                      ${isMain ? '<span class="bw-badge-main">主屏</span>' : ""}
+                    </div>
+                    <div class="bw-room-title">${escapeHtml(r.title || `房间 ${matchRid || rid}`)}</div>
+              </div>
                 </div>
-                <div class="bw-room-ops">
+                <div class="bw-room-ops bw-ops-saved">
                   <button type="button" class="bw-mini-btn ${r.notify ? "notify-on" : ""}" data-notify-room="${rid}" title="${r.notify ? "已开启开播提醒（点击关闭）" : "开启开播提醒"}">🔔</button>
                   <button type="button" class="bw-mini-btn ${r.autoWatch ? "active" : ""}" data-autowatch-room="${rid}" title="${r.autoWatch ? "已开启：开播自动加入导播画面" : "开启开播自动上屏"}">⚡</button>
                   <button type="button" class="bw-mini-btn ${watching ? "active" : ""}" data-watch-room="${rid}">${watching ? "在看" : "观看"}</button>
@@ -7637,10 +7651,6 @@
             <div class="bw-card bw-mixer-card">
               <div class="bw-mixer-head">
                 <span class="bw-room-name"><span class="bw-badge-vod">主站视频</span> ${escapeHtml(state.activeVod.title)}</span>
-                <div class="bw-row-gap sm">
-                  <button class="bw-mini-btn ${audioOnly ? "active" : ""}" data-mix-ao="${VOD_SLOT_ID}">${audioOnly ? "恢复画面" : "纯音频"}</button>
-                  <button class="bw-mini-btn ${aPref.muted ? "danger" : ""}" data-mix-mute="${VOD_SLOT_ID}">${aPref.muted ? "已静音" : "静音"}</button>
-                </div>
               </div>
               <div class="bw-slider-row">
                 <span>增益 ${volPct}%</span>
@@ -7650,6 +7660,10 @@
                 <span>声像 ${panVal === 0 ? "居中" : panVal < 0 ? `左 ${Math.abs(panVal)}%` : `右 ${panVal}%`}</span>
                 <input type="range" min="-100" max="100" value="${panVal}" data-mix-pan="${VOD_SLOT_ID}" />
               </div>
+              <div class="bw-room-ops bw-ops-even">
+                <button class="bw-mini-btn ${audioOnly ? "active" : ""}" data-mix-ao="${VOD_SLOT_ID}">${audioOnly ? "恢复画面" : "纯音频"}</button>
+                <button class="bw-mini-btn ${aPref.muted ? "danger" : ""}" data-mix-mute="${VOD_SLOT_ID}">${aPref.muted ? "已静音" : "静音"}</button>
+              </div>              
             </div>
           `;
       })()
@@ -7668,10 +7682,6 @@
         <div class="bw-card bw-mixer-card">
           <div class="bw-mixer-head">
             <span class="bw-room-name">${escapeHtml(roomName)}</span>
-            <div class="bw-row-gap sm">
-              <button class="bw-mini-btn ${audioOnly ? "active" : ""}" data-mix-ao="${rid}">${audioOnly ? "恢复画面" : "纯音频"}</button>
-              <button class="bw-mini-btn ${aPref.muted ? "danger" : ""}" data-mix-mute="${rid}">${aPref.muted ? "已静音" : "静音"}</button>
-            </div>
           </div>
           <div class="bw-slider-row">
             <span>增益 ${volPct}%</span>
@@ -7680,6 +7690,10 @@
           <div class="bw-slider-row">
             <span>声像 ${panVal === 0 ? "居中" : panVal < 0 ? `左 ${Math.abs(panVal)}%` : `右 ${panVal}%`}</span>
             <input type="range" min="-100" max="100" value="${panVal}" data-mix-pan="${rid}" />
+          </div>
+          <div class="bw-room-ops bw-ops-even">
+            <button class="bw-mini-btn ${audioOnly ? "active" : ""}" data-mix-ao="${rid}">${audioOnly ? "恢复画面" : "纯音频"}</button>
+            <button class="bw-mini-btn ${aPref.muted ? "danger" : ""}" data-mix-mute="${rid}">${aPref.muted ? "已静音" : "静音"}</button>
           </div>
         </div>
       `;
@@ -8115,11 +8129,11 @@
         grid-template-columns: repeat(auto-fill, minmax(120px, 1fr));
       }
 
-      .bw-subtabs { display: flex; gap: 4px; flex-shrink: 0; }
+      .bw-subtabs { display: flex; gap: 4px; flex-shrink: 0; flex-wrap: wrap; }
       .bw-subtab {
-        flex: 1; padding: 6px 4px; border-radius: 6px;
+        flex: 1 1 auto; padding: 5px 4px; border-radius: 6px;
         border: 1px solid #262f45; background: #181e2c; color: #9ca3af;
-        cursor: pointer; font-size: 11px; white-space: nowrap;
+        cursor: pointer; font-size: 10.5px; white-space: nowrap;
       }
       .bw-subtab.sm { padding: 5px 6px; }
       .bw-subtab.active { background: #1d4ed8; border-color: #3b82f6; color: #fff; font-weight: 600; }
@@ -8176,11 +8190,15 @@
       .bw-mini-btn.notify-on { background: #78350f; border-color: #f59e0b; color: #fde68a; }
       .bw-mini-btn.danger:hover { background: #991b1b; border-color: #ef4444; color: #fff; }
 
-      .bw-filter-bar { display: flex; gap: 5px; align-items: center; flex-shrink: 0; }
+      .bw-filter-bar { display: flex; gap: 5px; align-items: center; flex-shrink: 0; flex-wrap: wrap; }
+      .bw-filter-bar .bw-input { flex: 1; min-width: 120px; }
       .bw-room-grid, .bw-mixer-grid, .bw-settings-grid, .bw-vod-list { display: flex; flex-direction: column; gap: 8px; }
       .bw-room-card, .bw-vod-item {
-        display: flex; align-items: center; gap: 8px;
+        display: flex; flex-direction: column; align-items: stretch; gap: 6px;
         background: #181e2c; border: 1px solid #262f45; border-radius: 8px; padding: 8px;
+      }
+      .bw-room-head, .bw-vod-head {
+        display: flex; align-items: center; gap: 8px; min-width: 0;
       }
       .bw-room-card.watching { border-color: #2563eb; background: #172036; }
       .bw-room-card.bw-qk-card,
@@ -8190,10 +8208,17 @@
       .bw-room-head {
         display: flex; align-items: center; gap: 8px; min-width: 0;
       }
-      .bw-qk-card .bw-room-ops {
-        width: 100%; justify-content: flex-end; gap: 4px;
-        padding-top: 6px; border-top: 1px solid rgba(59, 130, 246, 0.22);
+      .bw-room-ops, .bw-vod-ops, .bw-vod-hist-ops {
+        display: flex; align-items: center; gap: 4px;
+        width: 100%; justify-content: flex-end; flex-wrap: nowrap;
+        padding-top: 6px; border-top: 1px solid rgba(148, 163, 184, 0.14);
       }
+      .bw-room-card.watching .bw-room-ops,
+      .bw-qk-card .bw-room-ops,
+      .bw-vod-active-card .bw-room-ops {
+        border-top-color: rgba(59, 130, 246, 0.22);
+      }
+      /* 直播间控制（原逻辑保留，同时兼容 +添加 搜索卡片） */
       .bw-qk-card .bw-room-ops .bw-mini-btn:nth-child(1),
       .bw-qk-card .bw-room-ops .bw-mini-btn:nth-child(2) {
         flex: 1; text-align: center;
@@ -8202,6 +8227,52 @@
       .bw-qk-card .bw-room-ops .bw-mini-btn:nth-child(4) {
         padding: 4px 9px;
       }
+      /* 关注开播 / 提醒记录 / 混音器：2 个按钮等分整行 */
+      .bw-room-ops.bw-ops-even .bw-mini-btn {
+        flex: 1; text-align: center;
+      }
+      /* 已收藏：观看/在看主按钮拉伸，图标按钮定宽 */
+      .bw-room-ops.bw-ops-saved [data-watch-room] {
+        flex: 1; text-align: center;
+      }
+      .bw-room-ops.bw-ops-saved [data-notify-room],
+      .bw-room-ops.bw-ops-saved [data-autowatch-room] {
+        flex: 0 0 auto; padding: 4px 10px;
+      }
+      .bw-room-ops.bw-ops-saved [data-del-room] {
+        flex: 0 0 auto; padding: 4px 9px;
+      }
+      /* 正在同屏播放主站视频：主屏/画面等分，关闭定宽 */
+      .bw-room-ops.bw-ops-vod-active .bw-mini-btn:nth-child(1),
+      .bw-room-ops.bw-ops-vod-active .bw-mini-btn:nth-child(2) {
+        flex: 1; text-align: center;
+      }
+      .bw-room-ops.bw-ops-vod-active .bw-mini-btn:nth-child(3) {
+        flex: 0 0 auto; padding: 4px 9px;
+      }
+      /* 主站视频搜索结果：同屏按钮铺满 */
+      .bw-vod-ops .bw-mini-btn {
+        flex: 1; text-align: center;
+      }
+      /* 最近播放历史卡片 */
+      .bw-vod-hist-box { padding: 4px 0; display: flex; flex-direction: column; gap: 7px; }
+      .bw-vod-hist-headbar { display: flex; align-items: center; justify-content: space-between; padding: 0 2px; }
+      .bw-vod-hist-headbar-title { font-size: 12px; font-weight: 600; color: #cbd5e1; }
+      .bw-vod-hist-clear { border: none; background: transparent; color: #7f8ea3; font-size: 11px; cursor: pointer; }
+      .bw-vod-hist-clear:hover { color: #cbd5e1; }
+      .bw-vod-hist-item {
+        display: flex; flex-direction: column; align-items: stretch; gap: 6px;
+        background: #181e2c; border: 1px solid #262f45; border-radius: 8px; padding: 8px;
+      }
+      .bw-vod-hist-info { min-width: 0; }
+      .bw-vod-hist-title { font-size: 12px; font-weight: 600; color: #f3f4f6; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .bw-vod-hist-ep { font-size: 11px; color: #9aa7bd; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .bw-vod-hist-meta { display: flex; align-items: center; gap: 8px; flex-wrap: nowrap; margin-top: 4px; font-size: 11px; color: #7f8ea3; min-width: 0; }
+      .bw-vod-hist-time { color: #7aa2f7; white-space: nowrap; flex-shrink: 0; }
+      .bw-vod-hist-author { min-width: 0; flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .bw-vod-hist-ops .bw-vod-hist-play { flex: 1; text-align: center; font-weight: 600; }
+      .bw-vod-hist-ops .bw-vod-hist-parts { flex: 0 0 auto; padding: 4px 12px; }
+      .bw-vod-hist-ops .bw-vod-hist-del { flex: 0 0 auto; padding: 4px 9px; }
       .bw-qk-card .bw-room-ops.bw-vod-ops .bw-mini-btn {
         flex: 0 0 auto; padding: 4px 12px;
       }
@@ -8244,7 +8315,6 @@
       .bw-vod-ep-dur { color: #9ca3af; font-size: 10px; flex-shrink: 0; }
       .bw-vod-ep-row.active .bw-vod-ep-dur { color: #dbeafe; }
 
-      .bw-room-ops { display: flex; gap: 3px; flex-shrink: 0; flex-wrap: wrap; justify-content: flex-end; }
       .bw-badge-live { background: #dc2626; color: #fff; font-size: 9px; padding: 1px 4px; border-radius: 3px; }
       .bw-badge-off  { background: #334155; color: #94a3b8; font-size: 9px; padding: 1px 4px; border-radius: 3px; }
       .bw-badge-main { background: #d97706; color: #fff; font-size: 9px; padding: 1px 4px; border-radius: 3px; }
@@ -8393,9 +8463,11 @@
 
       .bw-medal-toolbar { display: flex; gap: 6px; padding: 6px 8px; background: #10141e; border-bottom: 1px solid #232a3b; }
       .bw-medal-worn-bar {
-        display: flex; justify-content: space-between; align-items: center;
+        display: flex; justify-content: space-between; align-items: center; gap: 6px;
         padding: 5px 8px; background: #182034; border-bottom: 1px solid #232a3b; font-size: 11px; color: #cbd5e1;
       }
+      .bw-medal-worn-bar > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .bw-medal-worn-bar .bw-mini-btn { flex-shrink: 0; }
       .bw-medal-row {
         display: flex; justify-content: space-between; align-items: center;
         padding: 6px 8px; border-radius: 6px; cursor: pointer; margin-bottom: 4px;
@@ -8561,7 +8633,10 @@
       .bw-alert-name { font-weight: 700; color: #fff; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
       .bw-alert-time { font-size: 10px; color: #94a3b8; margin-left: auto; flex-shrink: 0; }
       .bw-alert-title { font-size: 11px; color: #cbd5e1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-      .bw-alert-btns { display: flex; gap: 5px; margin-top: 2px; }
+      .bw-alert-btns { display: flex; gap: 4px; margin-top: 4px; padding-top: 6px; border-top: 1px solid rgba(59, 130, 246, 0.22); }
+      .bw-alert-btns .bw-mini-btn:nth-child(1),
+      .bw-alert-btns .bw-mini-btn:nth-child(2) { flex: 1; text-align: center; }
+      .bw-alert-btns .bw-mini-btn:nth-child(3) { flex: 0 0 auto; padding: 4px 9px; }
 
       .bw-toast {
         position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%) translateY(16px);
