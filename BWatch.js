@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BWatch Lite - B站多路直播导播台
 // @namespace    https://live.bilibili.com/
-// @version      3.10.0
+// @version      3.11.0
 // @description  B站多路直播导播台（入口：https://live.bilibili.com/bwatch），支持主站视频DASH原生流播放（倍速/CC字幕/画质/主屏/纯音频/合集选集）与多路直播导播
 // @match        https://live.bilibili.com/*
 // @connect      bilibili.com
@@ -480,6 +480,7 @@
     notifySound: true,
     notifyAllFollowing: false,
     notifyIntervalSec: 30,
+    autoCloseOffline: true,
     savedRooms: [],
     watchingIds: [],
     audioPrefs: {},
@@ -490,6 +491,7 @@
     vodSpeed: 1.0,
     vodQn: 80,
     vodSubtitleEnabled: true,
+    vodSubtitleLan: "",
     vodUseEmbed: false,
   };
 
@@ -628,7 +630,7 @@
 
   // ==================== GM 跨域与安全 JSON 网络请求封装 ====================
 
-  function gmFetchBuffer(url, headers = {}) {
+  function gmFetchBuffer(url, headers = {}, onHandle = null) {
     return new Promise((resolve, reject) => {
       if (typeof GM_xmlhttpRequest !== "function") {
         reject(new Error("当前脚本管理器未启用 GM_xmlhttpRequest"));
@@ -638,7 +640,7 @@
         { Referer: "https://www.bilibili.com/" },
         headers,
       );
-      GM_xmlhttpRequest({
+      const req = GM_xmlhttpRequest({
         method: "GET",
         url,
         headers: reqHeaders,
@@ -656,12 +658,12 @@
           }
         },
         onerror: (err) => {
-          const detail =
-            err?.error || err?.statusText || "连接被重置或跨域受限";
+          const detail = err?.error || err?.statusText || "连接被重置或跨域受限";
           reject(new Error(`媒体分片网络连接失败 (${detail})`));
         },
         ontimeout: () => reject(new Error("媒体分片请求超时")),
       });
+      if (typeof onHandle === "function") onHandle(req);
     });
   }
 
@@ -1687,9 +1689,7 @@
   }
 
   function destroyVodPlayerRuntime() {
-    document
-      .querySelectorAll(".bw-vod-seek-preview")
-      .forEach((el) => el.remove());
+    document.getElementById("bw-vod-seek-preview-box")?.remove();
     if (!vodPlayerRuntime) return;
     if (typeof vodPlayerRuntime.flushProgress === "function") {
       try {
@@ -1701,22 +1701,20 @@
       clearInterval(vodPlayerRuntime.pumpTimer);
       vodPlayerRuntime.pumpTimer = null;
     }
-    if (vodPlayerRuntime.dashPlayer) {
+    if (
+      typeof startVodDashPlayback === "function" &&
+      typeof startVodDashPlayback._cleanupDash === "function"
+    ) {
+      try {
+        startVodDashPlayback._cleanupDash();
+      } catch (_) { }
+      startVodDashPlayback._cleanupDash = null;
+      vodPlayerRuntime.dashPlayer = null;
+    } else if (vodPlayerRuntime.dashPlayer) {
       try {
         vodPlayerRuntime.dashPlayer.reset();
       } catch (_) { }
       vodPlayerRuntime.dashPlayer = null;
-    }
-    if (
-      typeof startVodDashPlayback === "function" &&
-      startVodDashPlayback._cleanupDash
-    ) {
-      if (typeof startVodDashPlayback._cleanupDash === "function") {
-        try {
-          startVodDashPlayback._cleanupDash();
-        } catch (_) { }
-      }
-      startVodDashPlayback._cleanupDash = null;
     }
     if (
       vodPlayerRuntime.mediaSource &&
@@ -1733,6 +1731,8 @@
     }
     if (vodPlayerRuntime.video) {
       try {
+        vodPlayerRuntime.video.onerror = null;
+        vodPlayerRuntime.video.onloadedmetadata = null;
         vodPlayerRuntime.video.pause();
         vodPlayerRuntime.video.removeAttribute("src");
         vodPlayerRuntime.video.load();
@@ -1741,53 +1741,9 @@
     vodPlayerRuntime = null;
   }
 
-  function appendBufferAsync(sb, arrayBuffer) {
-    return new Promise((resolve, reject) => {
-      if (!sb) return reject(new Error("SourceBuffer 已销毁"));
-      const onDone = () => {
-        sb.removeEventListener("updateend", onDone);
-        sb.removeEventListener("error", onErr);
-        resolve();
-      };
-      const onErr = (e) => {
-        sb.removeEventListener("updateend", onDone);
-        sb.removeEventListener("error", onErr);
-        reject(e);
-      };
-      sb.addEventListener("updateend", onDone);
-      sb.addEventListener("error", onErr);
-      try {
-        sb.appendBuffer(arrayBuffer);
-      } catch (err) {
-        sb.removeEventListener("updateend", onDone);
-        sb.removeEventListener("error", onErr);
-        reject(err);
-      }
-    });
-  }
 
-  async function fetchRangeWithFallback(urls, startByte, endByte) {
-    const rangeHeader =
-      endByte !== null
-        ? `bytes=${startByte}-${endByte}`
-        : `bytes=${startByte}-`;
-    let lastErr = null;
-    for (const u of urls) {
-      if (!u) continue;
-      try {
-        const res = await gmFetchBuffer(u, { Range: rangeHeader });
-        const totalMatch = res.responseHeaders.match(
-          /content-range:\s*bytes\s+\d+-\d+\/(\d+|\*)/i,
-        );
-        const totalBytes =
-          totalMatch && totalMatch[1] !== "*" ? Number(totalMatch[1]) : 0;
-        return { buffer: res.buffer, totalBytes };
-      } catch (err) {
-        lastErr = err;
-      }
-    }
-    throw lastErr || new Error("所有视频分片节点均无法连接");
-  }
+
+
   const VOD_PROGRESS_STORAGE_KEY = "bw_vod_progress_v1";
 
   function getVodProgressKey(vod, streamData) {
@@ -2037,6 +1993,7 @@
 
         const existingTile = document.querySelector("[data-vod-tile]");
         if (
+          !state.vodUseEmbed &&
           existingTile &&
           prevVodKey &&
           existingTile.dataset.vodKey === prevVodKey &&
@@ -2086,6 +2043,7 @@
     });
   }
   // 补充扫描文件末尾 256KB 的 sidx 索引（解决部分分P sidx 在文件尾部的问题）
+  // 补充扫描文件末尾 256KB 的 sidx 索引（解决部分分P sidx 在文件尾部的问题）
   async function scanTailSidxRange(targetUrl) {
     if (!targetUrl) return "";
     try {
@@ -2102,7 +2060,7 @@
       if (!buf || buf.byteLength < 16) return "";
 
       const view = new DataView(buf);
-      for (let off = 0; off + 8 <= view.byteLength; off += 4) {
+      for (let off = 0; off + 16 <= view.byteLength; off += 1) {
         if (
           view.getUint8(off + 4) === 0x73 && // s
           view.getUint8(off + 5) === 0x69 && // i
@@ -2110,7 +2068,12 @@
           view.getUint8(off + 7) === 0x78    // x
         ) {
           const size = view.getUint32(off, false);
-          if (size >= 16 && off + size <= view.byteLength) {
+          const version = view.getUint8(off + 8);
+          const flags =
+            (view.getUint8(off + 9) << 16) |
+            (view.getUint8(off + 10) << 8) |
+            view.getUint8(off + 11);
+          if (version <= 1 && flags === 0 && size >= 32 && off + size <= view.byteLength) {
             return `${tailStart + off}-${tailStart + off + size - 1}`;
           }
         }
@@ -2136,18 +2099,7 @@
   }
 
   async function startVodDashPlayback(vodTile, vod, resumeTimeSec = 0) {
-    if (!window.dashjs) {
-      await loadExternalLib(
-        "dashjs",
-        "https://cdn.jsdelivr.net/npm/dashjs@4.7.4/dist/dash.all.min.js"
-      );
-    }
-    if (typeof startVodDashPlayback._cleanupDash === "function") {
-      try {
-        startVodDashPlayback._cleanupDash();
-      } catch (_) { }
-      startVodDashPlayback._cleanupDash = null;
-    }
+
     destroyVodPlayerRuntime();
 
     const videoEl = vodTile.querySelector(".bw-vod-video");
@@ -2298,15 +2250,28 @@
     if (!startVodDashPlayback._xhrBridgeInstalled) {
       startVodDashPlayback._xhrBridgeInstalled = true;
       startVodDashPlayback._activeVodUrls = new Set();
-      const OrigXHR = window.XMLHttpRequest;
+
+      const targetWin = typeof unsafeWindow !== "undefined" ? unsafeWindow : window;
+      const OrigXHR = targetWin.XMLHttpRequest;
+      const OVERRIDE_METHODS = new Set([
+        "open",
+        "setRequestHeader",
+        "send",
+        "abort",
+        "addEventListener",
+        "removeEventListener",
+        "getAllResponseHeaders",
+        "getResponseHeader",
+        "overrideMimeType",
+      ]);
 
       function VodProxyXHR() {
         const nativeXhr = new OrigXHR();
         let intercepted = false;
-        let reqMethod = "GET";
         let reqUrl = "";
         let reqHeaders = {};
         let aborted = false;
+        let gmReq = null;
 
         const proxy = {
           readyState: 0,
@@ -2330,60 +2295,39 @@
 
           addEventListener(type, fn, options) {
             if (typeof fn !== "function") return;
-            const once =
-              typeof options === "object" &&
-              options !== null &&
-              Boolean(options.once);
+            const once = typeof options === "object" && options !== null && Boolean(options.once);
             const handler = once
               ? function onceWrapper(evt) {
                 proxy.removeEventListener(type, onceWrapper);
                 return fn.call(this, evt);
               }
               : fn;
-
             if (!this._listeners[type]) this._listeners[type] = [];
-            if (!this._listeners[type].includes(handler)) {
-              this._listeners[type].push(handler);
-            }
-
-            if (!intercepted) {
-              nativeXhr.addEventListener(type, handler, options);
-            }
+            if (!this._listeners[type].includes(handler)) this._listeners[type].push(handler);
+            if (!intercepted) nativeXhr.addEventListener(type, handler, options);
           },
 
           removeEventListener(type, fn, options) {
             if (this._listeners[type]) {
-              this._listeners[type] = this._listeners[type].filter(
-                (item) => item !== fn,
-              );
+              this._listeners[type] = this._listeners[type].filter((item) => item !== fn);
             }
-            if (!intercepted) {
-              nativeXhr.removeEventListener(type, fn, options);
-            }
+            if (!intercepted) nativeXhr.removeEventListener(type, fn, options);
           },
 
           _emit(type, ev = {}) {
-            const eventObj = Object.assign(
-              { target: proxy, currentTarget: proxy },
-              ev,
-            );
+            const eventObj = Object.assign({ target: proxy, currentTarget: proxy }, ev);
             const handler = this["on" + type];
             if (typeof handler === "function") {
-              try {
-                handler.call(proxy, eventObj);
-              } catch (_) { }
+              try { handler.call(proxy, eventObj); } catch (_) { }
             }
-            const list = this._listeners[type] || [];
-            for (const fn of list) {
-              try {
-                fn.call(proxy, eventObj);
-              } catch (_) { }
+            for (const fn of [...(this._listeners[type] || [])]) {
+              try { fn.call(proxy, eventObj); } catch (_) { }
             }
           },
 
           open(method, url, asyncFlag = true, user, pass) {
-            reqMethod = method;
             reqUrl = String(url || "");
+            reqHeaders = {};
             const cleanUrl = reqUrl.split("#")[0];
             intercepted = startVodDashPlayback._activeVodUrls.has(cleanUrl);
             if (!intercepted) {
@@ -2399,15 +2343,13 @@
           },
 
           getAllResponseHeaders() {
-            if (!intercepted) return nativeXhr.getAllResponseHeaders();
-            return this._rawHeaders;
+            return intercepted ? this._rawHeaders : nativeXhr.getAllResponseHeaders();
           },
 
           getResponseHeader(name) {
             if (!intercepted) return nativeXhr.getResponseHeader(name);
             const target = String(name || "").toLowerCase();
-            const lines = (this._rawHeaders || "").split(/\r?\n/);
-            for (const line of lines) {
+            for (const line of (this._rawHeaders || "").split(/\r?\n/)) {
               const idx = line.indexOf(":");
               if (idx > 0 && line.slice(0, idx).trim().toLowerCase() === target) {
                 return line.slice(idx + 1).trim();
@@ -2423,6 +2365,8 @@
           abort() {
             if (!intercepted) return nativeXhr.abort();
             aborted = true;
+            try { gmReq?.abort?.(); } catch (_) { }
+            gmReq = null;
             this.readyState = 4;
             this.status = 0;
             this._emit("abort");
@@ -2432,33 +2376,36 @@
           send(body) {
             if (!intercepted) return nativeXhr.send(body);
             aborted = false;
-            gmFetchBuffer(reqUrl, reqHeaders)
+            gmFetchBuffer(reqUrl, reqHeaders, (req) => {
+              if (aborted) {
+                try { req?.abort?.(); } catch (_) { }
+              } else {
+                gmReq = req;
+              }
+            })
               .then((res) => {
+                gmReq = null;
                 if (aborted) return;
                 const buf = res?.buffer || new ArrayBuffer(0);
                 this._rawHeaders = res?.responseHeaders || "";
                 this.readyState = 4;
-                this.status =
-                  res?.status || (reqHeaders.Range || reqHeaders.range ? 206 : 200);
+                this.status = res?.status || (reqHeaders.Range || reqHeaders.range ? 206 : 200);
                 this.statusText = this.status === 206 ? "Partial Content" : "OK";
-                this.responseURL = res?.finalUrl || reqUrl;
+                this.responseURL = reqUrl;
                 if (this.responseType === "text" || this.responseType === "") {
-                  this.responseText = new TextDecoder().decode(buf);
+                  this.responseText = sharedTextDecoder.decode(buf);
                   this.response = this.responseText;
                 } else {
                   this.response = buf;
                 }
-                const progEv = {
-                  loaded: buf.byteLength,
-                  total: buf.byteLength,
-                  lengthComputable: true,
-                };
+                const progEv = { loaded: buf.byteLength, total: buf.byteLength, lengthComputable: true };
                 this._emit("progress", progEv);
                 this._emit("readystatechange");
                 this._emit("load", progEv);
                 this._emit("loadend", progEv);
               })
               .catch(() => {
+                gmReq = null;
                 if (aborted) return;
                 this.readyState = 4;
                 this.status = 0;
@@ -2471,7 +2418,11 @@
 
         return new Proxy(proxy, {
           get(target, prop) {
-            if (!intercepted && prop in nativeXhr) {
+            if (intercepted || OVERRIDE_METHODS.has(prop)) {
+              const val = target[prop];
+              return typeof val === "function" ? val.bind(target) : val;
+            }
+            if (prop in nativeXhr) {
               const val = nativeXhr[prop];
               return typeof val === "function" ? val.bind(nativeXhr) : val;
             }
@@ -2480,9 +2431,7 @@
           set(target, prop, value) {
             target[prop] = value;
             if (!intercepted && prop in nativeXhr) {
-              try {
-                nativeXhr[prop] = value;
-              } catch (_) { }
+              try { nativeXhr[prop] = value; } catch (_) { }
             }
             return true;
           },
@@ -2497,7 +2446,7 @@
         DONE: 4,
       });
       VodProxyXHR.prototype = OrigXHR.prototype;
-      window.XMLHttpRequest = VodProxyXHR;
+      targetWin.XMLHttpRequest = VodProxyXHR;
     }
 
     if (!startVodDashPlayback._keybindInstalled) {
@@ -2602,15 +2551,18 @@
       );
     }
 
+
     try {
-      const dashLib =
-        typeof dashjs !== "undefined"
-          ? dashjs
-          : typeof unsafeWindow !== "undefined" && unsafeWindow.dashjs
-            ? unsafeWindow.dashjs
-            : window.dashjs;
+      let dashLib = getPageGlobal("dashjs");
       if (!dashLib || !dashLib.MediaPlayer) {
-        throw new Error("dash.js 未加载，请检查脚本头部 @require 并刷新页面");
+        dashLib = await loadExternalLib(
+          "dashjs",
+          "https://cdn.jsdelivr.net/npm/dashjs@4.7.4/dist/dash.all.min.js",
+        );
+      }
+      if (runtime.aborted) return;
+      if (!dashLib || !dashLib.MediaPlayer) {
+        throw new Error("dash.js 未能正常加载");
       }
 
       const streamData = await fetchVodDashAndSubtitles(vod, state.vodQn);
@@ -2780,25 +2732,78 @@
           streamData.currentQn,
         );
         if (mp4Urls.length > 0 && !runtime.aborted) {
+          if (videoEl._bwAudioChain) {
+            if (tipEl && subTipEl) {
+              tipEl.style.display = "flex";
+              subTipEl.innerHTML = `
+                <div>当前视频需降级 MP4 播放，但该窗口已启用混音链，直接播放会导致静音</div>
+                <div style="margin-top:8px;">
+                  <button type="button" class="bw-mini-btn active" id="bw-vod-fallback-embed">切换官方嵌入播放器</button>
+                </div>
+              `;
+              subTipEl
+                .querySelector("#bw-vod-fallback-embed")
+                ?.addEventListener("click", () => {
+                  state.vodUseEmbed = true;
+                  saveState();
+                  syncGridSlots();
+                });
+            }
+            return;
+          }
+
           let urlIdx = 0;
-          videoEl.referrerPolicy = "no-referrer";
+          const showMp4Err = () => {
+            if (!tipEl || !subTipEl) return;
+            tipEl.style.display = "flex";
+            subTipEl.innerHTML = `
+              <div>原生 MP4 降级流加载失败（可能是防盗链限制）</div>
+              <div style="margin-top:8px;display:flex;gap:6px;justify-content:center;">
+                <button type="button" class="bw-mini-btn" id="bw-vod-retry-dash">重试</button>
+                <button type="button" class="bw-mini-btn active" id="bw-vod-fallback-embed">切换官方嵌入播放器</button>
+              </div>
+            `;
+            subTipEl
+              .querySelector("#bw-vod-retry-dash")
+              ?.addEventListener("click", () => {
+                startVodDashPlayback(vodTile, state.activeVod, videoEl.currentTime || 0);
+              });
+            subTipEl
+              .querySelector("#bw-vod-fallback-embed")
+              ?.addEventListener("click", () => {
+                state.vodUseEmbed = true;
+                saveState();
+                syncGridSlots();
+              });
+          };
+
           videoEl.onerror = () => {
             urlIdx += 1;
-            if (!runtime.aborted && urlIdx < mp4Urls.length) {
+            if (runtime.aborted) return;
+            if (urlIdx < mp4Urls.length) {
               videoEl.src = mp4Urls[urlIdx];
               videoEl.load();
+            } else {
+              showMp4Err();
             }
           };
           videoEl.onloadedmetadata = () => {
             if (runtime.aborted) return;
             const dur = Number(videoEl.duration || 0);
-            if (typeof effectiveResumeSec === "number" && effectiveResumeSec > 0 && effectiveResumeSec < dur - 1) {
+            if (effectiveResumeSec > 0 && effectiveResumeSec < dur - 1) {
               videoEl.currentTime = effectiveResumeSec;
             }
             applyRoomAudioState(VOD_SLOT_ID);
-            videoEl.play().catch(() => { });
-            if (typeof tipEl !== "undefined" && tipEl && !state.vodAudioOnly) {
+            videoEl.play().catch((err) => {
+              if (err?.name === "NotAllowedError" && tipEl && subTipEl) {
+                tipEl.style.display = "flex";
+                subTipEl.textContent = "点击页面任意处恢复播放";
+              }
+            });
+            if (tipEl && !state.vodAudioOnly) {
               tipEl.style.display = "none";
+            } else if (vodTile) {
+              updateVodTileVisual(vodTile);
             }
           };
           videoEl.src = mp4Urls[0];
@@ -2807,6 +2812,9 @@
         }
       }
       // === 新增结束 ===
+
+      videoEl.onerror = null;
+      videoEl.onloadedmetadata = null;
 
       const vUrl = vSeg.url;
       const aUrl = aSeg ? aSeg.url : "";
@@ -4255,6 +4263,28 @@
       curInst.reconnectAttempts = Number(curInst.reconnectAttempts || 0) + 1;
       const attempt = curInst.reconnectAttempts;
 
+      const MAX_RECONNECT_ATTEMPTS = 5;
+      if (attempt > MAX_RECONNECT_ATTEMPTS) {
+        curInst.isHandlingDisconnect = false;
+        curInst.statusText = "重连失败";
+        if (curInst.tipEl && curInst.subEl) {
+          curInst.tipEl.style.display = "flex";
+          curInst.subEl.innerHTML = `
+            <div>${escapeHtml(reasonText)}，已连续重连 ${MAX_RECONNECT_ATTEMPTS} 次失败</div>
+            <div style="margin-top:8px;">
+              <button type="button" class="bw-mini-btn active bw-btn-retry-live">立即重连</button>
+            </div>
+          `;
+          curInst.subEl.querySelector(".bw-btn-retry-live")?.addEventListener("click", (e) => {
+            e.stopPropagation();
+            curInst.reconnectAttempts = 0;
+            curInst.isHandlingDisconnect = false;
+            loadStreamIntoInstance(rid, true, 0);
+          });
+        }
+        return;
+      }
+
       const lines = curInst.streamInfo?.lines || [];
       let switchHint = "正在刷新重连";
       if (lines.length > 1) {
@@ -4610,6 +4640,7 @@
     instRecord.inFlightKey = requestKey;
     instRecord.loadedQn = null;
     instRecord.loadedAudioOnly = null;
+    instRecord.isHandlingDisconnect = false;
 
     if (instRecord.stallWatchdogTimer) {
       clearInterval(instRecord.stallWatchdogTimer);
@@ -4685,7 +4716,11 @@
             return;
           }
           if (curInst.isHandlingDisconnect || curInst.isLoadingStream) return;
-          if (centerEl.dataset.autoplayBlocked === "1" || videoEl.paused) {
+          if (
+            centerEl.dataset.autoplayBlocked === "1" ||
+            videoEl.paused ||
+            (document.hidden && getAudioPref(rid).muted)
+          ) {
             stalledSec = 0;
             return;
           }
@@ -4717,7 +4752,6 @@
         }, 2000);
       };
 
-      instRecord.isHandlingDisconnect = false;
       if (streamInfo.proto === "http_stream") {
         const MpegtsLib = await loadExternalLib(
           "mpegts",
@@ -4736,7 +4770,7 @@
           {
             enableWorker: true,
             enableStashBuffer: true,
-            stashInitialSize: 256,
+            stashInitialSize: 256 * 1024,
             lazyLoad: false,
             liveBufferLatencyChasing: false,
             autoCleanupSourceBuffer: true,
@@ -5800,7 +5834,211 @@
       renderSettingsTab(container);
     }
   }
+  // ==================== 添加页聚合搜索（直播间 + 主站视频） ====================
 
+  const addSearchState = {
+    keyword: "",
+    mode: "idle", // "idle" | "keyword" | "vod-direct"
+    searching: false,
+    hasSearched: false,
+    liveResults: [],
+    vodResults: [],
+    liveError: "",
+    vodError: "",
+    alsoNotify: true,
+    alsoWatch: true,
+    collapsed: {
+      live: false,
+      vod: false,
+    },
+  };
+  let addSearchSeq = 0;
+
+  function normalizeSearchMediaUrl(url) {
+    const raw = String(url || "").trim();
+    if (!raw) return "";
+    if (raw.startsWith("//")) return `https:${raw}`;
+    return raw.replace(/^http:/i, "https:");
+  }
+
+  function formatOnlineCount(num) {
+    const n = Number(num || 0);
+    if (!Number.isFinite(n) || n <= 0) return "";
+    if (n >= 10000) return `${(n / 10000).toFixed(n >= 100000 ? 0 : 1)}万`;
+    return String(n);
+  }
+
+  function classifyAddInput(rawInput) {
+    const raw = String(rawInput || "").trim();
+    if (!raw) return { kind: "empty" };
+
+    // 1. 纯数字房间号 / live.bilibili.com 直播间链接 -> 保留原直达添加逻辑
+    if (
+      /^\d+$/.test(raw) ||
+      /^(?:https?:\/\/)?(?:www\.)?live\.bilibili\.com\/\d+/i.test(raw)
+    ) {
+      const rid = parseRoomId(raw);
+      if (rid > 0) return { kind: "room", roomId: rid };
+    }
+
+    // 2. BV 号 / av 号 / 主站视频链接 -> 精确直达单个主站视频
+    const bvMatch = raw.match(
+      /^(?:https?:\/\/(?:www\.|m\.)?bilibili\.com\/video\/)?(BV[1-9A-HJ-NP-Za-km-z]{9,})(?:[/?#].*)?$/i,
+    );
+    if (bvMatch) {
+      return { kind: "vod", vodId: { bvid: bvMatch[1], aid: null } };
+    }
+    const avMatch = raw.match(
+      /^(?:https?:\/\/(?:www\.|m\.)?bilibili\.com\/video\/)?av(\d{1,12})(?:[/?#].*)?$/i,
+    );
+    if (avMatch) {
+      return { kind: "vod", vodId: { bvid: null, aid: Number(avMatch[1]) } };
+    }
+
+    // 3. 其它文本 -> 并行关键词搜索直播间与主站视频
+    return { kind: "keyword", keyword: raw };
+  }
+
+  async function searchLiveRooms(keyword) {
+    const q = String(keyword || "").trim();
+    if (!q) return [];
+
+    const fetchType = async (searchType) => {
+      const qs = await encWbi({
+        search_type: searchType,
+        keyword: q,
+        page: 1,
+        page_size: 16,
+      });
+      const json = await safeFetchJson(
+        `https://api.bilibili.com/x/web-interface/wbi/search/type?${qs}`,
+      );
+      if (json.code !== 0) {
+        throw new Error(json.message || `直播搜索(${searchType})失败`);
+      }
+      return Array.isArray(json.data?.result) ? json.data.result : [];
+    };
+
+    const [userRes, roomRes] = await Promise.allSettled([
+      fetchType("live_user"),
+      fetchType("live_room"),
+    ]);
+
+    if (userRes.status === "rejected" && roomRes.status === "rejected") {
+      throw userRes.reason || roomRes.reason || new Error("直播间搜索失败");
+    }
+
+    const merged = new Map();
+    const upsertRoom = (item, source) => {
+      const rid = Number(item?.roomid || item?.room_id || 0);
+      if (!rid) return;
+      const isLive =
+        Number(item?.live_status) === 1 ||
+        item?.is_live === true ||
+        Number(item?.is_live) === 1;
+      const uname = stripHtmlTags(item?.uname || "");
+      const title = stripHtmlTags(item?.title || "");
+      const face = normalizeSearchMediaUrl(item?.uface || item?.face || "");
+      const cover = normalizeSearchMediaUrl(
+        item?.cover || item?.user_cover || "",
+      );
+      const area = stripHtmlTags(item?.cate_name || item?.area_name || "");
+      const online = Number(item?.online || 0);
+      const uid = Number(item?.uid || 0);
+
+      if (!merged.has(rid)) {
+        merged.set(rid, {
+          room_id: rid,
+          short_id: 0,
+          uid,
+          uname: uname || `主播_${rid}`,
+          face,
+          title,
+          area_name: area,
+          cover,
+          live_status: isLive ? 1 : 0,
+          online,
+          _order: merged.size,
+        });
+      } else {
+        const cur = merged.get(rid);
+        if (!cur.uid && uid) cur.uid = uid;
+        if ((!cur.uname || /^主播_\d+$/.test(cur.uname)) && uname) {
+          cur.uname = uname;
+        }
+        if (source === "live_user" && face) cur.face = face;
+        else if (!cur.face && face) cur.face = face;
+        if (!cur.title && title) cur.title = title;
+        if (!cur.cover && cover) cur.cover = cover;
+        if (!cur.area_name && area) cur.area_name = area;
+        if (online > cur.online) cur.online = online;
+        if (isLive) cur.live_status = 1;
+      }
+    };
+
+    if (userRes.status === "fulfilled") {
+      userRes.value.forEach((item) => upsertRoom(item, "live_user"));
+    }
+    if (roomRes.status === "fulfilled") {
+      roomRes.value.forEach((item) => upsertRoom(item, "live_room"));
+    }
+
+    const list = [...merged.values()].slice(0, 24);
+    if (list.length > 0) {
+      const statusMap = await fetchBatchRoomsStatus(list.map((x) => x.room_id));
+      for (const item of list) {
+        const fresh = statusMap.get(item.room_id);
+        if (!fresh) continue;
+        if (fresh.room_id > 0 && fresh.room_id !== item.room_id) {
+          item.short_id = item.room_id;
+          item.room_id = fresh.room_id;
+        }
+        if (fresh.uname) item.uname = fresh.uname;
+        if (fresh.title) item.title = fresh.title;
+        if (fresh.area_name) item.area_name = fresh.area_name;
+        if (fresh.cover) item.cover = normalizeSearchMediaUrl(fresh.cover);
+        item.live_status = Number(fresh.live_status) === 1 ? 1 : 0;
+      }
+    }
+
+    // 合并短号还原为真实房号后可能出现的重复项
+    const finalMap = new Map();
+    for (const item of list) {
+      if (!finalMap.has(item.room_id)) {
+        finalMap.set(item.room_id, item);
+      } else {
+        const cur = finalMap.get(item.room_id);
+        if (!cur.face && item.face) cur.face = item.face;
+        if (!cur.title && item.title) cur.title = item.title;
+        if (!cur.area_name && item.area_name) cur.area_name = item.area_name;
+        if (item.online > cur.online) cur.online = item.online;
+        if (item.live_status === 1) cur.live_status = 1;
+      }
+    }
+
+    return [...finalMap.values()].sort((a, b) => {
+      if (a.live_status !== b.live_status) return b.live_status - a.live_status;
+      if (a.online !== b.online) return b.online - a.online;
+      return a._order - b._order;
+    });
+  }
+
+  function buildSavedRoomPayload(item, notifyFlag) {
+    return {
+      room_id: Number(item.room_id),
+      short_id: Number(item.short_id || 0),
+      uid: Number(item.uid || 0),
+      uname: item.uname || `主播_${item.room_id}`,
+      face: normalizeSearchMediaUrl(item.face || ""),
+      title: item.title || `直播间 ${item.room_id}`,
+      area_name: item.area_name || "",
+      live_status: Number(item.live_status) === 1 ? 1 : 0,
+      online: Number(item.online || 0),
+      cover: normalizeSearchMediaUrl(item.cover || ""),
+      notify: Boolean(notifyFlag),
+      autoWatch: false,
+    };
+  }
   function renderRoomsTab(container) {
     state.savedRooms = normalizeSavedRooms(state.savedRooms);
     const unreadCount = liveAlertLogs.filter((x) => !x.read).length;
@@ -5815,82 +6053,435 @@
     `;
 
     if (state.roomSubTab === "add") {
+      const {
+        keyword,
+        mode,
+        searching,
+        hasSearched,
+        liveResults,
+        vodResults,
+        liveError,
+        vodError,
+        alsoNotify,
+        alsoWatch,
+        collapsed,
+      } = addSearchState;
+
+      const buildGroupHeadHtml = (groupKey, label, count, extraHtml = "") => {
+        const isCollapsed = Boolean(collapsed[groupKey]);
+        return `
+          <button type="button" class="bw-search-group-head ${isCollapsed ? "collapsed" : ""}" data-srch-toggle="${groupKey}" aria-expanded="${!isCollapsed}">
+            <span class="bw-search-group-title">
+              <span class="bw-search-caret">${isCollapsed ? "▸" : "▾"}</span>
+              <span>${label}</span>
+              <span class="bw-search-count">${count}</span>
+              ${extraHtml}
+            </span>
+            <span class="bw-search-toggle-txt">${isCollapsed ? "展开" : "折叠"}</span>
+          </button>
+        `;
+      };
+
+      const renderLiveCardHtml = (r, idx) => {
+        const rid = Number(r.room_id);
+        const isLive = Number(r.live_status) === 1;
+        const watching = state.watchingIds.includes(rid);
+        const savedItem = state.savedRooms.find(
+          (s) => Number(s.room_id ?? s.roomid ?? s.id ?? 0) === rid,
+        );
+        const isFollowed = Boolean(savedItem);
+        const notifyOn = Boolean(savedItem?.notify);
+        const onlineTxt = formatOnlineCount(r.online);
+        const metaParts = [
+          `房号 ${rid}`,
+          r.area_name || "",
+          isLive && onlineTxt ? `人气 ${onlineTxt}` : "",
+        ].filter(Boolean);
+
+        return `
+          <div class="bw-room-card bw-qk-card ${watching ? "watching" : ""}">
+            <div class="bw-room-head">
+              <img class="bw-avatar" src="${formatAvatarUrl(r.face)}" alt="" loading="lazy" />
+              <div class="bw-room-info">
+                <div class="bw-room-name">
+                  <span>${escapeHtml(r.uname)}</span>
+                  ${isLive ? '<span class="bw-badge-live">LIVE</span>' : '<span class="bw-badge-off">未播</span>'}
+                  ${isFollowed ? '<span class="bw-badge-saved">已收藏</span>' : ""}
+                </div>
+                <div class="bw-room-title" title="${escapeHtml(r.title || "")}">${escapeHtml(r.title || `直播间 ${rid}`)}</div>
+                <div class="bw-room-meta">${metaParts.map((m) => `<span>${escapeHtml(m)}</span>`).join("")}</div>
+              </div>
+            </div>
+            <div class="bw-room-ops">
+              <button type="button" class="bw-mini-btn ${isFollowed ? "follow-on" : ""}" data-srch-follow-idx="${idx}" title="仅加入或移出脚本本地收藏列表">${isFollowed ? "✓ 已关注" : "关注"}</button>
+              <button type="button" class="bw-mini-btn ${notifyOn ? "notify-on" : ""}" data-srch-notify-idx="${idx}" title="开启开播提醒（会自动加入脚本本地收藏）">${notifyOn ? "🔔 已提醒" : "🔔 开播提醒"}</button>
+              <button type="button" class="bw-mini-btn ${watching ? "active" : ""}" data-srch-watch-idx="${idx}">${watching ? "观看中" : "观看"}</button>
+            </div>
+          </div>
+        `;
+      };
+
+      const renderVodCardHtml = (v, idx) => {
+        const metaParts = [v.author || "", v.duration || "", v.bvid || ""].filter(Boolean);
+        return `
+          <div class="bw-vod-item bw-qk-card">
+            <div class="bw-room-head">
+              <img class="bw-vod-thumb" src="${formatCoverUrl(normalizeSearchMediaUrl(v.pic))}" alt="" loading="lazy" />
+              <div class="bw-room-info">
+                <div class="bw-vod-title" title="${escapeHtml(v.title)}">${escapeHtml(v.title)}</div>
+                <div class="bw-room-meta">${metaParts.map((m) => `<span>${escapeHtml(m)}</span>`).join("")}</div>
+              </div>
+            </div>
+            <div class="bw-room-ops bw-vod-ops">
+              <button type="button" class="bw-mini-btn active" data-srch-vod-idx="${idx}">同屏观看</button>
+            </div>
+          </div>
+        `;
+      };
+
+      let resultsAreaHtml = "";
+      if (searching) {
+        resultsAreaHtml = `<div class="bw-pop-loading">正在检索直播间与主站视频…</div>`;
+      } else if (hasSearched) {
+        const alerts = [];
+        const groupsHtml = [];
+
+        if (mode === "vod-direct") {
+          if (vodResults.length === 0) {
+            alerts.push(
+              vodError
+                ? `未获取到视频：${vodError}`
+                : "未找到对应的主站视频，已隐藏空分组。",
+            );
+          } else {
+            groupsHtml.push(`
+              <div class="bw-search-group">
+                ${buildGroupHeadHtml("vod", "主站视频（直达）", vodResults.length)}
+                ${collapsed.vod
+                ? ""
+                : `<div class="bw-vod-list">${vodResults.map(renderVodCardHtml).join("")}</div>`
+              }
+              </div>
+            `);
+          }
+        } else {
+          // 隐藏空分组并告警
+          if (liveResults.length > 0) {
+            const liveCount = liveResults.filter(
+              (r) => Number(r.live_status) === 1,
+            ).length;
+            const liveExtra =
+              liveCount > 0
+                ? `<span class="bw-badge-live">在播 ${liveCount}</span>`
+                : "";
+            groupsHtml.push(`
+              <div class="bw-search-group">
+                ${buildGroupHeadHtml("live", "直播间 / 主播", liveResults.length, liveExtra)}
+                ${collapsed.live
+                ? ""
+                : `<div class="bw-room-grid">${liveResults.map(renderLiveCardHtml).join("")}</div>`
+              }
+              </div>
+            `);
+          } else {
+            alerts.push(
+              liveError
+                ? `直播间分组已隐藏（搜索失败：${liveError}）`
+                : "未找到匹配的直播间 / 主播，已隐藏该空分组。",
+            );
+          }
+
+          if (vodResults.length > 0) {
+            groupsHtml.push(`
+              <div class="bw-search-group">
+                ${buildGroupHeadHtml("vod", "主站视频", vodResults.length)}
+                ${collapsed.vod
+                ? ""
+                : `<div class="bw-vod-list">${vodResults.map(renderVodCardHtml).join("")}</div>`
+              }
+              </div>
+            `);
+          } else {
+            alerts.push(
+              vodError
+                ? `主站视频分组已隐藏（搜索失败：${vodError}）`
+                : "未找到匹配的主站视频，已隐藏该空分组。",
+            );
+          }
+        }
+
+        const alertHtml = alerts.length
+          ? `<div class="bw-search-alert">${alerts.map((msg) => `<div>⚠ ${escapeHtml(msg)}</div>`).join("")}</div>`
+          : "";
+        resultsAreaHtml = `${alertHtml}${groupsHtml.join("")}`;
+      }
+
       container.innerHTML = `
         ${subTabsHtml}
         <div class="bw-card">
-          <div class="bw-card-title">添加直播间与开播提醒</div>
+          <div class="bw-card-title">添加直播间 / 搜索直播与视频</div>
           <div class="bw-row-gap">
-            <input type="text" id="bw-add-room-input" class="bw-input" placeholder="输入房间号或 live.bilibili.com 链接…" />
-            <button id="bw-add-room-btn" class="bw-primary-btn">添加</button>
+            <input type="text" id="bw-add-room-input" class="bw-input" placeholder="关键词搜直播/视频，或输入房号/直播链接/BV号直达…" value="${escapeHtml(keyword)}" />
+            <button type="button" id="bw-add-room-btn" class="bw-primary-btn" ${searching ? "disabled" : ""}>${searching ? "处理中…" : "搜索/添加"}</button>
+            ${keyword || hasSearched ? `<button type="button" id="bw-add-clear-btn" class="bw-mini-btn" title="清空关键词与搜索结果">清空</button>` : ""}
           </div>
           <label class="bw-check-row">
-            <span>添加后立即开启「开播提醒」</span>
-            <input type="checkbox" id="bw-add-also-notify" checked />
+            <span>直达添加房号后立即开启「开播提醒」</span>
+            <input type="checkbox" id="bw-add-also-notify" ${alsoNotify ? "checked" : ""} />
           </label>
           <label class="bw-check-row">
-            <span>添加后立即加入导播画面</span>
-            <input type="checkbox" id="bw-add-also-watch" checked />
+            <span>直达添加房号后立即加入导播画面</span>
+            <input type="checkbox" id="bw-add-also-watch" ${alsoWatch ? "checked" : ""} />
           </label>
+          <div class="bw-hint">纯数字房号/直播链接直接加入本地收藏；BV/av 号直达主站视频；搜索结果的「关注 / 开播提醒」仅写入脚本本地收藏列表。</div>
         </div>
+        ${resultsAreaHtml}
       `;
+
       const input = container.querySelector("#bw-add-room-input");
       const btn = container.querySelector("#bw-add-room-btn");
-      const doAdd = async () => {
-        const rid = parseRoomId(input.value);
-        if (!rid) return showToast("请输入有效的房间号或直播间链接", true);
-        const alsoNotify = container.querySelector(
-          "#bw-add-also-notify",
-        ).checked;
-        const alsoWatch = container.querySelector("#bw-add-also-watch").checked;
+      const notifyChk = container.querySelector("#bw-add-also-notify");
+      const watchChk = container.querySelector("#bw-add-also-watch");
 
-        btn.disabled = true;
-        btn.textContent = "处理中…";
-        try {
-          const info = await fetchRoomInfo(rid);
-          info.notify = alsoNotify;
+      input?.addEventListener("input", (e) => {
+        addSearchState.keyword = e.target.value;
+      });
+      notifyChk?.addEventListener("change", (e) => {
+        addSearchState.alsoNotify = e.target.checked;
+      });
+      watchChk?.addEventListener("change", (e) => {
+        addSearchState.alsoWatch = e.target.checked;
+      });
 
-          const targetRid = Number(info.room_id || info.roomid || info.id || 0);
-          const idx = state.savedRooms.findIndex(
-            (r) =>
-              targetRid > 0 &&
-              Number(r.room_id ?? r.roomid ?? r.id ?? 0) === targetRid,
-          );
-          if (idx >= 0) {
-            state.savedRooms[idx] = Object.assign(
-              {},
-              state.savedRooms[idx],
-              info,
-              {
-                room_id: targetRid,
-                notify: alsoNotify,
-                autoWatch: state.savedRooms[idx].autoWatch ?? false,
-              },
+      container.querySelector("#bw-add-clear-btn")?.addEventListener("click", () => {
+        addSearchSeq++;
+        addSearchState.keyword = "";
+        addSearchState.mode = "idle";
+        addSearchState.searching = false;
+        addSearchState.hasSearched = false;
+        addSearchState.liveResults = [];
+        addSearchState.vodResults = [];
+        addSearchState.liveError = "";
+        addSearchState.vodError = "";
+        addSearchState.collapsed = { live: false, vod: false };
+        renderRoomsTab(container);
+        container.querySelector("#bw-add-room-input")?.focus();
+      });
+
+      const doAddOrSearch = async () => {
+        const raw = input.value.trim();
+        addSearchState.keyword = raw;
+        const parsed = classifyAddInput(raw);
+        if (parsed.kind === "empty") {
+          return showToast("请输入关键词、房间号、直播间链接或 BV/av 号", true);
+        }
+
+        // A. 纯数字房间号 / live.bilibili.com 链接：保留原直达添加逻辑
+        if (parsed.kind === "room") {
+          const rid = parsed.roomId;
+          const nextAlsoNotify = Boolean(notifyChk?.checked);
+          const nextAlsoWatch = Boolean(watchChk?.checked);
+          addSearchState.alsoNotify = nextAlsoNotify;
+          addSearchState.alsoWatch = nextAlsoWatch;
+
+          btn.disabled = true;
+          btn.textContent = "处理中…";
+          try {
+            const info = await fetchRoomInfo(rid);
+            info.notify = nextAlsoNotify;
+
+            const targetRid = Number(info.room_id || info.roomid || info.id || 0);
+            const idx = state.savedRooms.findIndex(
+              (r) =>
+                targetRid > 0 &&
+                Number(r.room_id ?? r.roomid ?? r.id ?? 0) === targetRid,
             );
-          } else if (targetRid > 0) {
-            state.savedRooms.unshift(
-              Object.assign({}, info, { room_id: targetRid }),
-            );
+            if (idx >= 0) {
+              state.savedRooms[idx] = Object.assign(
+                {},
+                state.savedRooms[idx],
+                info,
+                {
+                  room_id: targetRid,
+                  notify: nextAlsoNotify,
+                  autoWatch: state.savedRooms[idx].autoWatch ?? false,
+                },
+              );
+            } else if (targetRid > 0) {
+              state.savedRooms.unshift(
+                Object.assign({}, info, { room_id: targetRid }),
+              );
+            }
+            state.savedRooms = normalizeSavedRooms(state.savedRooms);
+
+            lastLiveStatusMap.set(info.room_id, info.live_status);
+            state.roomSubTab = "saved";
+            saveState();
+
+            if (nextAlsoWatch) addWatchingRoom(info.room_id);
+            else renderSidebarContent();
+
+            showToast(`已添加：${info.uname}`);
+          } catch (err) {
+            showToast(err.message || "添加失败", true);
+          } finally {
+            if (btn.isConnected) {
+              btn.disabled = false;
+              btn.textContent = "搜索/添加";
+            }
           }
-          state.savedRooms = normalizeSavedRooms(state.savedRooms);
+          return;
+        }
 
-          lastLiveStatusMap.set(info.room_id, info.live_status);
-          state.roomSubTab = "saved";
-          saveState();
+        // B. BV 号 / av 号 / 主站视频链接：精确直达主站视频
+        const seq = ++addSearchSeq;
+        addSearchState.searching = true;
+        addSearchState.hasSearched = true;
+        addSearchState.liveResults = [];
+        addSearchState.vodResults = [];
+        addSearchState.liveError = "";
+        addSearchState.vodError = "";
+        addSearchState.collapsed = { live: false, vod: false };
 
-          if (alsoWatch) addWatchingRoom(info.room_id);
-          else renderSidebarContent();
+        if (parsed.kind === "vod") {
+          addSearchState.mode = "vod-direct";
+          renderRoomsTab(container);
+          try {
+            const single = await fetchVodById(parsed.vodId);
+            if (seq !== addSearchSeq) return;
+            addSearchState.vodResults = single ? [single] : [];
+          } catch (err) {
+            if (seq !== addSearchSeq) return;
+            addSearchState.vodError = err.message || "获取视频信息失败";
+          } finally {
+            if (seq === addSearchSeq) {
+              addSearchState.searching = false;
+              if (state.activeTab === "rooms" && state.roomSubTab === "add") {
+                renderRoomsTab(container);
+              }
+            }
+          }
+          return;
+        }
 
-          showToast(`已添加：${info.uname}`);
-        } catch (err) {
-          showToast(err.message || "添加失败", true);
-        } finally {
-          btn.disabled = false;
-          btn.textContent = "添加";
+        // C. 关键词：并行搜索直播间与主站视频
+        addSearchState.mode = "keyword";
+        renderRoomsTab(container);
+
+        const [liveRes, vodRes] = await Promise.allSettled([
+          searchLiveRooms(parsed.keyword),
+          searchMainSiteVideos(parsed.keyword),
+        ]);
+        if (seq !== addSearchSeq) return;
+
+        if (liveRes.status === "fulfilled") {
+          addSearchState.liveResults = liveRes.value;
+        } else {
+          addSearchState.liveError = liveRes.reason?.message || "直播间搜索失败";
+        }
+
+        if (vodRes.status === "fulfilled") {
+          addSearchState.vodResults = vodRes.value;
+        } else {
+          addSearchState.vodError = vodRes.reason?.message || "主站视频搜索失败";
+        }
+
+        addSearchState.searching = false;
+        if (state.activeTab === "rooms" && state.roomSubTab === "add") {
+          renderRoomsTab(container);
         }
       };
-      btn.addEventListener("click", doAdd);
-      input.addEventListener("keydown", (e) => {
-        if (e.key === "Enter") doAdd();
+
+      btn?.addEventListener("click", doAddOrSearch);
+      input?.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" && !e.isComposing) doAddOrSearch();
+      });
+
+      // 分组折叠 / 展开
+      container.querySelectorAll("[data-srch-toggle]").forEach((b) => {
+        b.addEventListener("click", () => {
+          const key = b.dataset.srchToggle;
+          if (!key) return;
+          addSearchState.collapsed[key] = !addSearchState.collapsed[key];
+          renderRoomsTab(container);
+        });
+      });
+
+      // 「关注」按钮：仅加入或移出脚本本地收藏列表（notify 默认保持 false）
+      container.querySelectorAll("[data-srch-follow-idx]").forEach((b) => {
+        b.addEventListener("click", () => {
+          const item = addSearchState.liveResults[Number(b.dataset.srchFollowIdx)];
+          if (!item) return;
+          const rid = Number(item.room_id);
+          const idx = state.savedRooms.findIndex(
+            (r) => Number(r.room_id ?? r.roomid ?? r.id ?? 0) === rid,
+          );
+          if (idx >= 0) {
+            state.savedRooms.splice(idx, 1);
+            lastLiveStatusMap.delete(rid);
+            const inst = activeInstances.get(rid);
+            if (inst?.btnNotify) inst.btnNotify.classList.toggle("active", false);
+            showToast(`已从本地收藏移除：${item.uname}`);
+          } else {
+            state.savedRooms.unshift(buildSavedRoomPayload(item, false));
+            state.savedRooms = normalizeSavedRooms(state.savedRooms);
+            lastLiveStatusMap.set(rid, Number(item.live_status) === 1 ? 1 : 0);
+            showToast(`已加入本地收藏：${item.uname}`);
+          }
+          saveState();
+          renderRoomsTab(container);
+        });
+      });
+
+      // 「开播提醒」按钮：未收藏时自动加入脚本本地收藏列表并开启提醒
+      container.querySelectorAll("[data-srch-notify-idx]").forEach((b) => {
+        b.addEventListener("click", () => {
+          const item = addSearchState.liveResults[Number(b.dataset.srchNotifyIdx)];
+          if (!item) return;
+          const rid = Number(item.room_id);
+          let exist = state.savedRooms.find(
+            (r) => Number(r.room_id ?? r.roomid ?? r.id ?? 0) === rid,
+          );
+          if (exist) {
+            exist.notify = !exist.notify;
+            showToast(
+              exist.notify
+                ? `已开启 ${exist.uname || item.uname} 开播提醒`
+                : `已关闭 ${exist.uname || item.uname} 开播提醒`,
+            );
+          } else {
+            exist = buildSavedRoomPayload(item, true);
+            state.savedRooms.unshift(exist);
+            state.savedRooms = normalizeSavedRooms(state.savedRooms);
+            lastLiveStatusMap.set(rid, Number(item.live_status) === 1 ? 1 : 0);
+            showToast(`已加入本地收藏并开启 ${item.uname} 开播提醒`);
+          }
+          const inst = activeInstances.get(rid);
+          if (inst?.btnNotify) {
+            inst.btnNotify.classList.toggle("active", Boolean(exist.notify));
+          }
+          saveState();
+          renderRoomsTab(container);
+        });
+      });
+
+      // 「观看」按钮：切换是否加入导播画面
+      container.querySelectorAll("[data-srch-watch-idx]").forEach((b) => {
+        b.addEventListener("click", () => {
+          const item = addSearchState.liveResults[Number(b.dataset.srchWatchIdx)];
+          if (!item) return;
+          const rid = Number(item.room_id);
+          if (state.watchingIds.includes(rid)) removeWatchingRoom(rid);
+          else addWatchingRoom(rid);
+        });
+      });
+
+      // 主站视频「同屏观看」
+      container.querySelectorAll("[data-srch-vod-idx]").forEach((b) => {
+        b.addEventListener("click", () => {
+          const item = addSearchState.vodResults[Number(b.dataset.srchVodIdx)];
+          if (item) playVodSideBySide(item);
+        });
       });
     } else if (state.roomSubTab === "following") {
       container.innerHTML = `${subTabsHtml}<div class="bw-pop-loading">正在获取正在直播的 B站关注主播…</div>`;
@@ -7511,6 +8102,8 @@
       }
       .bw-app[data-dock="top"] .bw-room-grid,
       .bw-app[data-dock="bottom"] .bw-room-grid,
+      .bw-app[data-dock="top"] .bw-vod-list,
+      .bw-app[data-dock="bottom"] .bw-vod-list,
       .bw-app[data-dock="top"] .bw-mixer-grid,
       .bw-app[data-dock="bottom"] .bw-mixer-grid,
       .bw-app[data-dock="top"] .bw-settings-grid,
@@ -7579,6 +8172,7 @@
       }
       .bw-mini-btn:hover { background: #263047; color: #fff; }
       .bw-mini-btn.active { background: #1d4ed8; border-color: #3b82f6; color: #fff; }
+      .bw-mini-btn.follow-on { background: #064e3b; border-color: #10b981; color: #a7f3d0; }
       .bw-mini-btn.notify-on { background: #78350f; border-color: #f59e0b; color: #fde68a; }
       .bw-mini-btn.danger:hover { background: #991b1b; border-color: #ef4444; color: #fff; }
 
@@ -7589,8 +8183,12 @@
         background: #181e2c; border: 1px solid #262f45; border-radius: 8px; padding: 8px;
       }
       .bw-room-card.watching { border-color: #2563eb; background: #172036; }
-      .bw-room-card.bw-qk-card {
+      .bw-room-card.bw-qk-card,
+      .bw-vod-item.bw-qk-card {
         flex-direction: column; align-items: stretch; gap: 6px;
+      }
+      .bw-room-head {
+        display: flex; align-items: center; gap: 8px; min-width: 0;
       }
       .bw-qk-card .bw-room-ops {
         width: 100%; justify-content: flex-end; gap: 4px;
@@ -7603,6 +8201,9 @@
       .bw-qk-card .bw-room-ops .bw-mini-btn:nth-child(3),
       .bw-qk-card .bw-room-ops .bw-mini-btn:nth-child(4) {
         padding: 4px 9px;
+      }
+      .bw-qk-card .bw-room-ops.bw-vod-ops .bw-mini-btn {
+        flex: 0 0 auto; padding: 4px 12px;
       }
       .bw-avatar { width: 36px; height: 36px; border-radius: 50%; object-fit: cover; flex-shrink: 0; background: #0f172a; }
       .bw-vod-thumb { width: 68px; height: 42px; border-radius: 5px; object-fit: cover; flex-shrink: 0; background: #0f172a; }
@@ -7648,6 +8249,35 @@
       .bw-badge-off  { background: #334155; color: #94a3b8; font-size: 9px; padding: 1px 4px; border-radius: 3px; }
       .bw-badge-main { background: #d97706; color: #fff; font-size: 9px; padding: 1px 4px; border-radius: 3px; }
       .bw-badge-vod  { background: #0284c7; color: #fff; font-size: 9px; padding: 1px 5px; border-radius: 3px; flex-shrink: 0; }
+      .bw-badge-saved { background: #065f46; color: #d1fae5; font-size: 9px; padding: 1px 4px; border-radius: 3px; }
+      .bw-room-meta {
+        display: flex; flex-wrap: wrap; gap: 4px 8px;
+        font-size: 10px; color: #64748b; margin-top: 2px;
+      }
+
+      .bw-search-alert {
+        display: flex; flex-direction: column; gap: 4px;
+        padding: 8px 10px; border-radius: 8px;
+        background: rgba(120, 53, 15, 0.28); border: 1px solid rgba(245, 158, 11, 0.45);
+        color: #fde68a; font-size: 11px; line-height: 1.45;
+      }
+      .bw-search-group { display: flex; flex-direction: column; gap: 6px; }
+      .bw-search-group-head {
+        display: flex; align-items: center; justify-content: space-between; gap: 8px;
+        width: 100%; padding: 6px 10px;
+        background: #141b29; border: 1px solid #263149; border-radius: 7px;
+        color: #e2e8f0; font-size: 12px; font-weight: 600;
+        cursor: pointer; text-align: left;
+      }
+      .bw-search-group-head:hover { border-color: #3b82f6; background: #192236; }
+      .bw-search-group-head.collapsed { color: #94a3b8; }
+      .bw-search-group-title { display: flex; align-items: center; gap: 6px; min-width: 0; }
+      .bw-search-caret { font-size: 11px; color: #60a5fa; width: 10px; text-align: center; flex-shrink: 0; }
+      .bw-search-count {
+        background: #1e293b; border: 1px solid #334155; color: #cbd5e1;
+        font-size: 10px; font-weight: 600; padding: 0 6px; border-radius: 999px; line-height: 16px;
+      }
+      .bw-search-toggle-txt { font-size: 11px; font-weight: 400; color: #94a3b8; flex-shrink: 0; }
 
       .bw-dm-stream-pane { flex: 1; min-height: 0; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
        .bw-dm-top { display: flex; gap: 6px; align-items: center; flex-shrink: 0; }
