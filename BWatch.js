@@ -4228,12 +4228,28 @@
     }
 
     destroyMediaEngine(inst);
-    if (closeWs && inst.ws) {
-      try {
-        clearInterval(inst.wsHeartbeat);
-        inst.ws.close();
-      } catch (_) { }
-      inst.ws = null;
+    if (closeWs) {
+      inst.wsDestroyed = true;
+      inst.wsSeq = (inst.wsSeq || 0) + 1;
+      inst.wsConnecting = false;
+      clearTimeout(inst.wsRetryTimer);
+      inst.wsRetryTimer = null;
+      clearInterval(inst.wsHeartbeat);
+      inst.wsHeartbeat = null;
+      if (inst.ws) {
+        const ws = inst.ws;
+        if (inst.wsRealId && activeRoomWsMap.get(inst.wsRealId) === ws) {
+          activeRoomWsMap.delete(inst.wsRealId);
+        }
+        try {
+          ws.onopen = null;
+          ws.onmessage = null;
+          ws.onclose = null;
+          ws.onerror = null;
+          ws.close();
+        } catch (_) { }
+        inst.ws = null;
+      }
     }
     if (inst.wrapper && inst.wrapper.parentNode) {
       inst.wrapper.parentNode.removeChild(inst.wrapper);
@@ -4942,12 +4958,40 @@
     }
   }
 
+  const seenDanmakuIds = new Set();
+  const seenDanmakuQueue = [];
+
+  function isDuplicateDanmaku(key) {
+    if (!key) return false;
+    if (seenDanmakuIds.has(key)) return true;
+    seenDanmakuIds.add(key);
+    seenDanmakuQueue.push(key);
+    if (seenDanmakuQueue.length > 600) {
+      const oldest = seenDanmakuQueue.shift();
+      seenDanmakuIds.delete(oldest);
+    }
+    return false;
+  }
+
   function handleDanmuCmd(packet, roomId) {
     const cmd = String(packet.cmd || "");
     const roomLabel = getRoomDisplayName(roomId);
+    const rid = Number(roomId);
 
     if (cmd.startsWith("DANMU_MSG") && Array.isArray(packet.info)) {
       const info = packet.info;
+      let msgId = "";
+      try {
+        const extraRaw = info[0]?.[15]?.extra;
+        if (extraRaw) {
+          const extraObj =
+            typeof extraRaw === "string" ? JSON.parse(extraRaw) : extraRaw;
+          msgId = String(extraObj?.id_str || "");
+        }
+      } catch (_) { }
+      if (!msgId) msgId = String(info[9]?.ct || "");
+      if (msgId && isDuplicateDanmaku(`dm_${rid}_${msgId}`)) return;
+
       const text = String(info[1] || "");
       const uid = Number(info[2]?.[0] || 0);
       const uname = String(info[2]?.[1] || "观众");
@@ -4958,9 +5002,9 @@
       const stickerUrl = info[0]?.[13]?.url || "";
 
       const item = {
-        id: `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        id: msgId || `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
         type: "normal",
-        roomId: Number(roomId),
+        roomId: rid,
         roomLabel,
         uid,
         uname,
@@ -4974,10 +5018,13 @@
       enqueueDanmuRender(item);
     } else if (cmd === "SUPER_CHAT_MESSAGE" && packet.data) {
       const d = packet.data;
+      const scId = d.id ? `sc_${rid}_${d.id}` : "";
+      if (scId && isDuplicateDanmaku(scId)) return;
+
       const item = {
-        id: `sc_${d.id || Date.now()}`,
+        id: scId || `sc_${Date.now()}`,
         type: "sc",
-        roomId: Number(roomId),
+        roomId: rid,
         roomLabel,
         uname: d.user_info?.uname || "观众",
         text: d.message || "",
@@ -4993,19 +5040,56 @@
     }
   }
 
+  const activeRoomWsMap = new Map(); // realId -> WebSocket
+
   async function connectRoomDanmakuWs(roomId, delayMs = 0) {
     const rid = Number(roomId);
-    if (delayMs > 0) await sleep(delayMs);
     const inst = activeInstances.get(rid);
-    if (!inst || inst.ws) return;
+    if (!inst || inst.wsDestroyed || inst.ws || inst.wsConnecting) return;
+
+    if (inst.wsRetryTimer) {
+      clearTimeout(inst.wsRetryTimer);
+      inst.wsRetryTimer = null;
+    }
+
+    const seq = (inst.wsSeq = (inst.wsSeq || 0) + 1);
+    inst.wsConnecting = true;
+    const isStale = () =>
+      inst.wsDestroyed ||
+      activeInstances.get(rid) !== inst ||
+      inst.wsSeq !== seq ||
+      !state.watchingIds.some((x) => Number(x) === rid);
 
     try {
+      if (delayMs > 0) {
+        await sleep(delayMs);
+        if (isStale()) return;
+      }
+
       const realId = await resolveRealRoomId(rid);
+      if (isStale()) return;
       const nav = await getNavAndWbi().catch(() => ({ isLogin: false }));
+      if (isStale()) return;
       const qs = await encWbi({ id: realId, type: 0 });
+      if (isStale()) return;
       const json = await safeFetchJson(
         `https://api.live.bilibili.com/xlive/web-room/v1/index/getDanmuInfo?${qs}`,
       );
+      if (isStale()) return;
+
+      // 全局兜底：同一真实房间号只允许保留 1 条活跃 WS
+      const prevGlobalWs = activeRoomWsMap.get(realId);
+      if (prevGlobalWs) {
+        try {
+          prevGlobalWs.onopen = null;
+          prevGlobalWs.onmessage = null;
+          prevGlobalWs.onclose = null;
+          prevGlobalWs.onerror = null;
+          prevGlobalWs.close();
+        } catch (_) { }
+        activeRoomWsMap.delete(realId);
+      }
+
       const token = json.data?.token || "";
       const hostInfo = json.data?.host_list?.[0] || {
         host: "broadcastlv.chat.bilibili.com",
@@ -5017,8 +5101,15 @@
       );
       ws.binaryType = "arraybuffer";
       inst.ws = ws;
+      inst.wsRealId = realId;
+      inst.wsConnecting = false;
+      activeRoomWsMap.set(realId, ws);
 
       ws.onopen = () => {
+        if (isStale() || inst.ws !== ws || activeRoomWsMap.get(realId) !== ws) {
+          ws.close();
+          return;
+        }
         const uidMatch = document.cookie.match(/(?:^|;\s*)DedeUserID=(\d+)/);
         const uid = nav.isLogin && uidMatch ? Number(uidMatch[1]) : 0;
         ws.send(
@@ -5031,29 +5122,45 @@
             key: token,
           }),
         );
+        clearInterval(inst.wsHeartbeat);
         inst.wsHeartbeat = setInterval(() => {
-          if (ws.readyState === WebSocket.OPEN) ws.send(buildWsPacket(2));
+          if (inst.ws === ws && ws.readyState === WebSocket.OPEN) {
+            ws.send(buildWsPacket(2));
+          }
         }, 30000);
       };
 
       ws.onmessage = (ev) => {
+        if (isStale() || inst.ws !== ws || activeRoomWsMap.get(realId) !== ws)
+          return;
         if (ev.data instanceof ArrayBuffer) {
           parseWsBuffer(ev.data, rid);
         }
       };
 
       ws.onclose = () => {
-        clearInterval(inst.wsHeartbeat);
+        if (activeRoomWsMap.get(realId) === ws) {
+          activeRoomWsMap.delete(realId);
+        }
         if (inst.ws === ws) {
+          clearInterval(inst.wsHeartbeat);
+          inst.wsHeartbeat = null;
           inst.ws = null;
-          if (activeInstances.has(rid) && state.watchingIds.includes(rid)) {
+          if (!isStale()) {
             connectRoomDanmakuWs(rid, 3000);
           }
         }
       };
     } catch (_) {
-      if (activeInstances.has(rid) && state.watchingIds.includes(rid)) {
-        setTimeout(() => connectRoomDanmakuWs(rid, 0), 5000);
+      if (activeInstances.get(rid) === inst && inst.wsSeq === seq) {
+        inst.wsConnecting = false;
+        if (!isStale()) {
+          clearTimeout(inst.wsRetryTimer);
+          inst.wsRetryTimer = setTimeout(() => {
+            inst.wsRetryTimer = null;
+            connectRoomDanmakuWs(rid, 0);
+          }, 5000);
+        }
       }
     }
   }
@@ -7663,7 +7770,7 @@
               <div class="bw-room-ops bw-ops-even">
                 <button class="bw-mini-btn ${audioOnly ? "active" : ""}" data-mix-ao="${VOD_SLOT_ID}">${audioOnly ? "恢复画面" : "纯音频"}</button>
                 <button class="bw-mini-btn ${aPref.muted ? "danger" : ""}" data-mix-mute="${VOD_SLOT_ID}">${aPref.muted ? "已静音" : "静音"}</button>
-              </div>              
+              </div>
             </div>
           `;
       })()
