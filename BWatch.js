@@ -910,8 +910,13 @@
       if (!state.watchingIds.includes(rid)) {
         addWatchingRoom(rid);
       }
+      const prevFocused = Number(state.focusedRoomId || 0);
+      const prevSend = Number(state.dmSendRoomId || 0);
       state.mainRoomId = rid;
       state.focusedRoomId = rid;
+      if (!prevSend || prevSend === prevFocused) {
+        state.dmSendRoomId = rid;
+      }
       if (isRoomAudioOnly(rid) && !state.audioOccupyScreen) {
         getStreamPref(rid).audioOnly = false;
       }
@@ -5584,10 +5589,11 @@
   }
 
   function renderDanmakuHeaderOnly() {
+    const fallbackMain = Number(state.mainRoomId) || state.watchingIds[0] || 0;
+    const targetRid = Number(state.focusedRoomId || fallbackMain);
+
     const sel = document.getElementById("bw-dm-room-select");
     if (sel) {
-      const fallbackMain = Number(state.mainRoomId) || state.watchingIds[0] || 0;
-      const targetRid = Number(state.focusedRoomId || fallbackMain);
       sel.innerHTML =
         state.watchingIds
           .map((id) => {
