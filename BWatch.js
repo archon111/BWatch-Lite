@@ -1,7 +1,9 @@
 // ==UserScript==
 // @name         BWatch Lite - B站多路直播导播台
 // @namespace    https://live.bilibili.com/
-// @version      3.11.0
+// @version      3.11.1
+// @updateURL    https://raw.githubusercontent.com/archon111/BWatch-Lite/main/BWatch.js
+// @downloadURL  https://raw.githubusercontent.com/archon111/BWatch-Lite/main/BWatch.js
 // @description  B站多路直播导播台（入口：https://live.bilibili.com/bwatch），支持主站视频DASH原生流播放（倍速/CC字幕/画质/主屏/纯音频/合集选集）与多路直播导播
 // @match        https://live.bilibili.com/*
 // @connect      bilibili.com
@@ -573,6 +575,9 @@
   const lastLiveStatusMap = new Map();
   let liveBaselineReady = false;
   let liveMonitorTimer = null;
+  let liveMonitorInitTimer = null;
+  let liveCheckTail = Promise.resolve();
+  const pendingLiveChecks = new Map();
   const liveAlertLogs = [];
 
   let activePopupType = null;
@@ -3790,7 +3795,20 @@
 
   const autoWatchedInSession = new Set();
 
-  async function checkLiveStatusChanges(isBaseline = false) {
+  function checkLiveStatusChanges(isBaseline = false) {
+    // 仅合并同类待执行检测，执行期间的新请求留到下一轮。
+    if (pendingLiveChecks.has(isBaseline)) return pendingLiveChecks.get(isBaseline);
+
+    const check = liveCheckTail.then(() => {
+      pendingLiveChecks.delete(isBaseline);
+      return runLiveStatusCheck(isBaseline);
+    });
+    pendingLiveChecks.set(isBaseline, check);
+    liveCheckTail = check.catch((err) => console.warn("[BWatch] 开播状态检测失败", err));
+    return check;
+  }
+
+  async function runLiveStatusCheck(isBaseline) {
     const watchingIds = (state.watchingIds || []).map(Number).filter(Boolean);
     const hasWatching = watchingIds.length > 0;
     const hasAutoWatch = (state.savedRooms || []).some((r) =>
@@ -3944,7 +3962,11 @@
 
   function startLiveMonitorLoop() {
     if (liveMonitorTimer) clearInterval(liveMonitorTimer);
-    setTimeout(() => checkLiveStatusChanges(!liveBaselineReady), 3500);
+    if (liveMonitorInitTimer !== null) clearTimeout(liveMonitorInitTimer);
+    liveMonitorInitTimer = setTimeout(() => {
+      liveMonitorInitTimer = null;
+      checkLiveStatusChanges(!liveBaselineReady);
+    }, 3500);
     const intervalMs =
       Math.max(15, Number(state.notifyIntervalSec || 30)) * 1000;
     liveMonitorTimer = setInterval(
