@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BWatch Lite - B站多路直播导播台
 // @namespace    https://live.bilibili.com/
-// @version      3.15.0
+// @version      3.16.0
 // @updateURL    https://raw.githubusercontent.com/archon111/BWatch-Lite/main/BWatch.js
 // @downloadURL  https://raw.githubusercontent.com/archon111/BWatch-Lite/main/BWatch.js
 // @description  B站多路直播导播台（入口：https://live.bilibili.com/bwatch），支持主站视频DASH原生流播放（倍速/CC字幕/画质/主屏/纯音频/合集选集）与多路直播导播
@@ -789,6 +789,7 @@
     saveTimer = setTimeout(() => {
       saveTimer = null;
       GM_setValue(STORAGE_KEY, state);
+      if (state.sceneSession && state.activeTab === "layout") updateSceneIndicator();
     }, 150);
   }
 
@@ -5870,7 +5871,7 @@
       if (d.mode === "multi") panel.innerHTML += '<div id="bw-layout-picker"></div>';
       panel.innerHTML += `<div class="bw-map">${d.order.map(id => `<button data-thumb="${id}" class="${mainSelected(id)?"major":""}" title="${label(id)}">${d.locked.includes(id)?"🔒":mainSelected(id)?"★ ":""}${label(id)}</button>`).join("")}</div>
         <div class="bw-hint">拖动或依次点击两个缩略图换位${d.mode==="multi" ? "" : " · 拖动画面右下角调整大小"}</div>
-        <div class="bw-d-row">${button("保存布局","save")}${state.savedDirector ? button("恢复布局","load") : ""}</div>
+        ${state.sceneSession ? "" : `<div class="bw-d-row">${button("保存布局","save")}${state.savedDirector ? button("恢复布局","load") : ""}</div>`}
         ${d.mode==="multi" && d.mains.length && d.order.length > d.mains.length ? `<label class="bw-d-row">主屏 <output>${d.ratio}%</output><input type="range" min="30" max="90" value="${d.ratio}"></label>
         <div class="bw-d-row">${button("副屏滚动","scroll",d.scroll)}${button("全部可见","fit",!d.scroll)}</div>` : d.mode === "multi" ? "" : button("重新排列","pack")}
         <div class="bw-d-row">断流<select class="bw-select sm" data-policy>
@@ -6163,6 +6164,10 @@
         inst.wrapper.style.gridRow = "auto";
         if (inst.wrapper.parentNode !== audioPoolEl) {
           audioPoolEl.appendChild(inst.wrapper);
+        }
+        if ((inst.loadedAudioOnly != null && inst.loadedAudioOnly !== isRoomAudioOnly(rid)) ||
+            (inst.isLoadingStream && inst.inFlightAudioOnly !== isRoomAudioOnly(rid))) {
+          loadStreamIntoInstance(rid, true);
         }
         if (inst.video && inst.video.paused && (inst.player || inst.hls)) {
           inst.video.play().catch(() => { });
@@ -8560,6 +8565,397 @@
     });
   }
 
+  // ==================== 本地观看场景 ====================
+  // 白名单快照不包含请求头、播放地址、登录信息、弹幕草稿或发送目标。
+  const sceneFields = {
+    layout: "排列方式与主副屏比例", positions: "位置、大小与锁定",
+    rooms: "直播间列表", vod: "主站视频及分集", listen: "纯音频状态",
+    mix: "音量、增益、人声增强与总线", priority: "音频优先及免避让", chat: "弹幕显示设置",
+  };
+  const sceneStrategies = {
+    listen: "保留纯音频", replace: "完全替换", merge: "合并观看", background: "额外直播转纯音频",
+  };
+  const sceneKeys = Object.keys(sceneFields);
+  const sceneLibrary = state.scenes ||= [];
+  const sceneById = id => sceneLibrary.find(item => item.id === id);
+  const copyFields = (obj, keys) => Object.fromEntries(keys
+    .filter(key => obj[key] !== undefined).map(key => [key, structuredClone(obj[key])]));
+  const videoIdentity = vod => vod ? getVodCacheKey(vod) + "/" + (vod.page || 1) : "";
+
+  function captureScene(fields = sceneKeys) {
+    const data = {};
+    const ids = [...state.watchingIds];
+    if (hasActiveVod()) ids.push(VOD_SLOT_ID);
+    const bySource = read => Object.fromEntries(ids.map(id => [id, read(id)]));
+    if (fields.includes("layout")) {
+      data.layout = {
+        ...copyFields(state, ["layoutPreset", "layoutSubTab", "lastFocusPreset", "cols", "slots", "mainRoomId"]),
+        director: copyFields(director, ["mode", "mains", "ratio", "scroll", "layoutByCount", "subsOnly"]),
+      };
+    }
+    if (fields.includes("positions")) {
+      data.positions = copyFields(director, ["order", "locked", "grid", "canvas", "hiddenMains"]);
+    }
+    if (fields.includes("rooms")) data.rooms = [...state.watchingIds];
+    if (fields.includes("vod")) {
+      data.vod = hasActiveVod() ? copyFields(state.activeVod,
+        ["bvid", "aid", "cid", "page", "totalPages", "title", "partTitle", "author"]) : null;
+    }
+    if (fields.includes("listen")) {
+      data.listen = { occupy: state.audioOccupyScreen, sources: bySource(isRoomAudioOnly) };
+    }
+    if (fields.includes("mix")) {
+      data.mix = {
+        bus: copyFields(state, ["autoLevel", "levelTarget", "busLimit"]),
+        sources: bySource(id => copyFields(getAudioPref(id), ["volume", "pan", "muted", "voiceDb", "skipLevel"])),
+      };
+    }
+    if (fields.includes("priority")) {
+      data.priority = {
+        bus: copyFields(state, ["priorityRoom", "priorityIds", "audioOnlyExempt", "duckDepth"]),
+        sources: bySource(id => getAudioPref(id).duckMode || "auto"),
+      };
+    }
+    if (fields.includes("chat")) data.chat = copyFields(state, ["dmScope", "dmType", "dmAggregateIds"]);
+    return data;
+  }
+
+  // 先计算候选列表。冲突确认之前，不修改任何播放器或场景历史。
+  function scenePlan(data, strategy) {
+    const targets = data.rooms ?? state.watchingIds;
+    const extra = state.watchingIds.filter(id => !targets.includes(id));
+    const retain = extra.filter(id => strategy === "merge" || strategy === "background" ||
+      (strategy === "listen" && isRoomAudioOnly(id)));
+    const ids = [...new Set([...targets, ...retain])];
+    const video = "vod" in data ? data.vod : state.activeVod;
+    return {
+      ids, extra, video, strategy,
+      conflict: !!state.activeVod && videoIdentity(state.activeVod) !== videoIdentity(video),
+      signature: JSON.stringify([state.watchingIds, ids, videoIdentity(state.activeVod)]),
+    };
+  }
+
+  function sceneDialog(title, body) {
+    const dialog = document.createElement("dialog");
+    dialog.className = "bw-scene-dialog";
+    dialog.innerHTML = `<div class="bw-d-row"><b>${escapeHtml(title)}</b>
+      <button type="button" class="bw-mini-btn" data-dismiss aria-label="关闭">✕</button></div>${body}`;
+    document.body.appendChild(dialog);
+    dialog.querySelector("[data-dismiss]").onclick = () => dialog.close();
+    dialog.addEventListener("close", () => dialog.remove(), { once: true });
+    dialog.addEventListener("click", e => e.stopPropagation());
+    dialog.showModal();
+    return dialog;
+  }
+
+  function confirmScene(data, strategy, apply) {
+    const plan = scenePlan(data, strategy);
+    const overflow = plan.ids.length > MAX_WATCHING;
+    if (!overflow && !plan.conflict) return apply(plan);
+    const videoName = vod => vod ? escapeHtml(vod.title || getVodCacheKey(vod)) + " · P" + (vod.page || 1) : "关闭视频";
+    const dialog = sceneDialog("场景切换冲突", `
+      ${overflow ? `<p>合并后共 ${plan.ids.length} 路直播，含纯音频。请选择最多 ${MAX_WATCHING} 路。</p>
+        <div class="bw-scene-choices">${plan.ids.map((id, i) =>
+          `<label><input type="checkbox" data-keep="${id}" ${i < MAX_WATCHING ? "checked" : ""}>
+          ${plan.extra.includes(id) ? "当前" : "场景"} · ${escapeHtml(getRoomDisplayName(id))}</label>`).join("")}</div>` : ""}
+      ${plan.conflict ? `<p>主站视频仅有一个播放位置，请选择要保留的内容。</p>
+        <label><input type="radio" name="video" checked> 场景 · ${videoName(plan.video)}</label>
+        <label><input type="radio" name="video" data-keep-video> 当前 · ${videoName(state.activeVod)}</label>` : ""}
+      <div class="bw-d-row"><b data-count></b><button class="bw-mini-btn" data-cancel>取消</button>
+        <button class="bw-primary-btn" data-confirm>确认切换</button></div>`);
+    const selected = () => overflow ? [...dialog.querySelectorAll("[data-keep]:checked")].map(el => Number(el.dataset.keep)) : plan.ids;
+    const ok = dialog.querySelector("[data-confirm]");
+    dialog.onchange = () => {
+      const n = selected().length;
+      dialog.querySelector("[data-count]").textContent = "已选 " + n + " 路直播";
+      ok.disabled = n > MAX_WATCHING;
+    };
+    dialog.onchange();
+    dialog.querySelector("[data-cancel]").onclick = () => dialog.close();
+    ok.onclick = () => {
+      if (scenePlan(data, strategy).signature !== plan.signature) {
+        dialog.close();
+        showToast("播放列表已变化，请重新选择场景", true);
+        return;
+      }
+      plan.ids = selected();
+      plan.keepVideo = !!dialog.querySelector("[data-keep-video]:checked");
+      if (plan.keepVideo) plan.video = state.activeVod;
+      dialog.close();
+      apply(plan);
+    };
+  }
+
+  function restoreSceneLayout(data, plan) {
+    const visible = getVisibleStageItems();
+    const layout = data.layout;
+    const pos = data.positions;
+    const old = pos?.order || layout?.director.mains || [];
+    // 仅布局时优先匹配原房间，剩余位置依次分给当前画面。
+    const spare = visible.filter(id => !old.includes(id));
+    const map = new Map(old.map(id => [id, visible.includes(id) ? id : data.rooms ? null : spare.shift()]));
+    const remap = ids => ids.map(id => map.has(id) ? map.get(id) : id).filter(id => visible.includes(id));
+    if (layout) {
+      const { director: saved, ...classic } = layout;
+      Object.assign(state, classic);
+      Object.assign(director, saved);
+      director.mains = remap(saved.mains);
+      if (state.mainRoomId && !visible.includes(state.mainRoomId)) state.mainRoomId = visible[0] || null;
+    }
+    if (pos) {
+      director.order = remap(pos.order);
+      director.locked = remap(pos.locked);
+      director.hiddenMains = pos.hiddenMains || [];
+      for (const mode of ["grid", "canvas"]) {
+        director[mode] = Object.fromEntries(old.filter(id => map.get(id) && pos[mode][id])
+          .map(id => [map.get(id), pos[mode][id]]));
+      }
+    }
+    if (plan.strategy === "merge" && plan.extra.length && director.mode) {
+      director.mains = director.mains.filter(id => !plan.extra.includes(id));
+      if (!director.mains.length) director.mains = visible.filter(id => !plan.extra.includes(id)).slice(0, 2);
+    }
+  }
+
+  function applySceneData(snapshot, plan) {
+    const data = structuredClone(snapshot);
+    const changedVideo = videoIdentity(state.activeVod) !== videoIdentity(plan.video);
+    state.watchingIds = [...plan.ids];
+    if (changedVideo) {
+      state.activeVod = structuredClone(plan.video);
+      activeSeasonSectionIdx = 0;
+      document.getElementById("bw-vod-seek-preview-box")?.remove();
+      if (!state.activeVod) state.vodAudioOnly = false;
+    }
+    const ids = [...plan.ids];
+    if (hasActiveVod()) ids.push(VOD_SLOT_ID);
+    if (data.listen) state.audioOccupyScreen = data.listen.occupy;
+    if (data.mix) Object.assign(state, data.mix.bus);
+    if (data.priority) Object.assign(state, data.priority.bus);
+    for (const id of ids) {
+      if (id === VOD_SLOT_ID && plan.keepVideo) continue;
+      const listen = data.listen?.sources[id];
+      if (plan.strategy === "background" && plan.extra.includes(id)) getStreamPref(id).audioOnly = true;
+      else if (listen !== undefined) {
+        if (id === VOD_SLOT_ID) state.vodAudioOnly = listen;
+        else getStreamPref(id).audioOnly = listen;
+      }
+      if (data.mix?.sources[id]) Object.assign(getAudioPref(id), { skipLevel: id === VOD_SLOT_ID }, data.mix.sources[id]);
+      if (data.priority?.sources[id]) getAudioPref(id).duckMode = data.priority.sources[id];
+    }
+    if (data.chat) Object.assign(state, data.chat);
+    if (Array.isArray(state.dmAggregateIds)) state.dmAggregateIds = state.dmAggregateIds.filter(id => plan.ids.includes(id));
+    if (!plan.ids.includes(state.focusedRoomId)) state.focusedRoomId = plan.ids[0] || null;
+    if (!ids.includes(audioFocus)) audioFocus = null;
+    const pinned = mixKey(state.priorityRoom);
+    if (pinned && !ids.includes(pinned)) state.priorityRoom = "";
+    zoomSlot = canvasFront = null;
+    restoreSceneLayout(data, plan);
+    syncGridSlots();
+    if (changedVideo && state.activeVod) ensureActiveVodCollectionLoaded();
+    routeMixBus();
+    for (const [id, inst] of mixSources()) {
+      if (data.mix) resetLevel(inst);
+      applyRoomAudioState(id);
+      const mute = id === VOD_SLOT_ID ? document.querySelector(".bw-vod-mutebtn") : inst.btnMute;
+      if (mute) mute.textContent = getAudioPref(id).muted ? "🔇" : "🔊";
+    }
+    syncMixTimer();
+    updateMixer();
+    syncComposer();
+  }
+
+  // 历史只保留首次进入前的状态和上一次实际观看状态。快照内不嵌套场景库。
+  function sceneChanged(item) {
+    return JSON.stringify(captureScene(item.fields)) !== JSON.stringify(state.sceneSession?.baseline);
+  }
+
+  function refreshScenes() {
+    saveState();
+    if (state.activeTab === "layout") renderSidebarContent();
+  }
+
+  function switchScene(action, item) {
+    const session = state.sceneSession;
+    if (action === "exit") {
+      const daily = session.origin;
+      restoreSceneLayout({ layout: daily.layout, positions: daily.positions }, {});
+      state.sceneSession = null;
+      zoomSlot = canvasFront = null;
+      syncGridSlots();
+      refreshScenes();
+      return;
+    }
+    const previous = action === "back" ? session.previous : null;
+    const restore = action === "origin";
+    const target = restore ? null : previous ? sceneById(previous.id) : item;
+    if (!restore && !target) return;
+    const data = restore ? session.origin : previous ? previous.data : target.data;
+    const strategy = restore || previous || !data.rooms ? "replace" : target.strategy;
+    confirmScene(data, strategy, plan => {
+      const current = captureScene();
+      const origin = session?.origin || current;
+      const last = session && session.id !== target?.id
+        ? { id: session.id, data: current, baseline: session.baseline }
+        : session?.previous;
+      applySceneData(data, plan);
+      state.sceneSession = restore ? null : {
+        id: target.id, origin, previous: last || null,
+        baseline: previous ? previous.baseline : captureScene(target.fields),
+      };
+      refreshScenes();
+      showToast(restore ? "已恢复进入前状态" : "已应用场景 · " + target.name);
+    });
+  }
+
+  function editScene(item = null, copy = false) {
+    const fields = item?.fields || sceneKeys.slice(0, 2);
+    const dialog = sceneDialog(item && !copy ? "编辑场景" : "新建场景", `
+      <form>
+        <label>场景名称 <input class="bw-input" name="label" required maxlength="32" autocomplete="off"
+          placeholder="例如 比赛双视角" value="${escapeHtml(copy ? "" : item?.name)}"></label>
+        <div class="bw-d-row">${["仅布局","观看场景","完整场景"].map((name,i) =>
+          `<button type="button" class="bw-mini-btn" data-scope="${[2,5,8][i]}">${name}</button>`).join("")}</div>
+        <div class="bw-scene-choices">${sceneKeys.map(key =>
+          `<label><input type="checkbox" value="${key}" ${fields.includes(key) ? "checked" : ""}>${sceneFields[key]}</label>`).join("")}</div>
+        <label data-strategy>场景外的直播间
+          <select class="bw-select" name="strategy">${Object.entries(sceneStrategies).map(([key,label]) =>
+            `<option value="${key}">${label}</option>`).join("")}</select>
+        </label>
+        <p class="bw-hint">${item && !copy ? "已勾选的原内容保持不变，新增项目取自当前播放。取消勾选会移除对应内容。" : "保存当前勾选的内容。"} 场景仅保存在本地，不保存弹幕草稿和发送目标。</p>
+        <p role="alert"></p>
+        <button class="bw-primary-btn" type="submit">${item && !copy ? "保存设置" : "保存场景"}</button>
+      </form>`);
+    const form = dialog.querySelector("form");
+    const name = form.elements.label;
+    const strategy = form.elements.strategy;
+    strategy.value = item?.strategy || "listen";
+    const checks = [...form.querySelectorAll('input[type="checkbox"]')];
+    const selected = () => checks.filter(el => el.checked).map(el => el.value);
+    const reflect = () => {
+      const keys = selected();
+      form.querySelector("[data-strategy]").hidden = !keys.includes("rooms");
+      for (const btn of form.querySelectorAll("[data-scope]")) {
+        btn.classList.toggle("active", keys.join() === sceneKeys.slice(0, Number(btn.dataset.scope)).join());
+      }
+    };
+    form.onchange = reflect;
+    form.querySelectorAll("[data-scope]").forEach(btn => {
+      btn.onclick = () => {
+        checks.forEach((el, i) => { el.checked = i < Number(btn.dataset.scope); });
+        reflect();
+      };
+    });
+    reflect();
+    name.focus();
+    form.onsubmit = e => {
+      e.preventDefault();
+      const label = name.value.trim();
+      const keys = selected();
+      const error = form.querySelector('[role="alert"]');
+      if (!label || !keys.length) {
+        error.textContent = "请填写名称并勾选至少一项";
+        return;
+      }
+      const existing = copy ? null : item;
+      if (sceneLibrary.some(s => s !== existing && s.name === label)) {
+        error.textContent = "已有同名场景，请换一个名称";
+        return;
+      }
+      const data = captureScene(keys);
+      if (existing) Object.assign(data, copyFields(existing.data, keys));
+      const entry = existing || { id: (state.sceneSerial = (state.sceneSerial || 0) + 1) };
+      Object.assign(entry, { name: label, fields: keys, strategy: strategy.value, data });
+      if (!existing) sceneLibrary.push(entry);
+      const session = state.sceneSession;
+      if (session && copy) {
+        session.previous = { id: session.id, data: captureScene(), baseline: session.baseline };
+        session.id = entry.id;
+        session.baseline = structuredClone(data);
+      } else if (session && existing) {
+        for (const ref of [session, session.previous]) {
+          if (ref?.id === entry.id) ref.baseline = { ...structuredClone(data), ...copyFields(ref.baseline, keys) };
+        }
+      }
+      dialog.close();
+      refreshScenes();
+      showToast("已保存场景 · " + label);
+    };
+  }
+
+  function manageScenes() {
+    const dialog = sceneDialog("管理场景", sceneLibrary.map((item, index) =>
+      `<div class="bw-scene-item"><b>${escapeHtml(item.name)}</b>
+        <span class="bw-hint">${item.fields.map(key => sceneFields[key]).join("、")}</span>
+        <div class="bw-d-row">
+          <button class="bw-mini-btn" data-edit="${index}">编辑名称和范围</button>
+          <button class="bw-mini-btn danger" data-delete="${index}" ${state.sceneSession?.id === item.id ? "disabled" : ""}>删除</button>
+          ${state.sceneSession?.id === item.id ? "请先退出当前场景再删除" : ""}
+        </div></div>`).join(""));
+    dialog.onclick = e => {
+      const { edit, delete: remove } = e.target.dataset;
+      if (edit !== undefined) {
+        dialog.close();
+        editScene(sceneLibrary[edit]);
+      }
+      if (remove !== undefined) {
+        const item = sceneLibrary[remove];
+        if (!item || state.sceneSession?.id === item.id || !window.confirm("删除场景「" + item.name + "」？")) return;
+        if (state.sceneSession?.previous?.id === item.id) state.sceneSession.previous = null;
+        sceneLibrary.splice(Number(remove), 1);
+        dialog.close();
+        refreshScenes();
+        if (sceneLibrary.length) manageScenes();
+      }
+    };
+  }
+
+  function renderScenes(container) {
+    const session = state.sceneSession;
+    const active = sceneById(session?.id);
+    const previous = sceneById(session?.previous?.id);
+    const bar = document.createElement("section");
+    bar.className = "bw-scenes";
+    bar.innerHTML = `<div class="bw-d-row"><b>观看场景</b>
+        <button class="bw-mini-btn" data-scene="new">＋ 新建</button>
+        ${sceneLibrary.length ? '<button class="bw-mini-btn" data-scene="manage">管理</button>' : ""}
+      </div>
+      ${sceneLibrary.length ? `<div class="bw-d-row">${sceneLibrary.map((item, i) =>
+        `<button class="bw-mini-btn ${active === item ? "active" : ""}" data-use="${i}" title="${escapeHtml(item.name)}">${escapeHtml(item.name)}</button>`).join("")}</div>` : ""}
+      ${active ? `<div class="bw-d-row"><b>${escapeHtml(active.name)} <span data-dirty></span></b>
+        <button class="bw-mini-btn" data-scene="save">保存修改</button>
+        <button class="bw-mini-btn" data-scene="copy">另存为</button>
+        <button class="bw-mini-btn" data-scene="reset">重新应用</button></div>
+        <div class="bw-d-row">
+          ${previous ? `<button class="bw-mini-btn" data-scene="back" title="${escapeHtml(previous.name)}">返回上一场景</button>` : ""}
+          <button class="bw-mini-btn" data-scene="exit" title="保留当前播放，恢复日常排列">退出场景</button>
+          <button class="bw-mini-btn" data-scene="origin">恢复进入前状态</button>
+        </div>` : ""}`;
+    bar.onclick = e => {
+      const { scene, use } = e.target.dataset;
+      if (use !== undefined && sceneLibrary[use] !== active) switchScene("use", sceneLibrary[use]);
+      if (scene === "new") editScene();
+      if (scene === "manage") manageScenes();
+      if (!active) return;
+      if (scene === "save") {
+        active.data = captureScene(active.fields);
+        session.baseline = structuredClone(active.data);
+        refreshScenes();
+        showToast("已保存修改 · " + active.name);
+      }
+      if (scene === "copy") editScene(active, true);
+      if (["reset", "exit", "back", "origin"].includes(scene)) switchScene(scene, active);
+    };
+    container.prepend(bar);
+    updateSceneIndicator();
+  }
+
+  function updateSceneIndicator() {
+    const el = document.querySelector(".bw-scenes [data-dirty]");
+    const item = sceneById(state.sceneSession?.id);
+    if (el && item) el.textContent = sceneChanged(item) ? "● 已修改" : "";
+  }
+
   function renderLayoutTab(container) {
     const presets =
       state.layoutSubTab === "focus" ? FOCUS_PRESETS : EQUAL_PRESETS;
@@ -8591,6 +8987,7 @@
     `;
 
     renderDirector(container);
+    renderScenes(container);
     container.querySelectorAll("[data-layout-sub]").forEach((b) => {
       b.addEventListener("click", () => {
         state.layoutSubTab = b.dataset.layoutSub;
@@ -9410,6 +9807,20 @@
       .bw-mini-btn.follow-on { background: #064e3b; border-color: #10b981; color: #a7f3d0; }
       .bw-mini-btn.notify-on { background: #78350f; border-color: #f59e0b; color: #fde68a; }
       .bw-mini-btn.danger:hover { background: #991b1b; border-color: #ef4444; color: #fff; }
+      .bw-scenes, .bw-scene-item { display:grid; gap:8px; min-width:0; overflow-wrap:anywhere; padding-bottom:10px; border-bottom:1px solid #293750; flex:none; }
+      .bw-scenes [data-use] { max-width:100%; overflow:hidden; text-overflow:ellipsis; }
+      .bw-scenes [data-dirty] { color:#fbbf24; font-size:11px; }
+      .bw-scene-dialog { margin:auto; background:#131b2b; color:#e2e8f0; border:1px solid #354767; border-radius:14px; width:min(450px,94vw); max-height:88vh; padding:18px; overflow:auto; box-shadow:0 16px 64px #0007; }
+      .bw-scene-dialog::backdrop { background:#050812ac; }
+      .bw-scene-dialog[open], .bw-scene-dialog form, .bw-scene-choices { display:grid; gap:12px; }
+      .bw-scene-dialog > .bw-d-row { font-size:15px; }
+      .bw-scene-dialog label:not([hidden]) { display:flex; gap:8px; align-items:center; overflow-wrap:anywhere; }
+      .bw-scene-dialog .bw-input, .bw-scene-dialog .bw-select { flex:1; min-width:0; }
+      .bw-scene-dialog input { accent-color:#3b82f6; }
+      .bw-scene-dialog [role=alert] { color:#fca5a5; }
+      .bw-scene-dialog [role=alert]:empty { display:none; }
+      .bw-scene-choices { border-radius:8px; padding:12px; background:#0c1220; }
+      .bw-scene-dialog button:disabled { opacity:.5; cursor:default; }
 
       .bw-filter-bar { display: flex; gap: 5px; align-items: center; flex-shrink: 0; flex-wrap: wrap; }
       .bw-filter-bar .bw-input { flex: 1; min-width: 120px; }
