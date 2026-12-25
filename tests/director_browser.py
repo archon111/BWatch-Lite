@@ -1,14 +1,14 @@
 """Offline browser regression tests. Run with Python, Playwright and installed Chrome."""
 from pathlib import Path
-import re
 
 from playwright.sync_api import sync_playwright
 
 
 # Only the test page substitutes the player/network boundaries. Use the production
 # layout, buttons, status parser, polling, removal and persistence paths.
-SOURCE = (Path(__file__).resolve().parents[1] / "BWatch.js").read_text(encoding="utf-8")
-SOURCE = re.sub(r'<link rel="preconnect".*?>', '', SOURCE)
+RELEASE = (Path(__file__).resolve().parents[1] / "BWatch.js").read_text(encoding="utf-8")
+MOUNT = "//! src/main.js | mount BWatch"
+assert RELEASE.count(MOUNT) == 1, "Missing or ambiguous mount marker in BWatch.js"
 MOCK = """
   startLiveMonitorLoop = connectRoomDanmakuWs = () => {};
   safeFetchJson = async () => ({code: 0, data: {by_room_ids: window.statuses}});
@@ -21,22 +21,48 @@ MOCK = """
   window.app = {state, director, activeInstances, interruptions, markInterrupted,
     clearInterruption, addWatchingRoom, removeWatchingRoom, syncGridSlots,
     handleWatchedRoomOffline, runLiveStatusCheck, renderSidebarContent, directorBoxes};
-  injectStylesAndMountShell();
 """
-SOURCE = SOURCE.replace("  injectStylesAndMountShell();", MOCK)
-SOURCE = SOURCE.replace("window.stop();", "").replace("test(location.pathname)", 'test("/bwatch")')
+SOURCE = RELEASE.replace(MOUNT, MOCK)
+URL = "https://bwatch.invalid/bwatch"
+
+
+def offline(route):
+    if route.request.url in (URL, URL + "-other"):
+        route.fulfill(content_type="text/html", body="<body>Offline test</body>")
+    else:
+        route.abort()
+
+
+def check_release(page):
+    """Run both real entry paths without patching the generated script."""
+    page.goto(URL + "-other")
+    page.evaluate(RELEASE)
+    assert page.locator("#bwatch-launcher").count() == 1
+    assert page.locator("#bw-grid").count() == 0
+    page.goto(URL)
+    page.evaluate("""() => {
+      window.GM_getValue = () => ({activeTab:"layout", watchingIds:[], savedRooms:[],
+                                   notifyAllFollowing:false});
+      window.GM_setValue = () => {};
+      window.GM_xmlhttpRequest = () => { throw Error("unexpected request"); };
+    }""")
+    page.evaluate(RELEASE)
+    assert page.locator("#bw-grid").count() == 1
+    assert page.locator("#bwatch-launcher").count() == 0
+    assert page.evaluate("typeof window.app === 'undefined'")
 
 
 def run(page):
     errors = []
     page.on("pageerror", lambda error: errors.append(str(error)))
     page.set_default_timeout(3000)
-    page.route("**/*", lambda route: route.abort())
+    page.route("**/*", offline)
+    check_release(page)
     evaluate = page.evaluate
     click = page.click
 
     def open_rooms(n, mains, saved=None):
-        page.goto("about:blank")
+        page.goto(URL)
         evaluate("""config => {
           window.GM_getValue = () => config;
           window.GM_setValue = (_, value) => window.saved = structuredClone(value);
@@ -49,6 +75,7 @@ def run(page):
                          "pairDirection": "vertical"},
         })
         evaluate(SOURCE)
+        assert evaluate("!!window.app && !!app.directorBoxes")
 
     def poll(statuses):
         evaluate("""statuses => {
