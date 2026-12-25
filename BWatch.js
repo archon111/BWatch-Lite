@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BWatch Lite - B站多路直播导播台
 // @namespace    https://live.bilibili.com/
-// @version      3.11.1
+// @version      3.11.2
 // @updateURL    https://raw.githubusercontent.com/archon111/BWatch-Lite/main/BWatch.js
 // @downloadURL  https://raw.githubusercontent.com/archon111/BWatch-Lite/main/BWatch.js
 // @description  B站多路直播导播台（入口：https://live.bilibili.com/bwatch），支持主站视频DASH原生流播放（倍速/CC字幕/画质/主屏/纯音频/合集选集）与多路直播导播
@@ -557,8 +557,7 @@
   const scHistory = [];
   let pendingDmBatch = [];
   let dmRafScheduled = false;
-  let followingCache = [];
-  let followingCacheTs = 0;
+  let followingView = null;
   let roomFilterKeyword = "";
   let roomStatusFilter = "all";
   let vodSearchResults = [];
@@ -3470,17 +3469,9 @@
     return saved?.uname || `直播间 ${rid}`;
   }
 
-  async function fetchFollowingLive(force = false) {
-    if (
-      !force &&
-      followingCache.length > 0 &&
-      Date.now() - followingCacheTs < 25000
-    ) {
-      return followingCache;
-    }
-
+  async function fetchFollowingPage(page) {
     const url =
-      "https://api.live.bilibili.com/xlive/web-ucenter/user/following?page=1&page_size=50&ignoreRecord=1&hit_ab=true";
+      `https://api.live.bilibili.com/xlive/web-ucenter/user/following?page=${page}&page_size=50&ignoreRecord=1&hit_ab=true`;
     const json = await safeFetchJson(url);
     if (json.code !== 0) {
       throw new Error(json.message || "获取关注列表失败，请确认已登录 B站");
@@ -3513,9 +3504,11 @@
       })
       .filter((x) => Boolean(x.room_id));
 
-    followingCache = list;
-    followingCacheTs = Date.now();
-    return list;
+    const more = json.data?.has_more;
+    const pages = Number(json.data?.total_page);
+    const hasMore = rawItems.length > 0 &&
+      (more != null ? Boolean(Number(more)) : !pages || page < pages);
+    return { list, hasMore };
   }
 
   async function fetchBatchRoomsStatus(roomIds) {
@@ -3906,7 +3899,7 @@
 
     if (state.notifyAllFollowing) {
       try {
-        const liveFollowings = await fetchFollowingLive(true);
+        const { list: liveFollowings } = await fetchFollowingPage(1);
         const liveSet = new Set(liveFollowings.map((x) => Number(x.room_id)));
 
         for (const item of liveFollowings) {
@@ -5960,6 +5953,10 @@
     const container = document.getElementById("bw-sb-content");
     if (!container) return;
 
+    if (followingView && (state.activeTab !== "rooms" || state.roomSubTab !== "following")) {
+      followingView.observer.disconnect();
+      followingView = null;
+    }
     container.className = `bw-sb-content tab-${state.activeTab}`;
 
     if (state.activeTab === "rooms") {
@@ -6179,6 +6176,142 @@
       autoWatch: false,
     };
   }
+  function renderFollowingTab(container, subTabsHtml) {
+    if (followingView) {
+      followingView.refresh(subTabsHtml);
+      return;
+    }
+    const rooms = new Map();
+    const view = followingView = { page: 0, loading: false, hasMore: true, error: "" };
+    container.innerHTML = `${subTabsHtml}
+      <div class="bw-room-grid"></div>
+      <div class="bw-follow-footer">
+        <span></span>
+        <button type="button" class="bw-mini-btn active">加载更多</button>
+      </div>`;
+    bindRoomSubEvents(container);
+    const grid = container.querySelector(".bw-room-grid");
+    const footer = container.querySelector(".bw-follow-footer");
+    const status = footer.querySelector("span");
+    const button = footer.querySelector("button");
+    function renderCard(r) {
+      const watching = state.watchingIds.includes(r.room_id);
+      const savedItem = state.savedRooms.find(
+        (s) => Number(s.room_id) === r.room_id,
+      );
+      const notifyOn = Boolean(savedItem?.notify);
+      return `
+        <div class="bw-room-card ${watching ? "watching" : ""}">
+          <div class="bw-room-head">
+            <img class="bw-avatar" loading="lazy" src="${escapeHtml(formatAvatarUrl(r.face))}" alt="" />
+            <div class="bw-room-info">
+              <div class="bw-room-name">${escapeHtml(r.uname)} <span class="bw-badge-live">LIVE</span></div>
+              <div class="bw-room-title">${escapeHtml(r.title)}</div>
+            </div>
+          </div>
+          <div class="bw-room-ops bw-ops-even">
+            <button class="bw-mini-btn ${notifyOn ? "notify-on" : ""}" data-pin-follow="${r.room_id}" title="切换开播提醒">${notifyOn ? "🔔 已设" : "🔔 提醒"}</button>
+            <button class="bw-mini-btn ${watching ? "active" : ""}" data-toggle-follow="${r.room_id}">${watching ? "观看中" : "观看"}</button>
+          </div>
+        </div>
+      `;
+    }
+
+    view.refresh = (tabs) => {
+      const top = container.scrollTop;
+      container.querySelector(".bw-subtabs").outerHTML = tabs;
+      bindRoomSubEvents(container);
+      grid.innerHTML = Array.from(rooms.values(), renderCard).join("");
+      container.scrollTop = top;
+    };
+
+    grid.addEventListener("click", (event) => {
+      const button = event.target.closest("[data-pin-follow], [data-toggle-follow]");
+      if (!button) return;
+      const rid = Number(button.dataset.pinFollow || button.dataset.toggleFollow);
+      const item = rooms.get(rid);
+      if (!item) return;
+      if (button.dataset.pinFollow) {
+        const exist = state.savedRooms.find(
+          (s) => Number(s.room_id) === rid,
+        );
+        if (exist) {
+          exist.notify = !exist.notify;
+          showToast(
+            exist.notify
+              ? `已开启 ${exist.uname} 开播提醒`
+              : `已关闭 ${exist.uname} 开播提醒`,
+          );
+        } else {
+          state.savedRooms.unshift(
+            Object.assign({ notify: true, autoWatch: false }, item),
+          );
+          state.savedRooms = normalizeSavedRooms(state.savedRooms);
+          lastLiveStatusMap.set(rid, 1);
+          showToast(`已开启 ${item.uname} 开播提醒`);
+        }
+        saveState();
+        renderSidebarContent();
+      } else {
+        if (!state.savedRooms.some((s) => Number(s.room_id) === rid)) {
+          state.savedRooms.push(
+            Object.assign({ notify: true, autoWatch: false }, item),
+          );
+          state.savedRooms = normalizeSavedRooms(state.savedRooms);
+          lastLiveStatusMap.set(rid, 1);
+        }
+        if (state.watchingIds.includes(rid)) removeWatchingRoom(rid);
+        else addWatchingRoom(rid);
+      }
+    });
+
+    function updateFooter() {
+      const count = `已加载 ${rooms.size} 个直播间`;
+      status.textContent = view.error || (view.loading ? "正在加载关注直播间…"
+        : view.hasMore ? count : rooms.size ? `${count} · 已到底` : "当前暂无关注主播开播");
+      button.hidden = view.loading || !view.hasMore;
+      button.textContent = view.error ? "重试" : "加载更多";
+    }
+
+    async function loadMore() {
+      if (view !== followingView || view.loading || !view.hasMore) return;
+      view.observer.disconnect();
+      view.loading = true;
+      view.error = "";
+      let added = 0;
+      updateFooter();
+      try {
+        const result = await fetchFollowingPage(view.page + 1);
+        if (view !== followingView) return;
+        const batch = new Map();
+        for (const room of result.list) {
+          if (!rooms.has(room.room_id)) batch.set(room.room_id, room);
+        }
+        grid.insertAdjacentHTML("beforeend", Array.from(batch.values(), renderCard).join(""));
+        for (const [rid, room] of batch) rooms.set(rid, room);
+        added = batch.size;
+        view.page++;
+        view.hasMore = result.hasMore;
+      } catch (err) {
+        view.error = err.message || "获取关注列表失败";
+      } finally {
+        view.loading = false;
+        if (view === followingView) {
+          updateFooter();
+          // 没有新增直播间时只允许手动继续，避免连续扫描未开播的关注列表。
+          if (added && view.hasMore) view.observer.observe(footer);
+        }
+      }
+    }
+
+    button.addEventListener("click", loadMore);
+    view.observer = new IntersectionObserver((entries) => {
+      if (footer.isConnected && entries.some((entry) => entry.isIntersecting)) loadMore();
+    }, { root: container, rootMargin: "0px 0px 160px 0px" });
+    container.scrollTop = 0;
+    loadMore();
+  }
+
   function renderRoomsTab(container) {
     state.savedRooms = normalizeSavedRooms(state.savedRooms);
     const unreadCount = liveAlertLogs.filter((x) => !x.read).length;
@@ -6624,109 +6757,7 @@
         });
       });
     } else if (state.roomSubTab === "following") {
-      container.innerHTML = `${subTabsHtml}<div class="bw-pop-loading">正在获取正在直播的 B站关注主播…</div>`;
-      bindRoomSubEvents(container);
-
-      fetchFollowingLive(true)
-        .then((list) => {
-          if (state.activeTab !== "rooms" || state.roomSubTab !== "following")
-            return;
-          const cards =
-            list.length === 0
-              ? `<div class="bw-pop-loading">当前暂无关注主播开播</div>`
-              : `<div class="bw-room-grid">` +
-              list
-                .map((r) => {
-                  const watching = state.watchingIds.includes(r.room_id);
-                  const savedItem = state.savedRooms.find(
-                    (s) => Number(s.room_id) === r.room_id,
-                  );
-                  const notifyOn = Boolean(savedItem?.notify);
-                  return `
-                <div class="bw-room-card ${watching ? "watching" : ""}">
-                  <div class="bw-room-head">
-                    <img class="bw-avatar" src="${formatAvatarUrl(r.face)}" alt="" />
-                    <div class="bw-room-info">
-                      <div class="bw-room-name">${escapeHtml(r.uname)} <span class="bw-badge-live">LIVE</span></div>
-                      <div class="bw-room-title">${escapeHtml(r.title)}</div>
-                    </div>
-                  </div>
-                  <div class="bw-room-ops bw-ops-even">
-                    <button class="bw-mini-btn ${notifyOn ? "notify-on" : ""}" data-pin-follow="${r.room_id}" title="切换开播提醒">${notifyOn ? "🔔 已设" : "🔔 提醒"}</button>
-                    <button class="bw-mini-btn ${watching ? "active" : ""}" data-toggle-follow="${r.room_id}">${watching ? "观看中" : "观看"}</button>
-                  </div>
-                </div>
-              `;
-                })
-                .join("") +
-              `</div>`;
-          container.innerHTML = `${subTabsHtml}${cards}`;
-          bindRoomSubEvents(container);
-
-          container.querySelectorAll("[data-pin-follow]").forEach((b) => {
-            b.addEventListener("click", () => {
-              const rid = Number(b.dataset.pinFollow);
-              const item = list.find((x) => x.room_id === rid);
-              if (!item) return;
-              const exist = state.savedRooms.find(
-                (s) => Number(s.room_id) === rid,
-              );
-              if (exist) {
-                exist.notify = !exist.notify;
-                showToast(
-                  exist.notify
-                    ? `已开启 ${exist.uname} 开播提醒`
-                    : `已关闭 ${exist.uname} 开播提醒`,
-                );
-              } else {
-                state.savedRooms.unshift(
-                  Object.assign({ notify: true, autoWatch: false }, item),
-                );
-                state.savedRooms = normalizeSavedRooms(state.savedRooms);
-                lastLiveStatusMap.set(rid, 1);
-                showToast(`已开启 ${item.uname} 开播提醒`);
-              }
-              saveState();
-              renderSidebarContent();
-            });
-          });
-
-          container.querySelectorAll("[data-toggle-follow]").forEach((b) => {
-            b.addEventListener("click", () => {
-              const rid = Number(b.dataset.toggleFollow);
-              const item = list.find((x) => x.room_id === rid);
-              if (
-                item &&
-                !state.savedRooms.some((s) => Number(s.room_id) === rid)
-              ) {
-                state.savedRooms.push(
-                  Object.assign({ notify: true, autoWatch: false }, item),
-                );
-                state.savedRooms = normalizeSavedRooms(state.savedRooms);
-                lastLiveStatusMap.set(rid, 1);
-              }
-              if (state.watchingIds.includes(rid)) removeWatchingRoom(rid);
-              else addWatchingRoom(rid);
-            });
-          });
-        })
-        .catch((err) => {
-          if (state.activeTab !== "rooms" || state.roomSubTab !== "following")
-            return;
-          container.innerHTML = `
-          ${subTabsHtml}
-          <div class="bw-pop-error">
-            ${escapeHtml(err.message || "获取关注列表失败")}
-            <div style="margin-top:8px;">
-              <button type="button" class="bw-mini-btn active" id="bw-retry-following">重新加载</button>
-            </div>
-          </div>
-        `;
-          bindRoomSubEvents(container);
-          container
-            .querySelector("#bw-retry-following")
-            ?.addEventListener("click", () => renderSidebarContent());
-        });
+      renderFollowingTab(container, subTabsHtml);
     } else if (state.roomSubTab === "alerts") {
       liveAlertLogs.forEach((x) => {
         x.read = true;
@@ -7455,6 +7486,11 @@
   function bindRoomSubEvents(container) {
     container.querySelectorAll("[data-room-sub]").forEach((btn) => {
       btn.addEventListener("click", () => {
+        // 再次点击「关注开播」时从首页刷新。
+        if (followingView && btn.dataset.roomSub === "following") {
+          followingView.observer.disconnect();
+          followingView = null;
+        }
         state.roomSubTab = btn.dataset.roomSub;
         saveState();
         renderSidebarContent();
@@ -8327,6 +8363,10 @@
 
       .bw-filter-bar { display: flex; gap: 5px; align-items: center; flex-shrink: 0; flex-wrap: wrap; }
       .bw-filter-bar .bw-input { flex: 1; min-width: 120px; }
+      .bw-follow-footer {
+        display: flex; align-items: center; justify-content: center; gap: 8px;
+        flex-shrink: 0; padding: 8px; color: #9ca3af; font-size: 12px;
+      }
       .bw-room-grid, .bw-mixer-grid, .bw-settings-grid, .bw-vod-list { display: flex; flex-direction: column; gap: 8px; }
       .bw-room-card, .bw-vod-item {
         display: flex; flex-direction: column; align-items: stretch; gap: 6px;
