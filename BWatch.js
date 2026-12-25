@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BWatch Lite - B站多路直播导播台
 // @namespace    https://live.bilibili.com/
-// @version      3.11.2
+// @version      3.11.3
 // @updateURL    https://raw.githubusercontent.com/archon111/BWatch-Lite/main/BWatch.js
 // @downloadURL  https://raw.githubusercontent.com/archon111/BWatch-Lite/main/BWatch.js
 // @description  B站多路直播导播台（入口：https://live.bilibili.com/bwatch），支持主站视频DASH原生流播放（倍速/CC字幕/画质/主屏/纯音频/合集选集）与多路直播导播
@@ -3470,8 +3470,9 @@
   }
 
   async function fetchFollowingPage(page) {
+    // 请求 50 条时接口会重复返回首页，使用实测可翻页的每页 10 条。
     const url =
-      `https://api.live.bilibili.com/xlive/web-ucenter/user/following?page=${page}&page_size=50&ignoreRecord=1&hit_ab=true`;
+      `https://api.live.bilibili.com/xlive/web-ucenter/user/following?page=${page}&page_size=10&ignoreRecord=1&hit_ab=true`;
     const json = await safeFetchJson(url);
     if (json.code !== 0) {
       throw new Error(json.message || "获取关注列表失败，请确认已登录 B站");
@@ -3505,10 +3506,11 @@
       .filter((x) => Boolean(x.room_id));
 
     const more = json.data?.has_more;
-    const pages = Number(json.data?.total_page);
+    const pages = Number(json.data?.totalPage ?? json.data?.total_page);
+    const liveCount = Number(json.data?.live_count ?? NaN);
     const hasMore = rawItems.length > 0 &&
       (more != null ? Boolean(Number(more)) : !pages || page < pages);
-    return { list, hasMore };
+    return { list, hasMore, liveCount };
   }
 
   async function fetchBatchRoomsStatus(roomIds) {
@@ -6291,7 +6293,8 @@
         for (const [rid, room] of batch) rooms.set(rid, room);
         added = batch.size;
         view.page++;
-        view.hasMore = result.hasMore;
+        view.hasMore = result.hasMore &&
+          !(result.liveCount >= 0 && rooms.size >= result.liveCount);
       } catch (err) {
         view.error = err.message || "获取关注列表失败";
       } finally {
