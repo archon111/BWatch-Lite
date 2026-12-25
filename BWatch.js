@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BWatch Lite - B站多路直播导播台
 // @namespace    https://live.bilibili.com/
-// @version      3.13.1
+// @version      3.14.0
 // @updateURL    https://raw.githubusercontent.com/archon111/BWatch-Lite/main/BWatch.js
 // @downloadURL  https://raw.githubusercontent.com/archon111/BWatch-Lite/main/BWatch.js
 // @description  B站多路直播导播台（入口：https://live.bilibili.com/bwatch），支持主站视频DASH原生流播放（倍速/CC字幕/画质/主屏/纯音频/合集选集）与多路直播导播
@@ -504,6 +504,14 @@
   };
 
   let state = Object.assign({}, defaultState, GM_getValue(STORAGE_KEY, {}));
+  const director = state.director = Object.assign({
+    mode: "", mains: [], order: [], locked: [], ratio: 70, scroll: false,
+    failover: "hold", seconds: 60, grid: {}, canvas: {},
+  }, state.director);
+  let zoomSlot = null, canvasFront = null, audioFocus = null;
+  const interruptions = new Map();
+  const draft = { room: 0, text: "", busy: false };
+  if (!Array.isArray(state.priorityIds)) state.priorityIds = [];
   if (!["left", "right", "top", "bottom"].includes(state.sidebarDock))
     state.sidebarDock = "left";
   if (!["rooms", "vod"].includes(state.quickSubTab))
@@ -914,6 +922,10 @@
   }
 
   function setMainSlot(slotId, autoSwitchToFocusLayout = false) {
+    if (director.mode && getVisibleStageItems().includes(slotId)) {
+      toggleMain(slotId);
+      return;
+    }
     if (slotId === VOD_SLOT_ID) {
       if (!hasActiveVod()) return;
       state.mainRoomId = VOD_SLOT_ID;
@@ -926,20 +938,16 @@
       if (!state.watchingIds.includes(rid)) {
         addWatchingRoom(rid);
       }
-      const prevFocused = Number(state.focusedRoomId || 0);
-      const prevSend = Number(state.dmSendRoomId || 0);
       state.mainRoomId = rid;
       state.focusedRoomId = rid;
-      if (!prevSend || prevSend === prevFocused) {
-        state.dmSendRoomId = rid;
-      }
+      audioFocus = rid;
       if (isRoomAudioOnly(rid) && !state.audioOccupyScreen) {
         getStreamPref(rid).audioOnly = false;
       }
     }
 
     if (
-      autoSwitchToFocusLayout &&
+      !director.mode && autoSwitchToFocusLayout &&
       getVisibleStageItems().length > 1
     ) {
       const visibleCount = getVisibleStageItems().length;
@@ -1044,8 +1052,14 @@
     mixBus.enabled = state.busLimit;
   }
 
-  function priorityId() {
-    return mixKey(state.priorityRoom === "main" ? state.mainRoomId : state.priorityRoom);
+  function priorityIds() {
+    const mode = state.priorityRoom;
+    const mains = director.mode ? director.mains : [mixKey(state.mainRoomId)];
+    if (mode === "all") return mains;
+    if (mode === "focus") return [audioFocus ?? Number(state.focusedRoomId)];
+    if (mode === "multi") return state.priorityIds;
+    if (String(mode).startsWith("slot:")) return [mains[Number(mode.slice(5))]];
+    return [mode === "main" ? mains[0] : mixKey(mode)];
   }
 
   function isDuckExempt(id) {
@@ -1080,17 +1094,17 @@
   // 在手动增益之后、自动补偿和避让之前测量，避免压低音量后均衡器反向抬升。
   function updateMixer() {
     if (audioCtx?.state !== "running") return;
-    const priority = priorityId();
+    const priority = priorityIds();
     const now = audioCtx.currentTime;
     let duck = false;
     for (const [rid, inst] of mixSources()) {
       if (!inst.autoGain) continue;
-      if (rid !== priority) inst.holdUntil = 0;
+      if (!priority.includes(rid)) inst.holdUntil = 0;
       const pref = getAudioPref(rid);
       const balance = state.autoLevel && !pref.skipLevel;
       const playing = !pref.muted && pref.volume > 0 && !inst.video.paused &&
         !inst.video.ended && !inst.video.seeking && !inst.video.muted && inst.video.readyState >= 2;
-      if (!playing || (!balance && rid !== priority)) {
+      if (!playing || (!balance && !priority.includes(rid))) {
         if (inst.mixTap) {
           inst.mixTap.close();
           inst.mixTap = null;
@@ -1110,14 +1124,14 @@
         const current = 20 * Math.log10(inst.autoGain.gain.value);
         if (Math.abs(desired - current) > 0.5) setMixDb(inst.autoGain, desired, 0.18, 1.2);
       }
-      if (rid === priority) {
+      if (priority.includes(rid)) {
         if (db > -36) inst.holdUntil = now + 0.45;
-        duck = now < inst.holdUntil;
+        duck = duck || now < inst.holdUntil;
       }
     }
     for (const [rid, inst] of mixSources()) {
       if (!inst.duckGain) continue;
-      const depth = duck && rid !== priority && !isDuckExempt(rid) ? state.duckDepth : 0;
+      const depth = duck && !priority.includes(rid) && !isDuckExempt(rid) ? state.duckDepth : 0;
       if (inst.duckDepth !== depth) {
         inst.duckDepth = depth;
         setMixDb(inst.duckGain, -depth, 0.04, 0.3);
@@ -1223,7 +1237,7 @@
       target.video.muted = Boolean(pref.muted);
       target.video.volume = Math.max(0, Math.min(1, Number(pref.volume)));
     }
-    if (pref.muted && priorityId() === rid) updateMixer();
+    if (pref.muted && priorityIds().includes(rid)) updateMixer();
   }
 
   function unlockAllMedia() {
@@ -1920,7 +1934,7 @@
     }
     vodPlayerRuntime = null;
     syncMixTimer();
-    if (priorityId() === VOD_SLOT_ID) updateMixer();
+    if (priorityIds().includes(VOD_SLOT_ID)) updateMixer();
   }
 
 
@@ -3215,6 +3229,7 @@
   }
 
   function closeVodSideBySide() {
+    if (audioFocus === VOD_SLOT_ID) audioFocus = null;
     destroyVodPlayerRuntime();
     document.getElementById("bw-vod-seek-preview-box")?.remove();
     state.activeVod = null;
@@ -3231,7 +3246,7 @@
     }
     saveState();
     syncGridSlots();
-    if (state.activeTab === "rooms" && state.roomSubTab === "quick") {
+    if (state.activeTab === "layout" || (state.activeTab === "rooms" && state.roomSubTab === "quick")) {
       renderSidebarContent();
     }
   }
@@ -3329,7 +3344,7 @@
       });
       for (const event of ["pause", "ended", "seeking"]) {
         videoEl.addEventListener(event, () => {
-          if (vodPlayerRuntime?.video === videoEl && priorityId() === VOD_SLOT_ID) updateMixer();
+          if (vodPlayerRuntime?.video === videoEl && priorityIds().includes(VOD_SLOT_ID)) updateMixer();
         });
       }
       videoEl.addEventListener("click", () => {
@@ -3925,7 +3940,10 @@
     const rid = Number(roomId);
     if (!state.watchingIds.includes(rid) && !activeInstances.has(rid)) return;
 
-    const autoClose = state.autoCloseOffline !== false;
+    const protectedSlot = director.mode && (mainSelected(rid) || interruptions.get(rid)?.wasMain);
+    if (interruptions.get(rid)?.offline) return;
+    markInterrupted(rid, true);
+    const autoClose = !protectedSlot && state.autoCloseOffline !== false;
     const saved = state.savedRooms.find((r) => Number(r.room_id) === rid);
     if (saved) {
       saved.live_status = 0;
@@ -4363,6 +4381,7 @@
 
   async function sendLiveDanmaku(roomId, msg, options = {}) {
     const realId = await resolveRealRoomId(roomId);
+    if (!canSendTo(roomId)) throw new Error("原直播间不可用，已暂停发送");
     const csrf = getCookie("bili_jct");
     if (!csrf) throw new Error("请先在 B站 登录后再发送弹幕");
 
@@ -4482,6 +4501,7 @@
     const instRecord = activeInstances.get(rid);
     if (!instRecord || instRecord.isHandlingDisconnect) return;
     instRecord.isHandlingDisconnect = true;
+    markInterrupted(rid);
     const startSeq = instRecord.loadSeq || 0;
 
     if (instRecord.stallWatchdogTimer) {
@@ -4492,6 +4512,8 @@
     try {
       try {
         const info = await fetchRoomInfo(rid);
+        if (activeInstances.get(rid) !== instRecord || (instRecord.loadSeq || 0) !== startSeq ||
+            !instRecord.isHandlingDisconnect) return;
         if (info && Number(info.live_status) !== 1) {
           handleWatchedRoomOffline(rid, info);
           return;
@@ -4549,7 +4571,8 @@
       await sleep(backoffMs);
 
       const afterSleepInst = activeInstances.get(rid);
-      if (!afterSleepInst || (afterSleepInst.loadSeq || 0) !== startSeq) return;
+      if (afterSleepInst !== instRecord || (afterSleepInst.loadSeq || 0) !== startSeq ||
+          !afterSleepInst.isHandlingDisconnect) return;
 
       afterSleepInst.isHandlingDisconnect = false;
       await loadStreamIntoInstance(rid, true, 0);
@@ -4738,7 +4761,9 @@
     });
     video.addEventListener("playing", () => {
       const inst = activeInstances.get(rid);
-      if (inst) {
+      if (inst?.video === video) {
+        clearInterruption(rid);
+        updateTileAudioOnlyVisual(rid);
         inst.reconnectAttempts = 0;
         inst.isHandlingDisconnect = false;
       }
@@ -4747,9 +4772,7 @@
     wrapper.addEventListener("click", () => {
       const changed = Number(state.focusedRoomId) !== rid;
       state.focusedRoomId = rid;
-      if (state.dmScope === "current") {
-        state.dmSendRoomId = rid;
-      }
+      audioFocus = rid;
       saveState();
       if (state.activeTab === "danmaku") {
         if (changed && state.dmScope === "current") {
@@ -4881,6 +4904,7 @@
 
     const loadSeq = (instRecord.loadSeq = (instRecord.loadSeq || 0) + 1);
     instRecord.isLoadingStream = true;
+    instRecord.inFlightAudioOnly = roomAudioOnly;
     instRecord.inFlightKey = requestKey;
     instRecord.loadedQn = null;
     instRecord.loadedAudioOnly = null;
@@ -5093,6 +5117,8 @@
       if (!activeInstances.has(rid) || instRecord.loadSeq !== loadSeq) return;
       if (instRecord.bufferTimer) clearTimeout(instRecord.bufferTimer);
       instRecord.statusText = "线路不可用";
+      // 本次加载已失败，先释放同一线路的请求标记，避免挡住重试。
+      instRecord.isLoadingStream = false;
       await handleStreamDisconnectOrError(rid, `加载失败: ${err.message}`);
     } finally {
       if (instRecord.loadSeq === loadSeq) {
@@ -5109,7 +5135,7 @@
     inst.btnAudio.classList.toggle("active", audioOnly);
     inst.btnAudio.textContent = audioOnly ? "恢复画面" : "纯音频";
 
-    if (inst.tipEl.dataset.autoplayBlocked === "1") return;
+    if (inst.tipEl.dataset.autoplayBlocked === "1" || interruptions.has(Number(rid))) return;
 
     if (audioOnly) {
       const saved = state.savedRooms.find(
@@ -5390,12 +5416,411 @@
 
   // ==================== 多画面网格与音频池同步 ====================
 
+  // 导播布局仅调整现有播放器的坐标。位置使用舞台百分比，避免窗口尺寸变化时丢失布局。
+  function mainSelected(id) {
+    return director.mode ? director.mains.includes(id) : getEffectiveMainSlotId() === id;
+  }
+
+  function syncDirector(ids) {
+    if (audioFocus === VOD_SLOT_ID && !hasActiveVod()) audioFocus = null;
+    const keep = list => list.filter(id => ids.includes(id));
+    director.order = [...new Set([...keep(director.order), ...ids])];
+    director.locked = keep(director.locked);
+    director.mains = keep(director.mains);
+    if (!director.mains.length) director.mains = director.order.slice(0, 2);
+    if (!ids.includes(zoomSlot)) zoomSlot = null;
+    for (const mode of ["grid", "canvas"]) {
+      const boxes = director[mode];
+      for (const key of Object.keys(boxes)) if (!ids.includes(mixKey(key))) delete boxes[key];
+    }
+  }
+
+  function refreshDirector() {
+    saveState();
+    syncGridSlots();
+    if (["layout", "rooms", "mixer"].includes(state.activeTab)) renderSidebarContent();
+  }
+
+  function toggleMain(id) {
+    if (director.locked.includes(id)) return showToast("请先解锁画面");
+    if (director.mains.includes(id)) {
+      if (director.mains.length === 1) return showToast("至少保留一路主屏");
+      director.mains = director.mains.filter(x => x !== id);
+    } else {
+      director.mains.push(id);
+      if (interruptions.has(id)) scheduleReplacement(id, interruptions.get(id));
+    }
+    refreshDirector();
+  }
+
+  function swapSlots(a, b) {
+    if (a === b || ![a,b].every(id => director.order.includes(id))) return;
+    if ([a,b].some(id => director.locked.includes(id))) return showToast("请先解锁画面");
+    const swap = id => id === a ? b : id === b ? a : id;
+    director.order = director.order.map(swap);
+    director.mains = director.mains.map(swap);
+    if (director.mode !== "multi") {
+      const boxes = director[director.mode];
+      [boxes[a], boxes[b]] = [boxes[b], boxes[a]];
+    }
+    zoomSlot = null;
+    refreshDirector();
+  }
+
+  function clearInterruption(id) {
+    const entry = interruptions.get(id);
+    if (!entry) return;
+    clearTimeout(entry.timer);
+    clearTimeout(entry.retry);
+    interruptions.delete(id);
+    syncComposer();
+  }
+
+  function scheduleReplacement(id, entry) {
+    clearTimeout(entry.timer);
+    if (!director.mode || director.failover === "hold" || !mainSelected(id) || director.locked.includes(id)) return;
+    const delay = director.failover === "now" ? 0 : director.seconds * 1000;
+    entry.timer = setTimeout(() => {
+      if (interruptions.get(id) !== entry || !director.mode || !mainSelected(id) || director.locked.includes(id)) return;
+      const next = director.order.find(x => !mainSelected(x) && !director.locked.includes(x) &&
+        !interruptions.has(x) && !isRoomAudioOnly(x) &&
+        (x === VOD_SLOT_ID || activeInstances.get(x)?.video.readyState >= 2));
+      if (next) swapSlots(id, next);
+    }, Math.max(0, entry.start + delay - Date.now()));
+  }
+
+  function markInterrupted(id, offline = false) {
+    let entry = interruptions.get(id);
+    if (!entry) {
+      entry = { start: Date.now(), wasMain: !!director.mode && mainSelected(id) };
+      interruptions.set(id, entry);
+      scheduleReplacement(id, entry);
+      syncComposer();
+    }
+    if (!offline || entry.retry || !director.mode || !(entry.wasMain || mainSelected(id))) return;
+    entry.offline = true;
+    const retry = async () => {
+      try {
+        const info = await fetchRoomInfo(id);
+        if (interruptions.get(id) !== entry) return;
+        if (Number(info?.live_status) === 1) {
+          entry.retry = null;
+          entry.offline = false;
+          loadStreamIntoInstance(id, true, 0);
+          return;
+        }
+      } catch (_) { }
+      if (interruptions.get(id) === entry) entry.retry = setTimeout(retry, 30000);
+    };
+    entry.retry = setTimeout(retry, 30000);
+  }
+
+  function packSlots(ids, top = 0, height = 100) {
+    if (!ids.length) return {};
+    // 在当前区域中选出能容纳最大 16:9 画面的行列数。
+    const stage = document.getElementById("bw-grid");
+    const width = stage?.clientWidth || 1280;
+    const available = (stage?.clientHeight || 720) * height / 100;
+    let cols = 1, best = 0;
+    for (let n = 1; n <= ids.length; n++) {
+      const score = Math.min(width / n, available / Math.ceil(ids.length / n) * 16 / 9);
+      if (score >= best) {
+        best = score;
+        cols = n;
+      }
+    }
+    const rows = Math.ceil(ids.length / cols);
+    return Object.fromEntries(ids.map((id, i) => {
+      const row = Math.floor(i / cols);
+      const width = 100 / Math.min(cols, ids.length - row * cols);
+      return [id, [i % cols * width, top + row * height / rows, width, height / rows]];
+    }));
+  }
+
+  function directorBoxes() {
+    const d = director;
+    const subs = d.order.filter(id => !d.mains.includes(id));
+    const split = subs.length ? d.ratio : 100;
+    const auto = { ...packSlots(d.mains, 0, split), ...packSlots(subs, split, 100 - split) };
+    if (d.mode === "multi") return auto;
+    const boxes = d[d.mode];
+    if (!Object.keys(boxes).length) {
+      const old = d.mode === "canvas" ? d.grid : d.canvas;
+      if (d.order.every(id => old[id]) && d.mode === "canvas") return d.canvas = structuredClone(old);
+      if (d.mode === "grid" && d.order.every(id => old[id])) {
+        const sorted = [...d.order].sort((a,b) => old[a][1] - old[b][1] || old[a][0] - old[b][0]);
+        return d.grid = packSlots(sorted);
+      }
+      return d[d.mode] = auto;
+    }
+    for (const id of d.order) {
+      if (boxes[id]) continue;
+      if (d.mode === "canvas") boxes[id] = auto[id];
+      else {
+        const box = Object.values(boxes).sort((a,b) => b[2]*b[3]-a[2]*a[3])[0];
+        const [x,y,w,h] = box;
+        if (w >= h) {
+          box[2] /= 2;
+          boxes[id] = [x+w/2,y,w/2,h];
+        } else {
+          box[3] /= 2;
+          boxes[id] = [x,y+h/2,w,h/2];
+        }
+      }
+    }
+    return boxes;
+  }
+
+  function placeSlot(el, [x,y,w,h]) {
+    el.style.left = `calc(${x}% + 3px)`;
+    el.style.top = `calc(${y}% + 3px)`;
+    el.style.width = `calc(${w}% - 6px)`;
+    el.style.height = `calc(${h}% - 6px)`;
+  }
+
+  function trackPointer(e, move, finish) {
+    e.preventDefault();
+    e.stopPropagation();
+    const end = ev => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", end);
+      window.removeEventListener("pointercancel", end);
+      finish(ev);
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", end);
+    window.addEventListener("pointercancel", end);
+  }
+
+  function dragSlot(e, id, resizing = false) {
+    const d = director;
+    if (e.button || zoomSlot || d.locked.includes(id) || e.target.closest("button,select,input")) return;
+    const stage = document.getElementById("bw-grid");
+    const rect = stage.getBoundingClientRect();
+    const before = structuredClone(directorBoxes());
+    const [x,y,w,h] = before[id];
+    const clamp = (n,min,max) => Math.min(max, Math.max(min,n));
+    canvasFront = id;
+    trackPointer(e, ev => {
+      const dx = (ev.clientX - e.clientX)*100/rect.width;
+      const dy = (ev.clientY - e.clientY)*100/rect.height;
+      if (d.mode === "canvas") {
+        d.canvas[id] = resizing ? [x,y,clamp(w+dx,12,100-x),clamp(h+dy,12,100-y)]
+          : [clamp(x+dx,0,100-w),clamp(y+dy,0,100-h),w,h];
+      } else if (resizing && d.mode === "grid") {
+        // 同步移动共享边界，禁止遮挡或越过锁定画面。
+        const next = structuredClone(before);
+        for (const axis of [0,1]) {
+          let edge = before[id][axis]+before[id][axis+2];
+          if (edge >= 99.999) edge = before[id][axis];
+          if (edge < 0.001) continue;
+          const delta = Math.round((axis ? dy : dx)*2)/2;
+          for (const key of d.order) {
+            const r = next[key];
+            if (Math.abs(r[axis]-edge)<0.001) {
+              r[axis]+=delta;
+              r[axis+2]-=delta;
+            } else if (Math.abs(r[axis]+r[axis+2]-edge)<0.001) r[axis+2]+=delta;
+            else continue;
+            if (r[axis+2]<6 || d.locked.includes(key)) return;
+          }
+        }
+        d.grid = next;
+      } else return;
+      paintDirector(stage);
+    }, ev => {
+      if (!resizing && d.mode !== "canvas" && ev.type === "pointerup") {
+        const dest = document.elementFromPoint(ev.clientX,ev.clientY)?.closest("[data-stage-slot]");
+        if (dest) swapSlots(id, mixKey(dest.dataset.stageSlot));
+      } else refreshDirector();
+    });
+  }
+
+  function paintDirector(stage) {
+    const d = director;
+    const boxes = directorBoxes();
+    const subs = d.order.filter(id => !d.mains.includes(id));
+    const strip = stage.querySelector(".bw-strip");
+    const scrolling = d.mode === "multi" && d.scroll && !zoomSlot && subs.length;
+    if (strip) {
+      strip.hidden = !scrolling;
+      strip.firstChild.style.width = Math.max(100, subs.length*32) + "%";
+    }
+    for (const tile of stage.querySelectorAll("[data-stage-slot]")) {
+      const id = mixKey(tile.dataset.stageSlot);
+      const pos = subs.indexOf(id);
+      tile.hidden = !!zoomSlot && zoomSlot !== id;
+      tile.style.zIndex = d.mode === "canvas" && canvasFront === id ? 3 : 1;
+      if (scrolling && pos >= 0) {
+        const width = Math.max(stage.clientWidth/subs.length, stage.clientWidth*0.32);
+        placeSlot(tile, [(pos*width-strip.scrollLeft)*100/(stage.clientWidth||1),d.ratio,
+          100*Math.max(1/subs.length,0.32),100-d.ratio-100*16/(stage.clientHeight||1)]);
+      } else placeSlot(tile, zoomSlot ? [0,0,100,100] : boxes[id]);
+    }
+    const divider = stage.querySelector(".bw-divider");
+    divider.hidden = zoomSlot || d.mode !== "multi" || !subs.length;
+    divider.style.top = d.ratio + "%";
+    if (d.mode === "multi") {
+      for (const thumb of document.querySelectorAll(".bw-map [data-thumb]")) {
+        const box = boxes[mixKey(thumb.dataset.thumb)];
+        if (box) placeSlot(thumb, box);
+      }
+    }
+  }
+
+  function setupDirector(stage, ids) {
+    const d = director;
+    stage.classList.toggle("bw-directed", !!d.mode);
+    let divider = stage.querySelector(".bw-divider");
+    if (!d.mode || !ids.length) {
+      divider?.remove();
+      stage.querySelector(".bw-strip")?.remove();
+      zoomSlot = null;
+      return;
+    }
+    if (!divider) {
+      divider = document.createElement("div");
+      divider.className = "bw-divider";
+      divider.onpointerdown = e => {
+        const rect = stage.getBoundingClientRect();
+        trackPointer(e, ev => {
+          d.ratio = Math.max(30, Math.min(90, Math.round((ev.clientY-rect.top)*100/rect.height)));
+          paintDirector(stage);
+        }, refreshDirector);
+      };
+      const strip = document.createElement("div");
+      strip.className = "bw-strip";
+      strip.append(document.createElement("div"));
+      strip.onscroll = () => { if (d.mode && strip.isConnected) paintDirector(stage); };
+      stage.append(divider, strip);
+    }
+    paintDirector(stage);
+  }
+
+  function bindSlot(tile, id) {
+    const d = director;
+    if (!tile.dataset.stageSlot) {
+      tile.dataset.stageSlot = id;
+      tile.addEventListener("click", () => { audioFocus = id; });
+      tile.addEventListener("dblclick", e => {
+        if (!d.mode || e.target.closest("input,button,select,a")) return;
+        zoomSlot = zoomSlot === id ? null : id;
+        refreshDirector();
+      });
+      const top = tile.querySelector(".bw-tile-top");
+      if (top) top.onpointerdown = e => { if (d.mode) dragSlot(e,id); };
+    }
+    tile.querySelector(".bw-size")?.remove();
+    if (!d.mode) {
+      tile.hidden = false;
+      for (const key of ["left","top","width","height","zIndex"]) tile.style[key] = "";
+    } else if (d.mode !== "multi" && !zoomSlot && !d.locked.includes(id)) {
+      const grip = document.createElement("div");
+      grip.className = "bw-size";
+      grip.onpointerdown = e => dragSlot(e,id,true);
+      tile.append(grip);
+    }
+  }
+
+  function renderDirector(container) {
+    const d = director;
+    if (d.mode) syncDirector(getVisibleStageItems());
+    const panel = document.createElement("section");
+    panel.className = "bw-director";
+    container.prepend(panel);
+    const names = { multi:"多主屏", grid:"网格", canvas:"自由画布" };
+    const label = id => escapeHtml(id === VOD_SLOT_ID ? state.activeVod?.title || "主站视频" : getRoomDisplayName(id));
+    const button = (text, key, active=false) => `<button class="bw-mini-btn ${active?"active":""}" data-do="${key}">${text}</button>`;
+    panel.innerHTML = `<div class="bw-d-row"><b>导播控制台</b>${d.mode ? button("退出导播","exit") : ""}</div>
+      <div class="bw-d-row">${Object.entries(names).map(([key,text])=>button(text,key,d.mode===key)).join("")}</div>`;
+    if (d.mode) {
+      const boxes = directorBoxes();
+      panel.innerHTML += `<div class="bw-map">${d.order.map(id => `<button data-thumb="${id}" class="${mainSelected(id)?"major":""}" title="${label(id)}">${d.locked.includes(id)?"🔒":mainSelected(id)?"★ ":""}${label(id)}</button>`).join("")}</div>
+        <div class="bw-hint">拖动或依次点击两个缩略图换位${d.mode==="multi" ? "" : " · 拖动画面右下角调整大小"}</div>
+        <div class="bw-d-row">${button("保存布局","save")}${state.savedDirector ? button("恢复布局","load") : ""}</div>
+        ${d.mode==="multi" ? `<label class="bw-d-row">主屏 <output>${d.ratio}%</output><input type="range" min="30" max="90" value="${d.ratio}"></label>
+        <div class="bw-d-row">${button("副屏滚动","scroll",d.scroll)}${button("全部可见","fit",!d.scroll)}</div>` : button("重新排列","pack")}
+        <div class="bw-d-row">断流<select class="bw-select sm" data-policy>
+          <option value="hold">原位重连</option><option value="wait">超时补位</option><option value="now">立即补位</option></select>
+          ${d.failover==="wait" ? `<input type="number" min="1" max="3600" value="${d.seconds}" style="width:55px"> 秒` : ""}</div>
+        ${zoomSlot ? button("恢复全部画面","restore") : ""}
+        ${d.order.length ? "" : "添加直播间或主站视频后可调度画面"}
+        ${[...d.mains,...d.order.filter(id=>!mainSelected(id))].map(id => `
+          <div class="bw-d-room" data-room-key="${id}">
+            <span>${mainSelected(id)?"★ "+(d.mains.indexOf(id)+1):"副"} · ${label(id)}</span>
+            <div class="bw-d-row">${button(mainSelected(id)?"移至副屏":"设为主屏","main",mainSelected(id))}
+            ${button(d.locked.includes(id)?"解锁":"锁定","lock")}
+            ${button(id===zoomSlot?"恢复":"放大","zoom")}
+            <select class="bw-select sm" aria-label="交换画面"><option value="">换位</option>
+            ${d.order.filter(x=>x!==id).map(x=>`<option value="${x}">${label(x)}</option>`).join("")}</select></div>
+          </div>`).join("")}`;
+      let start;
+      for (const thumb of panel.querySelectorAll("[data-thumb]")) {
+        const id = mixKey(thumb.dataset.thumb);
+        placeSlot(thumb, boxes[id]);
+        thumb.onpointerdown = e => trackPointer(e, () => {}, ev => {
+          const dest = document.elementFromPoint(ev.clientX,ev.clientY)?.closest("[data-thumb]");
+          if (dest && ev.type==="pointerup" && dest!==thumb) swapSlots(id,mixKey(dest.dataset.thumb));
+        });
+        thumb.onclick = () => {
+          if (start && start !== id) return swapSlots(start,id);
+          start = start ? null : id;
+          thumb.classList.toggle("picked",!!start);
+        };
+      }
+      const slider = panel.querySelector("input[type=range]");
+      if (slider) {
+        slider.oninput = () => {
+          d.ratio = Number(slider.value);
+          panel.querySelector("output").textContent = d.ratio + "%";
+          paintDirector(document.getElementById("bw-grid"));
+        };
+        slider.onchange = refreshDirector;
+      }
+      panel.querySelector("[data-policy]").value = d.failover;
+      panel.onchange = e => {
+        if (e.target.closest("[data-room-key]")) return swapSlots(mixKey(e.target.closest("[data-room-key]").dataset.roomKey),mixKey(e.target.value));
+        if (e.target.matches("[data-policy]")) d.failover = e.target.value;
+        else if (e.target.type==="number") d.seconds = Math.min(3600,Math.max(1,Number(e.target.value)));
+        else return;
+        for (const [id,entry] of interruptions) scheduleReplacement(id,entry);
+        refreshDirector();
+      };
+    }
+    panel.onclick = e => {
+      const action = e.target.dataset.do;
+      if (!action) return;
+      if (action==="save") {
+        state.savedDirector = structuredClone(d);
+        showToast("已保存当前布局");
+      }
+      if (action==="load") Object.assign(d, structuredClone(state.savedDirector));
+      const id = mixKey(e.target.closest("[data-room-key]")?.dataset.roomKey);
+      zoomSlot = action==="zoom" && zoomSlot!==id ? id : null;
+      if (names[action]) d.mode = action;
+      if (action==="exit") d.mode = "";
+      if (action==="main") return toggleMain(id);
+      if (action==="lock") {
+        d.locked = d.locked.includes(id) ? d.locked.filter(x=>x!==id) : [...d.locked,id];
+        if (interruptions.has(id)) scheduleReplacement(id,interruptions.get(id));
+      }
+      if (action==="scroll" || action==="fit") d.scroll = action==="scroll";
+      if (action==="pack") d[d.mode] = packSlots(d.order);
+      refreshDirector();
+    };
+  }
+
   function syncGridSlots() {
     const gridEl = document.getElementById("bw-grid");
     const audioPoolEl = document.getElementById("bw-audio-pool");
     if (!gridEl || !audioPoolEl) return;
 
     const watchSet = new Set(state.watchingIds.map(Number));
+    for (const id of interruptions.keys()) if (!watchSet.has(id)) clearInterruption(id);
+    if (state.priorityRoom === "multi") {
+      state.priorityIds = state.priorityIds.filter(id => id === VOD_SLOT_ID ? hasActiveVod() && !state.vodUseEmbed : watchSet.has(id));
+      if (state.priorityIds.length < 2) state.priorityRoom = String(state.priorityIds[0] || "");
+    }
     for (const rid of [...activeInstances.keys()]) {
       if (!watchSet.has(rid)) {
         destroyPlayerInstance(rid, true);
@@ -5424,6 +5849,7 @@
     }
 
     const visibleItems = getVisibleStageItems();
+    if (director.mode) syncDirector(visibleItems);
     const effectiveMainSlot = getEffectiveMainSlotId(visibleItems);
     if (
       state.mainRoomId !== null &&
@@ -5436,7 +5862,7 @@
         state.layoutSubTab = "equal";
       }
       saveState();
-    } else if (effectiveMainSlot !== null && visibleItems.length > 1) {
+    } else if (!director.mode && effectiveMainSlot !== null && visibleItems.length > 1) {
       const curPreset = getActivePreset();
       const nextFocusId = pickSmartFocusPresetId(visibleItems.length);
       if (curPreset.mode !== "focus" || state.layoutPreset !== nextFocusId) {
@@ -5451,7 +5877,7 @@
 
     const maxSlots =
       preset.slots > 0 ? preset.slots : Math.max(1, visibleItems.length);
-    const slottedItems = visibleItems.slice(0, maxSlots);
+    const slottedItems = director.mode ? visibleItems : visibleItems.slice(0, maxSlots);
 
     if (slottedItems.length === 0) {
       gridEl.style.gridTemplateColumns = "1fr";
@@ -5529,7 +5955,7 @@
     const resumeVod = vodVideo && !vodVideo.paused && !vodVideo.ended;
     for (let idx = 0; idx < slottedItems.length; idx++) {
       const slotItem = slottedItems[idx];
-      const isMain = slotItem === effectiveMainSlot && slottedItems.length > 1;
+      const isMain = director.mode ? mainSelected(slotItem) : slotItem === effectiveMainSlot && slottedItems.length > 1;
       const area =
         slottedItems.length > 1 &&
           preset.mode === "focus" &&
@@ -5545,7 +5971,9 @@
           ?.classList.toggle("active", isMain);
         vodTile.style.gridColumn = area ? area.col : "auto";
         vodTile.style.gridRow = area ? area.row : "auto";
-        gridEl.appendChild(vodTile);
+        bindSlot(vodTile, slotItem);
+        if (vodTile.parentNode !== gridEl) gridEl.appendChild(vodTile);
+        vodTile.style.order = idx;
       } else {
         const inst = activeInstances.get(Number(slotItem));
         if (inst) {
@@ -5554,10 +5982,13 @@
           inst.btnMain.classList.toggle("active", isMain);
           inst.wrapper.style.gridColumn = area ? area.col : "auto";
           inst.wrapper.style.gridRow = area ? area.row : "auto";
-          gridEl.appendChild(inst.wrapper);
+          bindSlot(inst.wrapper, slotItem);
+          if (inst.wrapper.parentNode !== gridEl) gridEl.appendChild(inst.wrapper);
+          inst.wrapper.style.order = idx;
           if (
             wasInAudioPool ||
-            inst.loadedAudioOnly !== isRoomAudioOnly(Number(slotItem))
+            (inst.loadedAudioOnly != null && inst.loadedAudioOnly !== isRoomAudioOnly(Number(slotItem))) ||
+            (inst.isLoadingStream && inst.inFlightAudioOnly !== isRoomAudioOnly(Number(slotItem)))
           ) {
             loadStreamIntoInstance(Number(slotItem), true);
           } else if (
@@ -5597,6 +6028,8 @@
     }
     // 仅恢复因移动 DOM 而中断的播放，保留用户主动暂停的状态。
     if (resumeVod && vodVideo.paused) vodVideo.play().catch(() => { });
+    setupDirector(gridEl, slottedItems);
+    if (director.mode) saveState();
   }
 
   function addWatchingRoom(roomId) {
@@ -5610,7 +6043,7 @@
       state.watchingIds.push(rid);
     }
     if (!state.focusedRoomId) state.focusedRoomId = rid;
-    if (!state.dmSendRoomId) state.dmSendRoomId = rid;
+    if (state.dmSendRoomId == null) state.dmSendRoomId = rid;
     if (Array.isArray(state.dmAggregateIds) && !state.dmAggregateIds.includes(rid)) {
       state.dmAggregateIds.push(rid);
     }
@@ -5626,9 +6059,7 @@
     if (Array.isArray(state.dmAggregateIds)) {
       state.dmAggregateIds = state.dmAggregateIds.filter((id) => Number(id) !== rid);
     }
-    if (Number(state.dmSendRoomId) === rid) {
-      state.dmSendRoomId = state.watchingIds[0] || null;
-    }
+    if (audioFocus === rid) audioFocus = null;
     if (Number(state.mainRoomId) === rid) {
       state.mainRoomId = null;
       state.layoutPreset = "auto";
@@ -5685,11 +6116,34 @@
     );
   }
 
+  function canSendTo(id) {
+    return !!id && state.watchingIds.includes(id) && !interruptions.has(id);
+  }
+
+  function syncComposer() {
+    const sel = document.getElementById("bw-dm-send-room-select");
+    if (!sel) return;
+    const id = getDmSendRoomId();
+    const valid = canSendTo(id);
+    const locked = !!draft.text;
+    const label = id ? getRoomDisplayName(id) + " (" + id + ")" : "未选择";
+    sel.replaceChildren(new Option("跟随聚焦", "follow"));
+    for (const rid of state.watchingIds) sel.add(new Option(getRoomDisplayName(rid) + " (" + rid + ")", rid));
+    if (locked || !valid || state.dmFollow) {
+      sel.add(new Option((!valid ? "暂停 · " : locked ? "草稿锁定 · " : "跟随 · ") + label, "current"));
+      sel.value = "current";
+    } else sel.value = String(id);
+    sel.disabled = locked;
+    sel.title = valid ? "发送至 " + label : "原目标不可用，保留草稿。清空后可重新选房";
+    document.getElementById("bw-dm-send").disabled = draft.busy || !valid;
+  }
+
   function getDmSendRoomId() {
+    if (draft.text) return draft.room;
     const watching = (state.watchingIds || []).map(Number).filter(Boolean);
     if (watching.length === 0) return 0;
     const sendId = Number(state.dmSendRoomId);
-    if (sendId && watching.includes(sendId)) return sendId;
+    if (!state.dmFollow && sendId) return sendId;
     const focused = Number(state.focusedRoomId);
     if (focused && watching.includes(focused)) return focused;
     const main = Number(state.mainRoomId);
@@ -5827,17 +6281,7 @@
           : `聚合 (${selectedCount}/${watchingCount}) ▾`;
     }
 
-    const sendSel = document.getElementById("bw-dm-send-room-select");
-    if (sendSel) {
-      const sendTargetRid = getDmSendRoomId();
-      sendSel.innerHTML =
-        state.watchingIds
-          .map((id) => {
-            const label = `${getRoomDisplayName(id)} (${id})`;
-            return `<option value="${id}" ${Number(id) === sendTargetRid ? "selected" : ""}>${escapeHtml(label)}</option>`;
-          })
-          .join("") || `<option value="">未选择直播间</option>`;
-    }
+    syncComposer();
   }
 
   function closeComposerPopup() {
@@ -5963,6 +6407,7 @@
         const input = document.getElementById("bw-dm-input");
         if (input) {
           input.value += btn.dataset.emoChar;
+          input.dispatchEvent(new Event("input"));
           input.focus();
         }
       });
@@ -5978,12 +6423,13 @@
           const input = document.getElementById("bw-dm-input");
           if (input) {
             input.value += item.emoji;
+            input.dispatchEvent(new Event("input"));
             input.focus();
           }
           return;
         }
 
-        if (!targetRid) {
+        if (!canSendTo(targetRid) || targetRid !== getDmSendRoomId()) {
           showToast("请先选择目标直播间", true);
           return;
         }
@@ -7045,7 +7491,7 @@
           const isLoadingCol =
             vodCollectionLoadingKey === activeKey &&
             !vodDetailCache.has(activeKey);
-          const vodIsMain = getEffectiveMainSlotId() === VOD_SLOT_ID;
+          const vodIsMain = mainSelected(VOD_SLOT_ID);
           const vodAo = Boolean(state.vodAudioOnly);
 
           let collectionHtml = "";
@@ -7221,7 +7667,7 @@
         container
           .querySelector("#bw-vod-main-btn")
           ?.addEventListener("click", () => {
-            if (getEffectiveMainSlotId() === VOD_SLOT_ID) clearMainSlot(true);
+            if (!director.mode && getEffectiveMainSlotId() === VOD_SLOT_ID) clearMainSlot(true);
             else setMainSlot(VOD_SLOT_ID, true);
           });
 
@@ -7276,11 +7722,10 @@
         watchingList.length > 0 &&
         watchingList.every((id) => Boolean(getAudioPref(id).muted));
       const hideAudioOnly = !state.audioOccupyScreen;
-      const effectiveMain = getEffectiveMainSlotId();
 
       const vodQuickRowHtml = hasActiveVod()
         ? (() => {
-          const vodIsMain = effectiveMain === VOD_SLOT_ID;
+          const vodIsMain = mainSelected(VOD_SLOT_ID);
           const vodAo = Boolean(state.vodAudioOnly);
           return `
               <div class="bw-room-card watching bw-qk-card">
@@ -7305,7 +7750,7 @@
           : watchingList
             .map((rid) => {
               const name = getRoomDisplayName(rid);
-              const isMain = Number(effectiveMain) === rid;
+              const isMain = mainSelected(rid);
               const ao = isRoomAudioOnly(rid);
               const inst = activeInstances.get(rid);
               const sPref = getStreamPref(rid);
@@ -7382,7 +7827,7 @@
       container
         .querySelector("#bw-qk-vod-main")
         ?.addEventListener("click", () => {
-          if (getEffectiveMainSlotId() === VOD_SLOT_ID) clearMainSlot(true);
+          if (!director.mode && getEffectiveMainSlotId() === VOD_SLOT_ID) clearMainSlot(true);
           else setMainSlot(VOD_SLOT_ID, true);
         });
 
@@ -7459,7 +7904,7 @@
       container.querySelectorAll("[data-qk-main]").forEach((b) => {
         b.addEventListener("click", () => {
           const rid = Number(b.dataset.qkMain);
-          if (Number(getEffectiveMainSlotId()) === rid) clearMainSlot(true);
+          if (!director.mode && Number(getEffectiveMainSlotId()) === rid) clearMainSlot(true);
           else setMainRoom(rid, true);
           renderRoomsTab(container);
         });
@@ -7525,7 +7970,7 @@
               const watching = state.watchingIds.includes(matchRid);
               const isLive = Number(r.live_status ?? r.liveStatus ?? 0) === 1;
               const isMain =
-                Number(getEffectiveMainSlotId()) === matchRid && watching;
+                mainSelected(matchRid) && watching;
               return `
               <div class="bw-room-card ${watching ? "watching" : ""}">
                 <div class="bw-room-head">
@@ -7809,7 +8254,7 @@
       roomSel.addEventListener("change", (e) => {
         const nextRid = Number(e.target.value);
         state.focusedRoomId = nextRid;
-        state.dmSendRoomId = nextRid;
+        audioFocus = nextRid;
         saveState();
         renderDanmakuTab(container);
       });
@@ -7878,7 +8323,10 @@
     const sendRoomSel = container.querySelector("#bw-dm-send-room-select");
     if (sendRoomSel) {
       sendRoomSel.addEventListener("change", (e) => {
-        state.dmSendRoomId = Number(e.target.value);
+        if (draft.text || e.target.value === "current") return syncComposer();
+        state.dmFollow = e.target.value === "follow";
+        if (!state.dmFollow) state.dmSendRoomId = Number(e.target.value);
+        syncComposer();
         saveState();
         if (activePopupType === "emoticon") {
           renderEmoticonPopupContent();
@@ -7914,19 +8362,29 @@
 
     const inputEl = container.querySelector("#bw-dm-input");
     const sendBtn = container.querySelector("#bw-dm-send");
+    inputEl.value = draft.text;
+    inputEl.addEventListener("input", () => {
+      if (!draft.text) draft.room = getDmSendRoomId();
+      draft.text = inputEl.value;
+      syncComposer();
+    });
+    syncComposer();
     const doSend = async () => {
-      const rid = Number(
-        container.querySelector("#bw-dm-send-room-select")?.value ||
-        getDmSendRoomId(),
-      );
+      if (draft.busy) return;
+      const rid = draft.room;
       const txt = inputEl.value.trim();
-      if (!rid) return showToast("请先选择目标直播间", true);
       if (!txt) return;
-      sendBtn.disabled = true;
+      if (!canSendTo(rid)) return showToast("原直播间不可用，草稿已保留", true);
+      draft.busy = true;
+      syncComposer();
       try {
         await sendLiveDanmaku(rid, txt);
         recordSelfDanmaku(rid, txt);
-        inputEl.value = "";
+        if (draft.room === rid && draft.text.trim() === txt) {
+          draft.text = "";
+          const currentInput = document.getElementById("bw-dm-input");
+          if (currentInput) currentInput.value = "";
+        }
         const dmListEl = document.getElementById("bw-dm-list");
         if (dmListEl) {
           requestAnimationFrame(() => {
@@ -7938,13 +8396,14 @@
       } catch (err) {
         showToast(err.message || "发送失败", true);
       } finally {
-        sendBtn.disabled = false;
+        draft.busy = false;
+        syncComposer();
         inputEl.focus();
       }
     };
     sendBtn.addEventListener("click", doSend);
     inputEl.addEventListener("keydown", (e) => {
-      if (e.key === "Enter") doSend();
+      if (e.key === "Enter" && !e.isComposing) doSend();
     });
   }
 
@@ -7962,7 +8421,7 @@
           )
           .join("");
         return `
-        <button class="bw-layout-card ${state.layoutPreset === p.id ? "active" : ""}" data-preset-id="${p.id}">
+        <button class="bw-layout-card ${!director.mode && state.layoutPreset === p.id ? "active" : ""}" data-preset-id="${p.id}">
           <div class="bw-layout-preview">${boxesHtml}</div>
           <div class="bw-layout-name">${escapeHtml(p.name)}</div>
         </button>
@@ -7978,6 +8437,7 @@
       <div class="bw-layout-grid">${presetCards}</div>
     `;
 
+    renderDirector(container);
     container.querySelectorAll("[data-layout-sub]").forEach((b) => {
       b.addEventListener("click", () => {
         state.layoutSubTab = b.dataset.layoutSub;
@@ -7988,6 +8448,7 @@
 
     container.querySelectorAll("[data-preset-id]").forEach((b) => {
       b.addEventListener("click", () => {
+        director.mode = "";
         state.layoutPreset = b.dataset.presetId;
         const found = ALL_PRESETS.find((x) => x.id === state.layoutPreset);
         if (found && found.mode === "focus") {
@@ -8095,7 +8556,7 @@
           details.push(`均衡 ${db > 0 ? "+" : ""}${db.toFixed(1)} dB`);
         }
         if (running && state.priorityRoom) {
-          if (priorityId() === card.rid) {
+          if (priorityIds().includes(card.rid)) {
             details.push(inst.holdUntil > audioCtx.currentTime ? "优先发声中" : "优先音源");
           } else if (isDuckExempt(card.rid)) {
             details.push("免避让");
@@ -8154,7 +8615,11 @@
         <label class="bw-bus-row" title="按音量检测发声，音乐也可能触发。主屏未指定或静音时不避让。">音源优先
           <select class="bw-select sm" data-bus="priorityRoom">
             <option value="">关闭</option>
-            <option value="main" ${state.priorityRoom === "main" ? "selected" : ""}>跟随主屏</option>
+            <option value="main">跟随第一主屏</option>
+            <option value="all">跟随全部主屏</option>
+            <option value="focus">跟随聚焦画面</option>
+            ${director.mode ? director.mains.slice(1).map((_, i) => `<option value="slot:${i+1}">跟随主屏 ${i+2}</option>`).join("") : ""}
+            ${state.priorityRoom === "multi" ? `<option value="multi">手动优先 · ${state.priorityIds.length} 路</option>` : ""}
             ${hasVodNative ? `<option value="${VOD_SLOT_ID}" ${state.priorityRoom === VOD_SLOT_ID ? "selected" : ""}>主站视频</option>` : ""}
             ${state.watchingIds.map(id => `<option value="${Number(id)}" ${Number(state.priorityRoom) === Number(id) ? "selected" : ""}>${escapeHtml(getRoomDisplayName(id))}</option>`).join("")}
           </select>
@@ -8178,7 +8643,7 @@
         const roomName = vod ? state.activeVod.title : getRoomDisplayName(rid);
         const aPref = getAudioPref(rid);
         const audioOnly = vod ? Boolean(state.vodAudioOnly) : isRoomAudioOnly(rid);
-        const pinned = mixKey(state.priorityRoom) === rid;
+        const pinned = state.priorityRoom === "multi" ? state.priorityIds.includes(rid) : mixKey(state.priorityRoom) === rid;
         const volPct = Math.round(aPref.volume * 100);
         const panVal = Math.round(aPref.pan * 100);
 
@@ -8232,10 +8697,17 @@
     startMixerMeters(container);
 
     const prioritySelect = container.querySelector('[data-bus="priorityRoom"]');
+    if (![...prioritySelect.options].some(o => o.value === state.priorityRoom)) {
+      prioritySelect.add(new Option("等待指定主屏", state.priorityRoom));
+    }
+    prioritySelect.value = state.priorityRoom;
     container.querySelectorAll("[data-mix-priority]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        const id = btn.dataset.mixPriority;
-        prioritySelect.value = prioritySelect.value === id ? "" : id;
+        const id = mixKey(btn.dataset.mixPriority);
+        const ids = state.priorityRoom === "multi" ? state.priorityIds : [mixKey(state.priorityRoom)].filter(Boolean);
+        state.priorityIds = ids.includes(id) ? ids.filter(x => x !== id) : [...ids, id];
+        if (state.priorityIds.length > 1) prioritySelect.add(new Option("手动优先", "multi"));
+        prioritySelect.value = state.priorityIds.length > 1 ? "multi" : String(state.priorityIds[0] || "");
         prioritySelect.dispatchEvent(new Event("change"));
       });
     });
@@ -9117,6 +9589,28 @@
 
       .bw-stage { flex: 1; min-width: 0; min-height: 0; position: relative; background: #07090d; }
       .bw-grid { width: 100%; height: 100%; display: grid; gap: 4px; padding: 4px; }
+      .bw-directed { position:relative; overflow:hidden; }
+      .bw-directed > [data-stage-slot] { position:absolute; }
+      .bw-directed [hidden] { display:none!important; }
+      .bw-directed .bw-tile-top { cursor:grab; touch-action:none; }
+      .bw-divider { position:absolute; z-index:6; width:100%; height:10px; transform:translateY(-50%); cursor:ns-resize; touch-action:none; }
+      .bw-divider:after { content:""; display:block; margin:3px auto; width:56px; height:4px; border-radius:3px; background:#64748b; }
+      .bw-divider:hover:after { background:#60a5fa; }
+      .bw-strip { position:absolute; bottom:0; height:16px; left:0; right:0; overflow-x:auto; overflow-y:hidden; }
+      .bw-strip > div { height:1px; }
+      .bw-size { position:absolute; right:0; bottom:0; width:18px; height:18px; z-index:20; cursor:nwse-resize; touch-action:none; background:linear-gradient(135deg,transparent 55%,#60a5fa 56%); }
+      .bw-director { display:grid; flex:none; grid-template-columns:minmax(0,1fr); gap:9px; margin-bottom:16px; padding-bottom:14px; border-bottom:1px solid #334155; }
+      .bw-d-row { display:flex; align-items:center; gap:5px; flex-wrap:wrap; }
+      .bw-d-row b,.bw-d-row input[type=range] { flex:1; min-width:65px; }
+      .bw-d-row .bw-select { width:auto; min-width:52px; max-width:56%; }
+      .bw-d-room { display:grid; gap:6px; min-width:0; padding:8px; border-radius:7px; background:#171e2d; }
+      .bw-d-room span { white-space:nowrap; text-overflow:ellipsis; overflow:hidden; }
+      .bw-d-room .bw-select { max-width:80px; }
+      .bw-map { position:relative; aspect-ratio:1.8; background:#080e18; border-radius:8px; }
+      .bw-map:empty { display:none; }
+      .bw-map button { position:absolute; border:1px solid #425776; border-radius:5px; background:#1e304e; color:#dbeafe; font-size:12px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; touch-action:none; cursor:grab; }
+      .bw-map .major { border-color:#e2a13c; color:#fcd78a; background:#3a2d22; }
+      .bw-map .picked,.bw-map button:hover { outline:2px solid #60a5fa; z-index:5; }
       .bw-empty-stage {
         display: flex; flex-direction: column; align-items: center; justify-content: center;
         gap: 8px; color: #64748b; text-align: center; padding: 20px;
@@ -9468,6 +9962,10 @@
     applyShellDockClasses();
     renderSidebarContent();
     syncGridSlots();
+    const stage = document.getElementById("bw-grid");
+    new ResizeObserver(() => {
+      if (director.mode && stage.querySelector(".bw-divider")) paintDirector(stage);
+    }).observe(stage);
     if (hasActiveVod()) ensureActiveVodCollectionLoaded();
     startLiveMonitorLoop();
   }
