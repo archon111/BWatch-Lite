@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BWatch Lite - B站多路直播导播台
 // @namespace    https://live.bilibili.com/
-// @version      3.14.0
+// @version      3.14.1
 // @updateURL    https://raw.githubusercontent.com/archon111/BWatch-Lite/main/BWatch.js
 // @downloadURL  https://raw.githubusercontent.com/archon111/BWatch-Lite/main/BWatch.js
 // @description  B站多路直播导播台（入口：https://live.bilibili.com/bwatch），支持主站视频DASH原生流播放（倍速/CC字幕/画质/主屏/纯音频/合集选集）与多路直播导播
@@ -506,6 +506,7 @@
   let state = Object.assign({}, defaultState, GM_getValue(STORAGE_KEY, {}));
   const director = state.director = Object.assign({
     mode: "", mains: [], order: [], locked: [], ratio: 70, scroll: false,
+    pairDirection: "auto",
     failover: "hold", seconds: 60, grid: {}, canvas: {},
   }, state.director);
   let zoomSlot = null, canvasFront = null, audioFocus = null;
@@ -977,6 +978,7 @@
     saveState();
     syncGridSlots();
     if (
+      state.activeTab === "layout" ||
       state.activeTab === "mixer" ||
       (state.activeTab === "rooms" && state.roomSubTab === "quick")
     ) {
@@ -3219,7 +3221,7 @@
 
     saveState();
     syncGridSlots();
-    if (state.activeTab === "rooms" && state.roomSubTab === "quick") {
+    if (state.activeTab === "layout" || (state.activeTab === "rooms" && state.roomSubTab === "quick")) {
       renderSidebarContent();
     }
     ensureActiveVodCollectionLoaded();
@@ -4834,6 +4836,7 @@
       saveState();
       syncGridSlots();
       if (
+        state.activeTab === "layout" ||
         state.activeTab === "mixer" ||
         (state.activeTab === "rooms" && state.roomSubTab === "quick")
       ) {
@@ -5426,7 +5429,19 @@
     const keep = list => list.filter(id => ids.includes(id));
     director.order = [...new Set([...keep(director.order), ...ids])];
     director.locked = keep(director.locked);
+    // 纯音频暂时不占画面，恢复时仍按之前的主屏顺序排列。关闭的房间不保留。
+    const active = id => id === VOD_SLOT_ID ? hasActiveVod() : state.watchingIds.includes(id);
+    const hidden = (director.hiddenMains || []).filter(item => active(item.id));
+    director.mains.forEach((id, index) => {
+      if (!ids.includes(id) && active(id) && !hidden.some(item => item.id === id)) {
+        hidden.push({ id, index });
+      }
+    });
     director.mains = keep(director.mains);
+    director.hiddenMains = hidden.filter(item => !ids.includes(item.id));
+    for (const { id, index } of hidden) {
+      if (ids.includes(id) && !director.mains.includes(id)) director.mains.splice(index, 0, id);
+    }
     if (!director.mains.length) director.mains = director.order.slice(0, 2);
     if (!ids.includes(zoomSlot)) zoomSlot = null;
     for (const mode of ["grid", "canvas"]) {
@@ -5515,8 +5530,14 @@
     entry.retry = setTimeout(retry, 30000);
   }
 
-  function packSlots(ids, top = 0, height = 100) {
+  function packSlots(ids, top = 0, height = 100, direction = "auto") {
     if (!ids.length) return {};
+    if (ids.length === 2 && direction === "horizontal") {
+      return { [ids[0]]: [0, top, 50, height], [ids[1]]: [50, top, 50, height] };
+    }
+    if (ids.length === 2 && direction === "vertical") {
+      return { [ids[0]]: [0, top, 100, height / 2], [ids[1]]: [0, top + height / 2, 100, height / 2] };
+    }
     // 在当前区域中选出能容纳最大 16:9 画面的行列数。
     const stage = document.getElementById("bw-grid");
     const width = stage?.clientWidth || 1280;
@@ -5541,7 +5562,10 @@
     const d = director;
     const subs = d.order.filter(id => !d.mains.includes(id));
     const split = subs.length ? d.ratio : 100;
-    const auto = { ...packSlots(d.mains, 0, split), ...packSlots(subs, split, 100 - split) };
+    const auto = {
+      ...packSlots(d.mains, 0, split, d.mode === "multi" ? d.pairDirection : "auto"),
+      ...packSlots(subs, split, 100 - split),
+    };
     if (d.mode === "multi") return auto;
     const boxes = d[d.mode];
     if (!Object.keys(boxes).length) {
@@ -5670,7 +5694,7 @@
 
   function setupDirector(stage, ids) {
     const d = director;
-    stage.classList.toggle("bw-directed", !!d.mode);
+    stage.classList.toggle("bw-directed", !!d.mode && ids.length > 0);
     let divider = stage.querySelector(".bw-divider");
     if (!d.mode || !ids.length) {
       divider?.remove();
@@ -5738,8 +5762,14 @@
       panel.innerHTML += `<div class="bw-map">${d.order.map(id => `<button data-thumb="${id}" class="${mainSelected(id)?"major":""}" title="${label(id)}">${d.locked.includes(id)?"🔒":mainSelected(id)?"★ ":""}${label(id)}</button>`).join("")}</div>
         <div class="bw-hint">拖动或依次点击两个缩略图换位${d.mode==="multi" ? "" : " · 拖动画面右下角调整大小"}</div>
         <div class="bw-d-row">${button("保存布局","save")}${state.savedDirector ? button("恢复布局","load") : ""}</div>
-        ${d.mode==="multi" ? `<label class="bw-d-row">主屏 <output>${d.ratio}%</output><input type="range" min="30" max="90" value="${d.ratio}"></label>
-        <div class="bw-d-row">${button("副屏滚动","scroll",d.scroll)}${button("全部可见","fit",!d.scroll)}</div>` : button("重新排列","pack")}
+        ${d.mode === "multi" && d.mains.length === 2 ? `
+          <div class="bw-d-row">主屏排列
+            ${button("自动", "auto", d.pairDirection === "auto")}
+            ${button("左右", "horizontal", d.pairDirection === "horizontal")}
+            ${button("上下", "vertical", d.pairDirection === "vertical")}
+          </div>` : ""}
+        ${d.mode==="multi" && d.order.length > d.mains.length ? `<label class="bw-d-row">主屏 <output>${d.ratio}%</output><input type="range" min="30" max="90" value="${d.ratio}"></label>
+        <div class="bw-d-row">${button("副屏滚动","scroll",d.scroll)}${button("全部可见","fit",!d.scroll)}</div>` : d.mode === "multi" ? "" : button("重新排列","pack")}
         <div class="bw-d-row">断流<select class="bw-select sm" data-policy>
           <option value="hold">原位重连</option><option value="wait">超时补位</option><option value="now">立即补位</option></select>
           ${d.failover==="wait" ? `<input type="number" min="1" max="3600" value="${d.seconds}" style="width:55px"> 秒` : ""}</div>
@@ -5798,6 +5828,7 @@
       const id = mixKey(e.target.closest("[data-room-key]")?.dataset.roomKey);
       zoomSlot = action==="zoom" && zoomSlot!==id ? id : null;
       if (names[action]) d.mode = action;
+      if (["auto", "horizontal", "vertical"].includes(action)) d.pairDirection = action;
       if (action==="exit") d.mode = "";
       if (action==="main") return toggleMain(id);
       if (action==="lock") {
@@ -5852,6 +5883,7 @@
     if (director.mode) syncDirector(visibleItems);
     const effectiveMainSlot = getEffectiveMainSlotId(visibleItems);
     if (
+      !director.mode &&
       state.mainRoomId !== null &&
       state.mainRoomId !== undefined &&
       effectiveMainSlot === null
@@ -5897,7 +5929,10 @@
       const emptyBox = gridEl.querySelector(".bw-empty-stage");
       if (emptyBox) emptyBox.remove();
 
-      if (slottedItems.length === 1) {
+      if (director.mode) {
+        gridEl.style.gridTemplateColumns = "";
+        gridEl.style.gridTemplateRows = "";
+      } else if (slottedItems.length === 1) {
         gridEl.style.gridTemplateColumns = "1fr";
         gridEl.style.gridTemplateRows = "1fr";
       } else if (preset.mode === "focus") {
@@ -5957,7 +5992,7 @@
       const slotItem = slottedItems[idx];
       const isMain = director.mode ? mainSelected(slotItem) : slotItem === effectiveMainSlot && slottedItems.length > 1;
       const area =
-        slottedItems.length > 1 &&
+        !director.mode && slottedItems.length > 1 &&
           preset.mode === "focus" &&
           preset.areas &&
           preset.areas[idx]
@@ -9589,7 +9624,8 @@
 
       .bw-stage { flex: 1; min-width: 0; min-height: 0; position: relative; background: #07090d; }
       .bw-grid { width: 100%; height: 100%; display: grid; gap: 4px; padding: 4px; }
-      .bw-directed { position:relative; overflow:hidden; }
+      /* 导播坐标相对整个舞台计算，避免旧网格区域成为绝对定位的包含块。 */
+      .bw-grid.bw-directed { display:block; position:relative; overflow:hidden; }
       .bw-directed > [data-stage-slot] { position:absolute; }
       .bw-directed [hidden] { display:none!important; }
       .bw-directed .bw-tile-top { cursor:grab; touch-action:none; }
