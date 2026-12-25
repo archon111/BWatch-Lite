@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BWatch Lite - B站多路直播导播台
 // @namespace    https://live.bilibili.com/
-// @version      3.11.3
+// @version      3.13.1
 // @updateURL    https://raw.githubusercontent.com/archon111/BWatch-Lite/main/BWatch.js
 // @downloadURL  https://raw.githubusercontent.com/archon111/BWatch-Lite/main/BWatch.js
 // @description  B站多路直播导播台（入口：https://live.bilibili.com/bwatch），支持主站视频DASH原生流播放（倍速/CC字幕/画质/主屏/纯音频/合集选集）与多路直播导播
@@ -486,6 +486,12 @@
     savedRooms: [],
     watchingIds: [],
     audioPrefs: {},
+    autoLevel: false,
+    levelTarget: -24,
+    busLimit: false,
+    priorityRoom: "",
+    audioOnlyExempt: false,
+    duckDepth: 12,
     streamPrefs: {},
     vodKeyword: "",
     activeVod: null,
@@ -568,6 +574,9 @@
   let activeSeasonSectionIdx = 0;
   let vodPlayerRuntime = null;
   let audioCtx = null;
+  let stopMixerMeters = null;
+  let mixBus = null;
+  let mixTimer = null;
   let wbiCache = null;
   let wbiPendingPromise = null;
 
@@ -802,7 +811,10 @@
     if (!state.audioPrefs[roomId]) {
       state.audioPrefs[roomId] = { volume: 1.0, pan: 0, muted: false };
     }
-    return state.audioPrefs[roomId];
+    const pref = state.audioPrefs[roomId];
+    if (roomId === VOD_SLOT_ID && pref.skipLevel == null) pref.skipLevel = true;
+    pref.voiceDb = Math.max(0, Math.min(12, Number(pref.voiceDb) || 0));
+    return pref;
   }
 
   function getStreamPref(roomId) {
@@ -983,27 +995,164 @@
     return audioCtx;
   }
 
+  // 视频使用字符串槽位，直播使用数字房间号。嵌入式播放器不进入混音链。
+  function mixKey(value) {
+    return value === VOD_SLOT_ID ? VOD_SLOT_ID : Number(value) || 0;
+  }
+
+  function mixSource(id) {
+    return id === VOD_SLOT_ID ? vodPlayerRuntime : activeInstances.get(id);
+  }
+
+  function* mixSources() {
+    yield* activeInstances;
+    if (vodPlayerRuntime && !vodPlayerRuntime.aborted) yield [VOD_SLOT_ID, vodPlayerRuntime];
+  }
+
+  // 通知音和无法接入 Web Audio 的直连媒体保持原路径。
+  function getMixBus(ctx) {
+    if (mixBus) return mixBus;
+    const input = ctx.createGain();
+    const output = ctx.createGain();
+    const limiter = ctx.createDynamicsCompressor();
+    limiter.threshold.value = -4;
+    limiter.knee.value = 0;
+    limiter.ratio.value = 20;
+    limiter.attack.value = 0.001;
+    limiter.release.value = 0.12;
+    // 压缩器存在起音时间和自动补偿，末端软限幅把采样峰值限制在 -1 dBFS 以内。
+    const ceiling = 10 ** (-1 / 20);
+    const guard = ctx.createWaveShaper();
+    guard.curve = Float32Array.from({ length: 4097 }, (_, i) => {
+      const x = i / 2048 - 1;
+      const knee = 0.75;
+      if (Math.abs(x) <= knee) return x;
+      return Math.sign(x) * (knee + (ceiling - knee) *
+        Math.tanh((Math.abs(x) - knee) / (ceiling - knee)));
+    });
+    limiter.connect(guard).connect(output);
+    output.connect(ctx.destination);
+    mixBus = { input, output, limiter };
+    routeMixBus();
+    return mixBus;
+  }
+
+  function routeMixBus() {
+    if (!mixBus || mixBus.enabled === state.busLimit) return;
+    mixBus.input.disconnect();
+    mixBus.input.connect(state.busLimit ? mixBus.limiter : mixBus.output);
+    mixBus.enabled = state.busLimit;
+  }
+
+  function priorityId() {
+    return mixKey(state.priorityRoom === "main" ? state.mainRoomId : state.priorityRoom);
+  }
+
+  function isDuckExempt(id) {
+    const mode = getAudioPref(id).duckMode;
+    if (mode === "exempt") return true;
+    if (mode === "normal") return false;
+    return state.audioOnlyExempt && isRoomAudioOnly(id);
+  }
+
+  function setMixDb(node, db, attack, release) {
+    const value = 10 ** (db / 20);
+    const now = node.context.currentTime;
+    const current = node.gain.value;
+    node.gain.cancelScheduledValues(now);
+    node.gain.setTargetAtTime(value, now, value < current ? attack : release);
+  }
+
+  function resetLevel(inst) {
+    inst.levelPower = 0;
+    if (inst.autoGain) setMixDb(inst.autoGain, 0, 0.08, 0.2);
+  }
+
+  function resetRoomMix(inst) {
+    inst.mixTap?.close();
+    inst.mixTap = null;
+    resetLevel(inst);
+    inst.holdUntil = 0;
+    inst.duckDepth = 0;
+    if (inst.duckGain) setMixDb(inst.duckGain, 0, 0.04, 0.25);
+  }
+
+  // 在手动增益之后、自动补偿和避让之前测量，避免压低音量后均衡器反向抬升。
+  function updateMixer() {
+    if (audioCtx?.state !== "running") return;
+    const priority = priorityId();
+    const now = audioCtx.currentTime;
+    let duck = false;
+    for (const [rid, inst] of mixSources()) {
+      if (!inst.autoGain) continue;
+      if (rid !== priority) inst.holdUntil = 0;
+      const pref = getAudioPref(rid);
+      const balance = state.autoLevel && !pref.skipLevel;
+      const playing = !pref.muted && pref.volume > 0 && !inst.video.paused &&
+        !inst.video.ended && !inst.video.seeking && !inst.video.muted && inst.video.readyState >= 2;
+      if (!playing || (!balance && rid !== priority)) {
+        if (inst.mixTap) {
+          inst.mixTap.close();
+          inst.mixTap = null;
+          inst.holdUntil = 0;
+          if (!playing) resetLevel(inst);
+        }
+        continue;
+      }
+      if (!inst.mixTap) inst.mixTap = createLevelTap(inst.gainNode);
+      const db = inst.mixTap.readDb();
+      if (balance && db > -50) {
+        // 约三秒的指数平均；安静时保持补偿，不持续放大底噪。
+        const power = 10 ** (db / 10);
+        inst.levelPower = inst.levelPower ? inst.levelPower * 0.967 + power * 0.033 : power;
+        const delta = state.levelTarget - 10 * Math.log10(inst.levelPower);
+        const desired = Math.max(-12, Math.min(12, delta));
+        const current = 20 * Math.log10(inst.autoGain.gain.value);
+        if (Math.abs(desired - current) > 0.5) setMixDb(inst.autoGain, desired, 0.18, 1.2);
+      }
+      if (rid === priority) {
+        if (db > -36) inst.holdUntil = now + 0.45;
+        duck = now < inst.holdUntil;
+      }
+    }
+    for (const [rid, inst] of mixSources()) {
+      if (!inst.duckGain) continue;
+      const depth = duck && rid !== priority && !isDuckExempt(rid) ? state.duckDepth : 0;
+      if (inst.duckDepth !== depth) {
+        inst.duckDepth = depth;
+        setMixDb(inst.duckGain, -depth, 0.04, 0.3);
+      }
+    }
+  }
+
+  function syncMixTimer() {
+    const needed = (activeInstances.size || vodPlayerRuntime) && (state.autoLevel || state.priorityRoom);
+    if (needed && !mixTimer) mixTimer = setInterval(updateMixer, 100);
+    if (!needed && mixTimer) {
+      clearInterval(mixTimer);
+      mixTimer = null;
+      for (const [, inst] of mixSources()) resetRoomMix(inst);
+    }
+  }
+
   function ensureWebAudioChain(instRecord, pref) {
     if (instRecord.hasWebAudio || !instRecord.video) return;
     const rawSrc = instRecord.video.currentSrc || instRecord.video.src || "";
-    if (rawSrc && !rawSrc.startsWith("blob:")) {
-      instRecord.video.muted = !!pref.muted;
-      instRecord.video.volume = Math.max(0, Math.min(1, Number(pref.volume ?? 1)));
-      return;
-    }
+    // 等待流绑定后再建图，避免在准备阶段把直连 MP4 接入跨域静音的音频链。
+    if (!rawSrc.startsWith("blob:")) return;
     const ctx = ensureAudioContext();
     if (ctx.state === "suspended") {
       ctx.resume().catch(() => { });
     }
-    instRecord.video.volume = 1.0;
-    instRecord.video.muted = false;
-
     if (instRecord.video._bwAudioChain) {
       Object.assign(instRecord, { hasWebAudio: true }, instRecord.video._bwAudioChain);
+      syncMixTimer();
       return;
     }
 
     const sourceNode = ctx.createMediaElementSource(instRecord.video);
+    instRecord.video.volume = 1.0;
+    instRecord.video.muted = false;
     const gainNode = ctx.createGain();
     const compressorNode = ctx.createDynamicsCompressor();
     const pannerNode = ctx.createStereoPanner();
@@ -1017,48 +1166,64 @@
     compressorNode.release.value = 0.08;
     pannerNode.pan.value = pref.pan;
 
-    sourceNode.connect(gainNode);
-    gainNode.connect(compressorNode);
-    compressorNode.connect(pannerNode);
-    pannerNode.connect(ctx.destination);
-
     const chain = { sourceNode, gainNode, compressorNode, pannerNode };
+    // 0 dB 时两个峰值滤波器均为直通。增强语音清晰度，不分离音轨。
+    const presence = ctx.createBiquadFilter();
+    presence.type = "peaking";
+    presence.frequency.value = 2600;
+    presence.Q.value = 0.75;
+    const lowMid = ctx.createBiquadFilter();
+    lowMid.type = "peaking";
+    lowMid.frequency.value = 300;
+    lowMid.Q.value = 0.9;
+    chain.presence = presence;
+    chain.lowMid = lowMid;
+    sourceNode.connect(lowMid).connect(presence).connect(gainNode);
+    chain.autoGain = ctx.createGain();
+    chain.duckGain = ctx.createGain();
+    gainNode.connect(chain.autoGain).connect(compressorNode).connect(chain.duckGain)
+      .connect(pannerNode).connect(getMixBus(ctx).input);
+    syncMixTimer();
+
     instRecord.video._bwAudioChain = chain;
     Object.assign(instRecord, { hasWebAudio: true }, chain);
   }
 
   function applyRoomAudioState(rid) {
-    const applyTarget = (target, pref) => {
-      if (!target || !target.video) return;
+    const target = mixSource(rid);
+    const pref = getAudioPref(rid);
+    if (!target || !target.video) return;
 
-      const needsWebAudio = Boolean(
-        target.video._bwAudioChain || pref.volume > 1.0 || pref.pan !== 0,
-      );
+    const processing = pref.volume > 1 || pref.pan !== 0 ||
+      pref.voiceDb > 0 || (state.autoLevel && !pref.skipLevel);
+    const needsWebAudio = target.video._bwAudioChain || processing ||
+      state.busLimit || state.priorityRoom ||
+      (state.activeTab === "mixer" && !state.sidebarCollapsed);
 
-      if (!target.hasWebAudio && needsWebAudio) {
-        const ctx = ensureAudioContext();
-        if (ctx.state === "running" || target.video._bwAudioChain) {
-          ensureWebAudioChain(target, pref);
-        }
+    if (!target.hasWebAudio && needsWebAudio) {
+      const ctx = ensureAudioContext();
+      if (ctx.state === "running" || target.video._bwAudioChain) {
+        ensureWebAudioChain(target, pref);
       }
-
-      if (target.hasWebAudio) {
-        if (target.gainNode)
-          target.gainNode.gain.value = pref.muted ? 0 : pref.volume;
-        if (target.pannerNode) target.pannerNode.pan.value = pref.pan;
-      } else {
-        target.video.muted = Boolean(pref.muted);
-        target.video.volume = Math.max(0, Math.min(1, Number(pref.volume)));
-      }
-    };
-
-    if (rid === VOD_SLOT_ID) {
-      applyTarget(vodPlayerRuntime, getAudioPref(VOD_SLOT_ID));
-      return;
     }
 
-    const inst = activeInstances.get(Number(rid));
-    applyTarget(inst, getAudioPref(rid));
+    if (target.hasWebAudio) {
+      if (target.presence) {
+        const now = target.presence.context.currentTime;
+        target.presence.gain.setTargetAtTime(pref.voiceDb, now, 0.015);
+        target.lowMid.gain.setTargetAtTime(-pref.voiceDb / 4, now, 0.015);
+        // 仅为读表接入音频链时，避免压缩器的自动补偿改变原声。
+        target.compressorNode.threshold.value = processing ? -1 : 0;
+        target.compressorNode.ratio.value = processing ? 20 : 1;
+      }
+      if (target.gainNode)
+        target.gainNode.gain.value = pref.muted ? 0 : pref.volume;
+      if (target.pannerNode) target.pannerNode.pan.value = pref.pan;
+    } else {
+      target.video.muted = Boolean(pref.muted);
+      target.video.volume = Math.max(0, Math.min(1, Number(pref.volume)));
+    }
+    if (pref.muted && priorityId() === rid) updateMixer();
   }
 
   function unlockAllMedia() {
@@ -1697,7 +1862,7 @@
     }));
   }
 
-  function destroyVodPlayerRuntime() {
+  function destroyVodPlayerRuntime(reuseVideo = null) {
     document.getElementById("bw-vod-seek-preview-box")?.remove();
     if (!vodPlayerRuntime) return;
     if (typeof vodPlayerRuntime.flushProgress === "function") {
@@ -1706,6 +1871,12 @@
       } catch (_) { }
     }
     vodPlayerRuntime.aborted = true;
+    resetRoomMix(vodPlayerRuntime);
+    const oldVideo = vodPlayerRuntime.video;
+    // 切换画质复用同一个媒体元素，不能再次创建 MediaElementSource。
+    if (oldVideo !== reuseVideo && oldVideo?._bwAudioChain) {
+      for (const node of Object.values(oldVideo._bwAudioChain)) node.disconnect();
+    }
     if (vodPlayerRuntime.pumpTimer) {
       clearInterval(vodPlayerRuntime.pumpTimer);
       vodPlayerRuntime.pumpTimer = null;
@@ -1748,6 +1919,8 @@
       } catch (_) { }
     }
     vodPlayerRuntime = null;
+    syncMixTimer();
+    if (priorityId() === VOD_SLOT_ID) updateMixer();
   }
 
 
@@ -2114,9 +2287,8 @@
 
   async function startVodDashPlayback(vodTile, vod, resumeTimeSec = 0) {
 
-    destroyVodPlayerRuntime();
-
     const videoEl = vodTile.querySelector(".bw-vod-video");
+    destroyVodPlayerRuntime(videoEl);
     const tipEl = vodTile.querySelector(".bw-vod-tip");
     const subTipEl = tipEl?.querySelector(".bw-tip-box");
     const qnSel = vodTile.querySelector(".bw-vod-qn");
@@ -3046,6 +3218,10 @@
     destroyVodPlayerRuntime();
     document.getElementById("bw-vod-seek-preview-box")?.remove();
     state.activeVod = null;
+    if (state.priorityRoom === VOD_SLOT_ID) {
+      state.priorityRoom = "";
+      syncMixTimer();
+    }
     state.vodAudioOnly = false;
     activeSeasonSectionIdx = 0;
     if (state.mainRoomId === VOD_SLOT_ID) {
@@ -3148,6 +3324,14 @@
       const muteBtn = wrapper.querySelector(".bw-vod-mutebtn");
       if (muteBtn) muteBtn.textContent = getAudioPref(VOD_SLOT_ID).muted ? "🔇" : "🔊";
 
+      videoEl.addEventListener("loadedmetadata", () => {
+        if (vodPlayerRuntime?.video === videoEl) applyRoomAudioState(VOD_SLOT_ID);
+      });
+      for (const event of ["pause", "ended", "seeking"]) {
+        videoEl.addEventListener(event, () => {
+          if (vodPlayerRuntime?.video === videoEl && priorityId() === VOD_SLOT_ID) updateMixer();
+        });
+      }
       videoEl.addEventListener("click", () => {
         if (videoEl.paused) videoEl.play().catch(() => { });
         else videoEl.pause();
@@ -3241,6 +3425,7 @@
         saveState();
         applyRoomAudioState(VOD_SLOT_ID);
         muteBtn.textContent = pref.muted ? "🔇" : "🔊";
+        if (state.activeTab === "mixer") renderSidebarContent();
       });
 
       if (seekEl && videoEl) {
@@ -3624,14 +3809,18 @@
       setTimeout(() => card.remove(), 200);
     };
 
-    card.querySelector("[data-alert-watch]").addEventListener("click", () => {
+    if (!alertObj.room_id) {
+      card.querySelector("[data-alert-watch]").remove();
+      card.querySelector("[data-alert-main]").remove();
+    }
+    card.querySelector("[data-alert-watch]")?.addEventListener("click", () => {
       alertObj.read = true;
       updateUnreadAlertBadge();
       addWatchingRoom(alertObj.room_id);
       closeCard();
     });
 
-    card.querySelector("[data-alert-main]").addEventListener("click", () => {
+    card.querySelector("[data-alert-main]")?.addEventListener("click", () => {
       alertObj.read = true;
       updateUnreadAlertBadge();
       setMainRoom(alertObj.room_id, true);
@@ -3694,7 +3883,7 @@
           window.focus();
           alertObj.read = true;
           updateUnreadAlertBadge();
-          addWatchingRoom(rid);
+          if (rid) addWatchingRoom(rid);
           n.close();
         };
       } catch (_) { }
@@ -4212,6 +4401,7 @@
 
   function destroyMediaEngine(instRecord) {
     if (!instRecord) return;
+    resetRoomMix(instRecord);
     if (instRecord.bufferTimer) {
       clearTimeout(instRecord.bufferTimer);
       instRecord.bufferTimer = null;
@@ -4250,6 +4440,9 @@
     }
 
     destroyMediaEngine(inst);
+    if (inst.hasWebAudio) {
+      for (const node of Object.values(inst.video._bwAudioChain)) node.disconnect();
+    }
     if (closeWs) {
       inst.wsDestroyed = true;
       inst.wsSeq = (inst.wsSeq || 0) + 1;
@@ -4277,6 +4470,11 @@
       inst.wrapper.parentNode.removeChild(inst.wrapper);
     }
     activeInstances.delete(rid);
+    if (Number(state.priorityRoom) === rid) {
+      state.priorityRoom = "";
+      saveState();
+    }
+    syncMixTimer();
   }
 
   async function handleStreamDisconnectOrError(roomId, reasonText) {
@@ -4535,6 +4733,9 @@
     const btnClose = wrapper.querySelector(".bw-btn-close");
     btnMute.textContent = getAudioPref(rid).muted ? "🔇" : "🔊";
 
+    video.addEventListener("loadedmetadata", () => {
+      if (activeInstances.get(rid)?.video === video) applyRoomAudioState(rid);
+    });
     video.addEventListener("playing", () => {
       const inst = activeInstances.get(rid);
       if (inst) {
@@ -5295,6 +5496,7 @@
     }
 
     let vodTile = document.querySelector("[data-vod-tile]");
+    const previousVodTile = vodTile;
     if (!vodExists) {
       if (vodTile) {
         destroyVodPlayerRuntime();
@@ -5314,6 +5516,17 @@
       updateVodTileVisual(vodTile);
     }
 
+    if (previousVodTile !== vodTile) {
+      if (state.vodUseEmbed && state.priorityRoom === VOD_SLOT_ID) {
+        state.priorityRoom = "";
+        syncMixTimer();
+        saveState();
+      }
+      if (state.activeTab === "mixer") renderSidebarContent();
+    }
+
+    const vodVideo = vodTile?.querySelector(".bw-vod-video");
+    const resumeVod = vodVideo && !vodVideo.paused && !vodVideo.ended;
     for (let idx = 0; idx < slottedItems.length; idx++) {
       const slotItem = slottedItems[idx];
       const isMain = slotItem === effectiveMainSlot && slottedItems.length > 1;
@@ -5333,15 +5546,6 @@
         vodTile.style.gridColumn = area ? area.col : "auto";
         vodTile.style.gridRow = area ? area.row : "auto";
         gridEl.appendChild(vodTile);
-        const vEl = vodTile.querySelector(".bw-vod-video");
-        if (
-          vEl &&
-          vEl.paused &&
-          vodPlayerRuntime &&
-          (vodPlayerRuntime.dashPlayer || vEl.currentSrc)
-        ) {
-          vEl.play().catch(() => { });
-        }
       } else {
         const inst = activeInstances.get(Number(slotItem));
         if (inst) {
@@ -5390,16 +5594,9 @@
       if (vodTile.parentNode !== audioPoolEl) {
         audioPoolEl.appendChild(vodTile);
       }
-      const vEl = vodTile.querySelector(".bw-vod-video");
-      if (
-        vEl &&
-        vEl.paused &&
-        vodPlayerRuntime &&
-        (vodPlayerRuntime.dashPlayer || vEl.currentSrc)
-      ) {
-        vEl.play().catch(() => { });
-      }
     }
+    // 仅恢复因移动 DOM 而中断的播放，保留用户主动暂停的状态。
+    if (resumeVod && vodVideo.paused) vodVideo.play().catch(() => { });
   }
 
   function addWatchingRoom(roomId) {
@@ -5951,6 +6148,7 @@
   }
 
   function renderSidebarContent() {
+    stopMixerMeters?.();
     closeComposerPopup();
     const container = document.getElementById("bw-sb-content");
     if (!container) return;
@@ -7808,54 +8006,187 @@
     });
   }
 
+  // 旁路采样，不串入播放链。分开测量左右声道，避免反相抵消。
+  function createLevelTap(node) {
+    const splitter = node.context.createChannelSplitter(2);
+    const channels = [0, 1].map((index) => {
+      const analyser = node.context.createAnalyser();
+      analyser.fftSize = 2048;
+      splitter.connect(analyser, index);
+      return analyser;
+    });
+    node.connect(splitter);
+    const samples = new Float32Array(channels[0].fftSize);
+    return {
+      readDb() {
+        let maxPower = 0;
+        for (const channel of channels) {
+          channel.getFloatTimeDomainData(samples);
+          let sum = 0;
+          for (let i = 0; i < samples.length; i++) sum += samples[i] * samples[i];
+          maxPower = Math.max(maxPower, sum / samples.length);
+        }
+        return 10 * Math.log10(maxPower);
+      },
+      close() {
+        // 房间被移除时播放链可能已整体断开。
+        try { node.disconnect(splitter); } catch (_) { }
+        splitter.disconnect();
+      },
+    };
+  }
+
+  function startMixerMeters(container) {
+    stopMixerMeters?.();
+    if (state.activeTab !== "mixer" || state.sidebarCollapsed || document.hidden) return;
+    const cards = Array.from(container.querySelectorAll("[data-mix-meter]"), (panel) => {
+      const rid = mixKey(panel.dataset.mixMeter);
+      applyRoomAudioState(rid);
+      return {
+        rid,
+        info: panel.querySelector(".bw-audio-info"),
+        mix: panel.querySelector(".bw-mix-info"),
+        rows: Array.from(panel.querySelectorAll(".bw-level"), (row) => ({
+          bar: row.querySelector("i"), text: row.querySelector("output"),
+        })),
+      };
+    });
+    if (!cards.length) return;
+    const busInfo = container.querySelector(".bw-bus-info");
+    let busTap;
+    const release = (card) => {
+      card.taps?.forEach((tap) => tap.close());
+      card.taps = null;
+    };
+    function update() {
+      if (busInfo && mixBus && state.busLimit) {
+        if (!busTap) busTap = createLevelTap(mixBus.output);
+        const db = busTap.readDb();
+        const reduction = Math.abs(mixBus.limiter.reduction);
+        const status = `总输出 ${db < -60 ? "< −60" : db.toFixed(1)} dBFS · 压缩衰减 ${reduction.toFixed(1)} dB`;
+        if (busInfo.textContent !== status) busInfo.textContent = status;
+      }
+      for (const card of cards) {
+        const inst = mixSource(card.rid);
+        const video = inst?.video;
+        const chain = video?._bwAudioChain;
+        if (card.chain !== chain) {
+          release(card);
+          card.chain = chain;
+          if (chain) card.taps = [createLevelTap(chain.sourceNode), createLevelTap(chain.pannerNode)];
+        }
+        const ready = video && video.readyState >= 1;
+        const running = chain?.gainNode.context.state === "running";
+        let status;
+        if (!ready) status = "等待音频";
+        else if (!chain && !(video.currentSrc || video.src).startsWith("blob:")) {
+          status = `原生音量 ×${(video.muted ? 0 : video.volume).toFixed(2)} · 上限 100% · 不支持增强和总线处理`;
+        } else if (!running) status = "音频未就绪 · 点击页面启用";
+        else {
+          const gain = chain.gainNode.gain.value;
+          const reduction = Math.abs(chain.compressorNode.reduction);
+          status = `Web Audio · 增益 ×${gain.toFixed(2)} · 压缩衰减 ${reduction.toFixed(1)} dB`;
+        }
+        card.info.classList.toggle("limited", ready && !running);
+        if (card.info.textContent !== status) card.info.textContent = status;
+        const details = [];
+        if (running && state.autoLevel && !getAudioPref(card.rid).skipLevel) {
+          const db = 20 * Math.log10(chain.autoGain.gain.value);
+          details.push(`均衡 ${db > 0 ? "+" : ""}${db.toFixed(1)} dB`);
+        }
+        if (running && state.priorityRoom) {
+          if (priorityId() === card.rid) {
+            details.push(inst.holdUntil > audioCtx.currentTime ? "优先发声中" : "优先音源");
+          } else if (isDuckExempt(card.rid)) {
+            details.push("免避让");
+          } else {
+            const db = 20 * Math.log10(chain.duckGain.gain.value);
+            if (db < -0.1) details.push(`避让 ${db.toFixed(1)} dB`);
+          }
+        }
+        const detail = details.join(" · ");
+        if (card.mix.textContent !== detail) card.mix.textContent = detail;
+        card.rows.forEach(({ bar, text }, i) => {
+          const db = ready && running ? card.taps[i].readDb() : null;
+          const pct = db === null ? 0 : Math.max(0, Math.min(100, (db + 60) * 100 / 60));
+          bar.style.width = `${pct.toFixed(1)}%`;
+          const value = db === null ? "—" : db < -60 ? "< −60 dB" : `${db.toFixed(1)} dB`;
+          if (text.textContent !== value) text.textContent = value;
+        });
+      }
+    }
+    const timer = setInterval(update, 80);
+    stopMixerMeters = () => {
+      clearInterval(timer);
+      busTap?.close();
+      cards.forEach(release);
+      stopMixerMeters = null;
+    };
+    update();
+  }
+
   function renderMixerTab(container) {
+    stopMixerMeters?.();
     const hasVodNative = hasActiveVod() && !state.vodUseEmbed;
     if (state.watchingIds.length === 0 && !hasVodNative) {
-      container.innerHTML = `<div class="bw-pop-loading">暂无正在播放的音频流</div>`;
+      container.innerHTML = `<div class="bw-pop-loading">${hasActiveVod() ? "官方嵌入视频请使用播放器自带的音量控制" : "暂无正在播放的音频流"}</div>`;
       return;
     }
 
-    const vodCardHtml = hasVodNative
-      ? (() => {
-        const aPref = getAudioPref(VOD_SLOT_ID);
-        const audioOnly = Boolean(state.vodAudioOnly);
-        const volPct = Math.round(aPref.volume * 100);
-        const panVal = Math.round(aPref.pan * 100);
-        return `
-            <div class="bw-card bw-mixer-card">
-              <div class="bw-mixer-head">
-                <span class="bw-room-name"><span class="bw-badge-vod">主站视频</span> ${escapeHtml(state.activeVod.title)}</span>
-              </div>
-              <div class="bw-slider-row">
-                <span>增益 ${volPct}%</span>
-                <input type="range" min="0" max="800" value="${volPct}" data-mix-vol="${VOD_SLOT_ID}" />
-              </div>
-              <div class="bw-slider-row">
-                <span>声像 ${panVal === 0 ? "居中" : panVal < 0 ? `左 ${Math.abs(panVal)}%` : `右 ${panVal}%`}</span>
-                <input type="range" min="-100" max="100" value="${panVal}" data-mix-pan="${VOD_SLOT_ID}" />
-              </div>
-              <div class="bw-room-ops bw-ops-even">
-                <button class="bw-mini-btn ${audioOnly ? "active" : ""}" data-mix-ao="${VOD_SLOT_ID}">${audioOnly ? "恢复画面" : "纯音频"}</button>
-                <button class="bw-mini-btn ${aPref.muted ? "danger" : ""}" data-mix-mute="${VOD_SLOT_ID}">${aPref.muted ? "已静音" : "静音"}</button>
-              </div>
-            </div>
-          `;
-      })()
-      : "";
+    const controls = `
+      <div class="bw-card bw-bus-card">
+        <div class="bw-mixer-head"><b class="bw-room-name">统一混音</b>
+          <span class="bw-hint">仅 Web Audio 音源</span>
+        </div>
+        <div class="bw-mix-switches">
+          <label title="以约 3 秒的平均电平自动补偿，最多 ±12 dB">
+            <input type="checkbox" data-bus="autoLevel" ${state.autoLevel ? "checked" : ""}>自动响度均衡
+          </label>
+          <label title="限制多路叠加后的采样峰值，降低爆音风险">
+            <input type="checkbox" data-bus="busLimit" ${state.busLimit ? "checked" : ""}>总线限幅
+          </label>
+        </div>
+        ${state.autoLevel ? `<label class="bw-bus-row">目标电平
+          <select class="bw-select sm" data-bus="levelTarget">
+            ${[-30, -27, -24, -21, -18].map(db =>
+              `<option value="${db}" ${state.levelTarget === db ? "selected" : ""}>${db} dBFS RMS</option>`).join("")}
+          </select></label>` : ""}
+        <label class="bw-bus-row" title="按音量检测发声，音乐也可能触发。主屏未指定或静音时不避让。">音源优先
+          <select class="bw-select sm" data-bus="priorityRoom">
+            <option value="">关闭</option>
+            <option value="main" ${state.priorityRoom === "main" ? "selected" : ""}>跟随主屏</option>
+            ${hasVodNative ? `<option value="${VOD_SLOT_ID}" ${state.priorityRoom === VOD_SLOT_ID ? "selected" : ""}>主站视频</option>` : ""}
+            ${state.watchingIds.map(id => `<option value="${Number(id)}" ${Number(state.priorityRoom) === Number(id) ? "selected" : ""}>${escapeHtml(getRoomDisplayName(id))}</option>`).join("")}
+          </select>
+        </label>
+        <label class="bw-room-level" title="只影响选择「跟随默认」的纯音频音源，恢复画面后按正常规则避让">
+          <input type="checkbox" data-bus="audioOnlyExempt" ${state.audioOnlyExempt ? "checked" : ""}>纯音频默认免避让
+        </label>
+        ${state.priorityRoom ? `<label class="bw-bus-row">其他音源降低
+          <select class="bw-select sm" data-bus="duckDepth">
+            ${[6, 12, 18].map(db =>
+              `<option value="${db}" ${state.duckDepth === db ? "selected" : ""}>${db} dB</option>`).join("")}
+          </select></label>` : ""}
+        ${state.busLimit ? '<div class="bw-bus-info bw-hint">等待总线音频</div>' : ""}
+      </div>`;
 
-    const cards = state.watchingIds
-      .map((id) => {
-        const rid = Number(id);
-        const roomName = getRoomDisplayName(rid);
+    const ids = state.watchingIds.map(Number);
+    if (hasVodNative) ids.unshift(VOD_SLOT_ID);
+    const cards = ids
+      .map((rid) => {
+        const vod = rid === VOD_SLOT_ID;
+        const roomName = vod ? state.activeVod.title : getRoomDisplayName(rid);
         const aPref = getAudioPref(rid);
-        const audioOnly = isRoomAudioOnly(rid);
+        const audioOnly = vod ? Boolean(state.vodAudioOnly) : isRoomAudioOnly(rid);
+        const pinned = mixKey(state.priorityRoom) === rid;
         const volPct = Math.round(aPref.volume * 100);
         const panVal = Math.round(aPref.pan * 100);
 
         return `
         <div class="bw-card bw-mixer-card">
           <div class="bw-mixer-head">
-            <span class="bw-room-name">${escapeHtml(roomName)}</span>
+            <span class="bw-room-name">${vod ? '<span class="bw-badge-vod">主站视频</span>' : ""}${escapeHtml(roomName)}</span>
+            ${state.autoLevel ? `<label class="bw-room-level"><input type="checkbox" data-level-room="${rid}" ${aPref.skipLevel ? "" : "checked"}>参与均衡</label>` : ""}
           </div>
           <div class="bw-slider-row">
             <span>增益 ${volPct}%</span>
@@ -7864,6 +8195,27 @@
           <div class="bw-slider-row">
             <span>声像 ${panVal === 0 ? "居中" : panVal < 0 ? `左 ${Math.abs(panVal)}%` : `右 ${panVal}%`}</span>
             <input type="range" min="-100" max="100" value="${panVal}" data-mix-pan="${rid}" />
+          </div>
+          <label class="bw-slider-row" title="提升 2.6 kHz 附近的语音频段，适度降低低中频。调至 0 关闭">
+            <span>人声增强 ${aPref.voiceDb ? `+${aPref.voiceDb} dB` : "关"}</span>
+            <input type="range" min="0" max="12" step="1" value="${aPref.voiceDb}" data-mix-voice="${rid}" />
+          </label>
+          <div class="bw-duck-row">
+            <select class="bw-select sm" data-duck-mode="${rid}" aria-label="避让设置" title="优先音源发声时，是否降低此音源音量">
+              <option value="auto">跟随默认 · ${audioOnly && state.audioOnlyExempt ? "免避让" : "参与避让"}</option>
+              <option value="exempt" ${aPref.duckMode === "exempt" ? "selected" : ""}>始终免避让</option>
+              <option value="normal" ${aPref.duckMode === "normal" ? "selected" : ""}>始终参与避让</option>
+            </select>
+            <button type="button" class="bw-mini-btn ${pinned ? "active" : ""}" data-mix-priority="${rid}"
+              aria-pressed="${pinned}" title="只改变音源优先级，不切换主屏">${pinned ? "取消优先" : "设为优先"}</button>
+          </div>
+          <div class="bw-audio-panel" data-mix-meter="${rid}">
+            ${["输入", "输出"].map((label) => `
+              <div class="bw-level" title="左右声道中较高的 RMS 电平（dBFS），刻度 −60 至 0">
+                ${label}<div><i></i></div><output aria-live="off">—</output>
+              </div>`).join("")}
+            <div class="bw-audio-info"></div>
+            <div class="bw-mix-info"></div>
           </div>
           <div class="bw-room-ops bw-ops-even">
             <button class="bw-mini-btn ${audioOnly ? "active" : ""}" data-mix-ao="${rid}">${audioOnly ? "恢复画面" : "纯音频"}</button>
@@ -7874,7 +8226,65 @@
       })
       .join("");
 
-    container.innerHTML = `<div class="bw-mixer-grid">${vodCardHtml}${cards}</div>`;
+    const scrollTop = container.scrollTop;
+    container.innerHTML = `<div class="bw-mixer-grid">${controls}${cards}</div>`;
+    container.scrollTop = scrollTop;
+    startMixerMeters(container);
+
+    const prioritySelect = container.querySelector('[data-bus="priorityRoom"]');
+    container.querySelectorAll("[data-mix-priority]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const id = btn.dataset.mixPriority;
+        prioritySelect.value = prioritySelect.value === id ? "" : id;
+        prioritySelect.dispatchEvent(new Event("change"));
+      });
+    });
+    container.querySelectorAll("[data-duck-mode]").forEach((select) => {
+      select.addEventListener("change", () => {
+        const pref = getAudioPref(mixKey(select.dataset.duckMode));
+        pref.duckMode = select.value;
+        if (state.priorityRoom) updateMixer();
+        saveState();
+      });
+    });
+
+    container.querySelectorAll("[data-bus]").forEach((control) => {
+      control.addEventListener("change", () => {
+        const key = control.dataset.bus;
+        state[key] = control.type === "checkbox" ? control.checked
+          : key === "priorityRoom" ? control.value : Number(control.value);
+        routeMixBus();
+        for (const [rid, inst] of mixSources()) {
+          if (key === "autoLevel") resetLevel(inst);
+          applyRoomAudioState(rid);
+        }
+        syncMixTimer();
+        saveState();
+        renderMixerTab(container);
+      });
+    });
+    container.querySelectorAll("[data-level-room]").forEach((control) => {
+      control.addEventListener("change", () => {
+        const rid = mixKey(control.dataset.levelRoom);
+        getAudioPref(rid).skipLevel = !control.checked;
+        const inst = mixSource(rid);
+        if (inst) resetLevel(inst);
+        applyRoomAudioState(rid);
+        saveState();
+      });
+    });
+
+    container.querySelectorAll("[data-mix-voice]").forEach((inp) => {
+      inp.addEventListener("input", () => {
+        const rid = mixKey(inp.dataset.mixVoice);
+        const pref = getAudioPref(rid);
+        pref.voiceDb = Number(inp.value);
+        inp.previousElementSibling.textContent = pref.voiceDb
+          ? `人声增强 +${pref.voiceDb} dB` : "人声增强 关";
+        applyRoomAudioState(rid);
+        saveState();
+      });
+    });
 
     container.querySelectorAll("[data-mix-ao]").forEach((b) => {
       b.addEventListener("click", () => {
@@ -7894,10 +8304,7 @@
 
     container.querySelectorAll("[data-mix-mute]").forEach((b) => {
       b.addEventListener("click", () => {
-        const key =
-          b.dataset.mixMute === VOD_SLOT_ID
-            ? VOD_SLOT_ID
-            : Number(b.dataset.mixMute);
+        const key = mixKey(b.dataset.mixMute);
         const aPref = getAudioPref(key);
         aPref.muted = !aPref.muted;
         saveState();
@@ -7915,13 +8322,19 @@
 
     container.querySelectorAll("[data-mix-vol]").forEach((inp) => {
       inp.addEventListener("input", () => {
-        const key =
-          inp.dataset.mixVol === VOD_SLOT_ID
-            ? VOD_SLOT_ID
-            : Number(inp.dataset.mixVol);
+        const key = mixKey(inp.dataset.mixVol);
         const aPref = getAudioPref(key);
         aPref.volume = Number(inp.value) / 100;
-        if (aPref.volume > 0 && aPref.muted) aPref.muted = false;
+        if (aPref.volume > 0 && aPref.muted) {
+          aPref.muted = false;
+          const mute = inp.closest(".bw-mixer-card").querySelector("[data-mix-mute]");
+          mute.classList.remove("danger");
+          mute.textContent = "静音";
+          const tileMute = key === VOD_SLOT_ID
+            ? document.querySelector("[data-vod-tile] .bw-vod-mutebtn")
+            : activeInstances.get(key)?.btnMute;
+          if (tileMute) tileMute.textContent = "🔊";
+        }
         saveState();
         applyRoomAudioState(key);
         inp.previousElementSibling.textContent = `增益 ${inp.value}%`;
@@ -7930,10 +8343,7 @@
 
     container.querySelectorAll("[data-mix-pan]").forEach((inp) => {
       inp.addEventListener("input", () => {
-        const key =
-          inp.dataset.mixPan === VOD_SLOT_ID
-            ? VOD_SLOT_ID
-            : Number(inp.dataset.mixPan);
+        const key = mixKey(inp.dataset.mixPan);
         const aPref = getAudioPref(key);
         aPref.pan = Number(inp.value) / 100;
         saveState();
@@ -8080,10 +8490,10 @@
       .addEventListener("click", async () => {
         if (state.notifyDesktop) await requestDesktopNotifyPermission();
         const sample = state.savedRooms[0] || {
-          room_id: 6,
-          uname: "示例关注主播",
+          room_id: null,
+          uname: "测试主播",
           face: "",
-          title: "这是一条开播提醒预览，点击按钮可直接加入多画面导播！",
+          title: "这是一条开播提醒预览。",
         };
         triggerLiveStartAlert(sample, true);
       });
@@ -8670,8 +9080,34 @@
       .bw-layout-name { font-size: 11px; color: #e5e7eb; }
 
       .bw-mixer-head { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+      .bw-bus-card { background: #141e30; border-color: #304665; }
+      .bw-bus-row, .bw-mix-switches, .bw-mix-switches label, .bw-room-level {
+        display: flex; align-items: center; gap: 5px; font-size: 11px; color: #cbd5e1;
+      }
+      .bw-mix-switches { flex-wrap: wrap; justify-content: space-between; }
+      .bw-bus-row .bw-select { width: 62%; margin-left: auto; min-width: 0; }
+      .bw-room-level { white-space: nowrap; }
+      .bw-duck-row { display: flex; gap: 6px; }
+      .bw-duck-row .bw-select { min-width: 0; flex: 1; }
+      .bw-duck-row .bw-mini-btn { min-width: 76px; }
+      .bw-mixer-grid input[type="checkbox"] { accent-color: #2dd4bf; margin: 0; }
+      .bw-mix-info { color: #5eead4; }
+      .bw-mix-info:empty { display: none; }
       .bw-slider-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 11px; color: #cbd5e1; }
-      .bw-slider-row input[type="range"] { flex: 1; accent-color: #3b82f6; }
+      .bw-slider-row input[type="range"] { flex: 1; min-width: 0; accent-color: #3b82f6; }
+      .bw-slider-row > span { flex: 0 0 94px; font-variant-numeric: tabular-nums; }
+      .bw-slider-row input[data-mix-voice] { accent-color: #2dd4bf; }
+      .bw-audio-panel {
+        display: grid; gap: 5px; padding: 8px; background: #101522; border-radius: 6px;
+        font-size: 11px; color: #b5c2d6; font-variant-numeric: tabular-nums;
+      }
+      .bw-level { display: grid; grid-template-columns: auto 1fr 60px; align-items: center; gap: 7px; }
+      .bw-level > div { height: 6px; background: #27334a; border-radius: 3px; overflow: hidden; }
+      .bw-level i { display: block; height: 100%; width: 0; background: #60a5fa; transition: width 80ms linear; }
+      .bw-level + .bw-level i { background: #2dd4bf; }
+      .bw-level output { text-align: right; }
+      .bw-audio-info { color: #9dacbf; font-size: 10.5px; margin-top: 2px; }
+      .bw-audio-info.limited { color: #fbbf24; }
 
       .bw-check-row {
         display: flex; justify-content: space-between; align-items: center; gap: 8px;
@@ -8962,8 +9398,11 @@
       btn.addEventListener("click", () => setSidebarDock(btn.dataset.setDock));
     });
 
+    const refreshMeters = () => startMixerMeters(document.getElementById("bw-sb-content"));
+    document.addEventListener("visibilitychange", refreshMeters);
     document.getElementById("bw-btn-collapse").addEventListener("click", () => {
       state.sidebarCollapsed = !state.sidebarCollapsed;
+      refreshMeters();
       saveState();
       applyShellDockClasses();
     });
