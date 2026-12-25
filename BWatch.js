@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BWatch Lite - B站多路直播导播台
 // @namespace    https://live.bilibili.com/
-// @version      3.14.1
+// @version      3.15.0
 // @updateURL    https://raw.githubusercontent.com/archon111/BWatch-Lite/main/BWatch.js
 // @downloadURL  https://raw.githubusercontent.com/archon111/BWatch-Lite/main/BWatch.js
 // @description  B站多路直播导播台（入口：https://live.bilibili.com/bwatch），支持主站视频DASH原生流播放（倍速/CC字幕/画质/主屏/纯音频/合集选集）与多路直播导播
@@ -483,6 +483,7 @@
     notifyAllFollowing: false,
     notifyIntervalSec: 30,
     autoCloseOffline: true,
+    offlineFill: false,
     savedRooms: [],
     watchingIds: [],
     audioPrefs: {},
@@ -506,9 +507,19 @@
   let state = Object.assign({}, defaultState, GM_getValue(STORAGE_KEY, {}));
   const director = state.director = Object.assign({
     mode: "", mains: [], order: [], locked: [], ratio: 70, scroll: false,
-    pairDirection: "auto",
+    layoutByCount: {},
     failover: "hold", seconds: 60, grid: {}, canvas: {},
   }, state.director);
+  // 旧版只有双屏方向。旧快照恢复时也按相同规则迁移。
+  function migrateLayouts(config) {
+    config.layoutByCount ||= {};
+    if (config.pairDirection && !config.layoutByCount[2]) {
+      config.layoutByCount[2] = { mode: config.pairDirection, lastRow: "stretch" };
+    }
+    delete config.pairDirection;
+  }
+  migrateLayouts(director);
+  if (state.savedDirector) migrateLayouts(state.savedDirector);
   let zoomSlot = null, canvasFront = null, audioFocus = null;
   const interruptions = new Map();
   const draft = { room: 0, text: "", busy: false };
@@ -3597,6 +3608,16 @@
     }
   }
 
+  // 仅接受明确的未开播、直播、轮播状态。空值和请求异常不能判作下播。
+  function liveStatus(value) {
+    return [0, 1, 2, "0", "1", "2"].includes(value) ? Number(value) : undefined;
+  }
+
+  function isOffline(info) {
+    const status = liveStatus(info?.live_status);
+    return status === 0 || status === 2;
+  }
+
   async function fetchRoomInfo(roomId) {
     const json = await safeFetchJson(
       `https://api.live.bilibili.com/xlive/web-room/v1/index/getInfoByRoom?room_id=${roomId}`,
@@ -3619,7 +3640,7 @@
       face: a.face || "",
       title: r.title || `直播间 ${realId}`,
       area_name: r.area_name || "",
-      live_status: Number(r.live_status || 0),
+      live_status: liveStatus(r.live_status),
       online: Number(r.online || 0),
       cover: r.cover || r.keyframe || "",
       notify: true,
@@ -3727,9 +3748,11 @@
         const json = await safeFetchJson(
           `https://api.live.bilibili.com/xlive/web-room/v1/index/getRoomBaseInfo?req_biz=web_room_componet&${qs}`,
         );
+        if (json.code !== 0) continue;
         const byRoom = json.data?.by_room_ids || {};
         for (const key of Object.keys(byRoom)) {
           const info = byRoom[key];
+          if (liveStatus(info?.live_status) === undefined) continue;
           const rid = Number(info.room_id || key);
           const item = {
             room_id: rid,
@@ -3738,7 +3761,7 @@
             title: info.title || "",
             area_name: info.area_name || "",
             cover: info.cover || "",
-            live_status: Number(info.live_status || 0),
+            live_status: liveStatus(info.live_status),
           };
           resultMap.set(rid, item);
           const queryKey = Number(key);
@@ -3938,14 +3961,14 @@
     }
   }
 
-  function handleWatchedRoomOffline(roomId, roomInfo = null) {
+  function handleWatchedRoomOffline(roomId, roomInfo, ending = new Set()) {
     const rid = Number(roomId);
-    if (!state.watchingIds.includes(rid) && !activeInstances.has(rid)) return;
-
-    const protectedSlot = director.mode && (mainSelected(rid) || interruptions.get(rid)?.wasMain);
-    if (interruptions.get(rid)?.offline) return;
-    markInterrupted(rid, true);
-    const autoClose = !protectedSlot && state.autoCloseOffline !== false;
+    if (!state.watchingIds.includes(rid) || !isOffline(roomInfo)) return;
+    const autoClose = state.autoCloseOffline !== false;
+    if (!autoClose) {
+      if (interruptions.get(rid)?.offline) return;
+      markInterrupted(rid, true);
+    }
     const saved = state.savedRooms.find((r) => Number(r.room_id) === rid);
     if (saved) {
       saved.live_status = 0;
@@ -3983,6 +4006,16 @@
     }
 
     if (autoClose) {
+      clearInterruption(rid);
+      if (director.mode === "multi" && director.mains.includes(rid)) {
+        const next = state.offlineFill && replacementSlot(ending);
+        if (next) {
+          director.mains[director.mains.indexOf(rid)] = next;
+        } else if (director.mains.length === 1) {
+          // 最后一路主屏退出时，不能让初始化逻辑把副屏（含锁定画面）提升为主屏。
+          director.subsOnly = true;
+        }
+      }
       removeWatchingRoom(rid);
     } else {
       const inst = activeInstances.get(rid);
@@ -4033,6 +4066,7 @@
 
     const savedIds = state.savedRooms.map((r) => Number(r.room_id));
     const queryIds = [...new Set([...savedIds, ...watchingIds])];
+    const observed = new Map(activeInstances);
     const statusMap = await fetchBatchRoomsStatus(queryIds);
     let savedDirty = false;
 
@@ -4139,15 +4173,14 @@
 
     if (!isBaseline && hasWatching) {
       const autoClose = state.autoCloseOffline !== false;
-      for (const wid of watchingIds) {
+      const ending = new Set(watchingIds.filter(id => isOffline(statusMap.get(id))));
+      for (const wid of ending) {
+        if (observed.get(wid) !== activeInstances.get(wid)) continue;
         const fresh = statusMap.get(wid);
-        if (fresh && Number(fresh.live_status) !== 1) {
-          const wasLive = prevStatusSnapshot.get(wid) === 1;
-          if (autoClose || wasLive) {
-            savedDirty = true;
-            autoWatchedInSession.delete(wid);
-            handleWatchedRoomOffline(wid, fresh);
-          }
+        if (autoClose || prevStatusSnapshot.get(wid) === 1) {
+          savedDirty = true;
+          autoWatchedInSession.delete(wid);
+          handleWatchedRoomOffline(wid, fresh, ending);
         }
       }
     }
@@ -4454,6 +4487,7 @@
     const rid = Number(roomId);
     const inst = activeInstances.get(rid);
     if (!inst) return;
+    inst.loadSeq = (inst.loadSeq || 0) + 1;
 
     if (inst.stallWatchdogTimer) {
       clearInterval(inst.stallWatchdogTimer);
@@ -4503,7 +4537,8 @@
     const instRecord = activeInstances.get(rid);
     if (!instRecord || instRecord.isHandlingDisconnect) return;
     instRecord.isHandlingDisconnect = true;
-    markInterrupted(rid);
+    // 先核对是否下播，避免立即补位定时器抢先执行。
+    markInterrupted(rid, false, true);
     const startSeq = instRecord.loadSeq || 0;
 
     if (instRecord.stallWatchdogTimer) {
@@ -4516,14 +4551,16 @@
         const info = await fetchRoomInfo(rid);
         if (activeInstances.get(rid) !== instRecord || (instRecord.loadSeq || 0) !== startSeq ||
             !instRecord.isHandlingDisconnect) return;
-        if (info && Number(info.live_status) !== 1) {
+        if (isOffline(info)) {
           handleWatchedRoomOffline(rid, info);
           return;
         }
       } catch (_) { }
 
       const curInst = activeInstances.get(rid);
-      if (!curInst || (curInst.loadSeq || 0) !== startSeq) return;
+      if (curInst !== instRecord || (curInst.loadSeq || 0) !== startSeq || !curInst.isHandlingDisconnect) return;
+      const pending = interruptions.get(rid);
+      if (pending) scheduleReplacement(rid, pending);
 
       curInst.reconnectAttempts = Number(curInst.reconnectAttempts || 0) + 1;
       const attempt = curInst.reconnectAttempts;
@@ -5442,7 +5479,8 @@
     for (const { id, index } of hidden) {
       if (ids.includes(id) && !director.mains.includes(id)) director.mains.splice(index, 0, id);
     }
-    if (!director.mains.length) director.mains = director.order.slice(0, 2);
+    if (director.mains.length || !ids.length) director.subsOnly = false;
+    if (!director.mains.length && !director.subsOnly) director.mains = director.order.slice(0, 2);
     if (!ids.includes(zoomSlot)) zoomSlot = null;
     for (const mode of ["grid", "canvas"]) {
       const boxes = director[mode];
@@ -5491,27 +5529,33 @@
     syncComposer();
   }
 
+  function replacementSlot(excluded = new Set()) {
+    return director.order.find(id => !mainSelected(id) && !director.locked.includes(id) &&
+      !excluded.has(id) && !interruptions.has(id) && !isRoomAudioOnly(id) &&
+      (id === VOD_SLOT_ID
+        ? hasActiveVod() && (state.vodUseEmbed || vodPlayerRuntime?.video?.readyState >= 2)
+        : activeInstances.get(id)?.video.readyState >= 2));
+  }
+
   function scheduleReplacement(id, entry) {
     clearTimeout(entry.timer);
     if (!director.mode || director.failover === "hold" || !mainSelected(id) || director.locked.includes(id)) return;
     const delay = director.failover === "now" ? 0 : director.seconds * 1000;
     entry.timer = setTimeout(() => {
       if (interruptions.get(id) !== entry || !director.mode || !mainSelected(id) || director.locked.includes(id)) return;
-      const next = director.order.find(x => !mainSelected(x) && !director.locked.includes(x) &&
-        !interruptions.has(x) && !isRoomAudioOnly(x) &&
-        (x === VOD_SLOT_ID || activeInstances.get(x)?.video.readyState >= 2));
+      const next = replacementSlot();
       if (next) swapSlots(id, next);
     }, Math.max(0, entry.start + delay - Date.now()));
   }
 
-  function markInterrupted(id, offline = false) {
+  function markInterrupted(id, offline = false, checking = false) {
     let entry = interruptions.get(id);
     if (!entry) {
       entry = { start: Date.now(), wasMain: !!director.mode && mainSelected(id) };
       interruptions.set(id, entry);
-      scheduleReplacement(id, entry);
       syncComposer();
     }
+    if (!checking) scheduleReplacement(id, entry);
     if (!offline || entry.retry || !director.mode || !(entry.wasMain || mainSelected(id))) return;
     entry.offline = true;
     const retry = async () => {
@@ -5530,40 +5574,51 @@
     entry.retry = setTimeout(retry, 30000);
   }
 
-  function packSlots(ids, top = 0, height = 100, direction = "auto") {
-    if (!ids.length) return {};
-    if (ids.length === 2 && direction === "horizontal") {
-      return { [ids[0]]: [0, top, 50, height], [ids[1]]: [50, top, 50, height] };
-    }
-    if (ids.length === 2 && direction === "vertical") {
-      return { [ids[0]]: [0, top, 100, height / 2], [ids[1]]: [0, top + height / 2, 100, height / 2] };
+  function mainLayout() {
+    return director.layoutByCount[director.mains.length] || { mode: "auto", lastRow: "stretch" };
+  }
+
+  function layoutColumns(count, height, pref = {}) {
+    if (count < 2) return count;
+    if (pref.mode === "horizontal") return count;
+    if (pref.mode === "vertical") return 1;
+    if (pref.mode === "custom" && Number.isInteger(pref.columns)) {
+      return Math.min(count, Math.max(1, pref.columns));
     }
     // 在当前区域中选出能容纳最大 16:9 画面的行列数。
     const stage = document.getElementById("bw-grid");
     const width = stage?.clientWidth || 1280;
     const available = (stage?.clientHeight || 720) * height / 100;
     let cols = 1, best = 0;
-    for (let n = 1; n <= ids.length; n++) {
-      const score = Math.min(width / n, available / Math.ceil(ids.length / n) * 16 / 9);
+    for (let n = 1; n <= count; n++) {
+      const score = Math.min(width / n, available / Math.ceil(count / n) * 16 / 9);
       if (score >= best) {
         best = score;
         cols = n;
       }
     }
+    return cols;
+  }
+
+  function packSlots(ids, top = 0, height = 100, pref = {}) {
+    if (!ids.length) return {};
+    const cols = layoutColumns(ids.length, height, pref);
     const rows = Math.ceil(ids.length / cols);
     return Object.fromEntries(ids.map((id, i) => {
       const row = Math.floor(i / cols);
-      const width = 100 / Math.min(cols, ids.length - row * cols);
-      return [id, [i % cols * width, top + row * height / rows, width, height / rows]];
+      const cells = Math.min(cols, ids.length - row * cols);
+      const width = 100 / (["left", "center"].includes(pref.lastRow) ? cols : cells);
+      const offset = pref.lastRow === "center" ? (cols - cells) * width / 2 : 0;
+      return [id, [offset + i % cols * width, top + row * height / rows, width, height / rows]];
     }));
   }
 
   function directorBoxes() {
     const d = director;
     const subs = d.order.filter(id => !d.mains.includes(id));
-    const split = subs.length ? d.ratio : 100;
+    const split = !d.mains.length ? 0 : subs.length ? d.ratio : 100;
     const auto = {
-      ...packSlots(d.mains, 0, split, d.mode === "multi" ? d.pairDirection : "auto"),
+      ...packSlots(d.mains, 0, split, d.mode === "multi" ? mainLayout() : {}),
       ...packSlots(subs, split, 100 - split),
     };
     if (d.mode === "multi") return auto;
@@ -5665,7 +5720,7 @@
     const boxes = directorBoxes();
     const subs = d.order.filter(id => !d.mains.includes(id));
     const strip = stage.querySelector(".bw-strip");
-    const scrolling = d.mode === "multi" && d.scroll && !zoomSlot && subs.length;
+    const scrolling = d.mode === "multi" && d.mains.length && d.scroll && !zoomSlot && subs.length;
     if (strip) {
       strip.hidden = !scrolling;
       strip.firstChild.style.width = Math.max(100, subs.length*32) + "%";
@@ -5682,9 +5737,10 @@
       } else placeSlot(tile, zoomSlot ? [0,0,100,100] : boxes[id]);
     }
     const divider = stage.querySelector(".bw-divider");
-    divider.hidden = zoomSlot || d.mode !== "multi" || !subs.length;
+    divider.hidden = zoomSlot || d.mode !== "multi" || !d.mains.length || !subs.length;
     divider.style.top = d.ratio + "%";
     if (d.mode === "multi") {
+      updateLayoutPicker();
       for (const thumb of document.querySelectorAll(".bw-map [data-thumb]")) {
         const box = boxes[mixKey(thumb.dataset.thumb)];
         if (box) placeSlot(thumb, box);
@@ -5746,6 +5802,58 @@
     }
   }
 
+  // 面板和舞台使用同一套坐标；拖动分隔线时只在有效列数改变后更新控件。
+  function updateLayoutPicker() {
+    const picker = document.getElementById("bw-layout-picker");
+    if (!picker || director.mode !== "multi") return;
+    const ids = director.mains;
+    const count = ids.length;
+    const subs = director.order.length - count;
+    const height = subs ? director.ratio : 100;
+    const pref = mainLayout();
+    const autoCols = layoutColumns(count, height);
+    const cols = layoutColumns(count, height, pref);
+    const key = [count, subs, autoCols, cols, pref.mode, pref.lastRow].join("/");
+    if (picker.dataset.layout === key) return;
+    picker.dataset.layout = key;
+    const summary = `<div class="bw-d-row"><b>主屏排列</b><span>主屏 ${count} · 副屏 ${subs}</span></div>`;
+    if (!count) {
+      picker.innerHTML = summary + (subs ? '<div class="bw-hint">当前仅有副屏，可选择画面设为主屏</div>' : "");
+      return;
+    }
+    const choices = [["auto", "自动", autoCols], ["horizontal", count === 2 ? "左右" : "横排", count],
+      ["vertical", count === 2 ? "上下" : "竖排", 1]];
+    for (let n = 2; n < count && n <= 4; n++) choices.push(["custom", n + " 列", n]);
+    if (pref.mode === "custom" && cols > 4 && cols < count) choices.push(["custom", cols + " 列", cols]);
+    const cards = choices.map(([mode, label, columns]) => {
+      const selected = mode === pref.mode && columns === cols;
+      const boxes = packSlots(ids, 0, 100, { mode: "custom", columns, lastRow: pref.lastRow });
+      const cells = Object.values(boxes).map(([x,y,w,h]) =>
+        `<i style="left:${x}%;top:${y}%;width:${w}%;height:${h}%"></i>`).join("");
+      return `<button type="button" data-arrange="${mode}" data-cols="${columns}" aria-pressed="${selected}" ${count < 2 ? "disabled" : ""}>
+        <span aria-hidden="true">${cells}</span>${label}</button>`;
+    }).join("");
+    const options = ids.map((_,i) =>
+      `<option value="${i+1}" ${cols === i+1 ? "selected" : ""}>${i+1} 列</option>`).join("");
+    const align = [["stretch","自动铺满"],["center","等大居中"],["left","等大靠左"]].map(([value,label]) =>
+      `<button type="button" class="bw-mini-btn ${pref.lastRow === value ? "active" : ""}" data-align="${value}">${label}</button>`).join("");
+    picker.innerHTML = summary + `<div class="bw-arrangements">${cards}</div>` +
+      (count === 1 ? '<div class="bw-hint">将另一画面设为主屏即可选择排列</div>' :
+        `<label class="bw-d-row">每行列数 <select class="bw-select sm" data-columns>${options}</select>
+          <span>${Math.ceil(count / cols)} 行 × ${cols} 列</span></label>
+         ${count % cols ? `<div class="bw-d-row">末行 ${align}</div>` : ""}`);
+  }
+
+  function setMainLayout(mode, columns, lastRow = mainLayout().lastRow) {
+    const count = director.mains.length;
+    if (director.mode !== "multi" || count < 2) return;
+    if (mode === "custom" && columns === 1) mode = "vertical";
+    if (mode === "custom" && columns === count) mode = "horizontal";
+    director.layoutByCount[count] = { mode, lastRow, columns: mode === "custom" ? columns : undefined };
+    saveState();
+    paintDirector(document.getElementById("bw-grid"));
+  }
+
   function renderDirector(container) {
     const d = director;
     if (d.mode) syncDirector(getVisibleStageItems());
@@ -5759,16 +5867,11 @@
       <div class="bw-d-row">${Object.entries(names).map(([key,text])=>button(text,key,d.mode===key)).join("")}</div>`;
     if (d.mode) {
       const boxes = directorBoxes();
+      if (d.mode === "multi") panel.innerHTML += '<div id="bw-layout-picker"></div>';
       panel.innerHTML += `<div class="bw-map">${d.order.map(id => `<button data-thumb="${id}" class="${mainSelected(id)?"major":""}" title="${label(id)}">${d.locked.includes(id)?"🔒":mainSelected(id)?"★ ":""}${label(id)}</button>`).join("")}</div>
         <div class="bw-hint">拖动或依次点击两个缩略图换位${d.mode==="multi" ? "" : " · 拖动画面右下角调整大小"}</div>
         <div class="bw-d-row">${button("保存布局","save")}${state.savedDirector ? button("恢复布局","load") : ""}</div>
-        ${d.mode === "multi" && d.mains.length === 2 ? `
-          <div class="bw-d-row">主屏排列
-            ${button("自动", "auto", d.pairDirection === "auto")}
-            ${button("左右", "horizontal", d.pairDirection === "horizontal")}
-            ${button("上下", "vertical", d.pairDirection === "vertical")}
-          </div>` : ""}
-        ${d.mode==="multi" && d.order.length > d.mains.length ? `<label class="bw-d-row">主屏 <output>${d.ratio}%</output><input type="range" min="30" max="90" value="${d.ratio}"></label>
+        ${d.mode==="multi" && d.mains.length && d.order.length > d.mains.length ? `<label class="bw-d-row">主屏 <output>${d.ratio}%</output><input type="range" min="30" max="90" value="${d.ratio}"></label>
         <div class="bw-d-row">${button("副屏滚动","scroll",d.scroll)}${button("全部可见","fit",!d.scroll)}</div>` : d.mode === "multi" ? "" : button("重新排列","pack")}
         <div class="bw-d-row">断流<select class="bw-select sm" data-policy>
           <option value="hold">原位重连</option><option value="wait">超时补位</option><option value="now">立即补位</option></select>
@@ -5784,6 +5887,7 @@
             <select class="bw-select sm" aria-label="交换画面"><option value="">换位</option>
             ${d.order.filter(x=>x!==id).map(x=>`<option value="${x}">${label(x)}</option>`).join("")}</select></div>
           </div>`).join("")}`;
+      updateLayoutPicker();
       let start;
       for (const thumb of panel.querySelectorAll("[data-thumb]")) {
         const id = mixKey(thumb.dataset.thumb);
@@ -5809,6 +5913,7 @@
       }
       panel.querySelector("[data-policy]").value = d.failover;
       panel.onchange = e => {
+        if (e.target.matches("[data-columns]")) return setMainLayout("custom", Number(e.target.value));
         if (e.target.closest("[data-room-key]")) return swapSlots(mixKey(e.target.closest("[data-room-key]").dataset.roomKey),mixKey(e.target.value));
         if (e.target.matches("[data-policy]")) d.failover = e.target.value;
         else if (e.target.type==="number") d.seconds = Math.min(3600,Math.max(1,Number(e.target.value)));
@@ -5818,17 +5923,30 @@
       };
     }
     panel.onclick = e => {
+      const choice = e.target.closest("[data-arrange]");
+      if (choice) return setMainLayout(choice.dataset.arrange, Number(choice.dataset.cols));
+      if (e.target.dataset.align) {
+        const pref = mainLayout();
+        return setMainLayout(pref.mode, pref.columns, e.target.dataset.align);
+      }
       const action = e.target.dataset.do;
       if (!action) return;
       if (action==="save") {
         state.savedDirector = structuredClone(d);
         showToast("已保存当前布局");
       }
-      if (action==="load") Object.assign(d, structuredClone(state.savedDirector));
+      if (action==="load") {
+        const saved = structuredClone(state.savedDirector);
+        const count = saved.mains.length;
+        const prefs = d.layoutByCount;
+        if (saved.mode === "multi" && count > 1) {
+          prefs[count] = saved.layoutByCount[count] || { mode: "auto", lastRow: "stretch" };
+        }
+        Object.assign(d, { subsOnly: false }, saved, { layoutByCount: prefs });
+      }
       const id = mixKey(e.target.closest("[data-room-key]")?.dataset.roomKey);
       zoomSlot = action==="zoom" && zoomSlot!==id ? id : null;
       if (names[action]) d.mode = action;
-      if (["auto", "horizontal", "vertical"].includes(action)) d.pairDirection = action;
       if (action==="exit") d.mode = "";
       if (action==="main") return toggleMain(id);
       if (action==="lock") {
@@ -8883,6 +9001,12 @@
             <span>在看主播下播后自动关闭画面并提醒</span>
             <input type="checkbox" id="bw-cfg-auto-close-offline" ${autoCloseOffline ? "checked" : ""} />
           </label>
+          <label class="bw-check-row">多主屏下播后
+            <select id="bw-cfg-offline-fill" class="bw-select sm" ${autoCloseOffline ? "" : "disabled"}>
+              <option value="reduce">自动减少主屏</option>
+              <option value="fill" ${state.offlineFill ? "selected" : ""}>优先副屏补位</option>
+            </select>
+          </label>
           <label class="bw-check-row">
             <span>发送浏览器桌面系统通知</span>
             <input type="checkbox" id="bw-cfg-desktop-notify" ${state.notifyDesktop ? "checked" : ""} />
@@ -8952,8 +9076,14 @@
       .querySelector("#bw-cfg-auto-close-offline")
       .addEventListener("change", (e) => {
         state.autoCloseOffline = e.target.checked;
+        container.querySelector("#bw-cfg-offline-fill").disabled = !e.target.checked;
         saveState();
       });
+
+    container.querySelector("#bw-cfg-offline-fill").addEventListener("change", e => {
+      state.offlineFill = e.target.value === "fill";
+      saveState();
+    });
 
     container
       .querySelector("#bw-cfg-desktop-notify")
@@ -9639,6 +9769,15 @@
       .bw-d-row { display:flex; align-items:center; gap:5px; flex-wrap:wrap; }
       .bw-d-row b,.bw-d-row input[type=range] { flex:1; min-width:65px; }
       .bw-d-row .bw-select { width:auto; min-width:52px; max-width:56%; }
+      #bw-layout-picker { display:grid; gap:8px; padding:10px; background:#141c2c; border:1px solid #293750; border-radius:8px; }
+      #bw-layout-picker .bw-d-row span { font-size:11px; color:#a9bad5; margin-left:auto; }
+      .bw-arrangements { display:grid; grid-template-columns:repeat(auto-fit,minmax(54px,1fr)); gap:5px; }
+      .bw-arrangements button { padding:6px 4px 4px; background:#1b263a; color:#cbd5e1; border:1px solid #35455f; border-radius:6px; font-size:11px; cursor:pointer; }
+      .bw-arrangements button:hover { border-color:#60a5fa; }
+      .bw-arrangements button[aria-pressed=true] { background:#1d4ed8; color:white; border-color:#60a5fa; }
+      .bw-arrangements button:disabled { opacity:.55; cursor:default; }
+      .bw-arrangements span { display:block; position:relative; margin:0 auto 4px; width:100%; max-width:64px; height:32px; }
+      .bw-arrangements i { position:absolute; background:currentColor; background-clip:content-box; padding:0.65px; opacity:.85; border-radius:2px; }
       .bw-d-room { display:grid; gap:6px; min-width:0; padding:8px; border-radius:7px; background:#171e2d; }
       .bw-d-room span { white-space:nowrap; text-overflow:ellipsis; overflow:hidden; }
       .bw-d-room .bw-select { max-width:80px; }
