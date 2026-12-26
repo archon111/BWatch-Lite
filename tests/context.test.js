@@ -10,6 +10,20 @@ const read = path => readFileSync(path, "utf8");
 const make = (options = {}) => snapshot("layout", { ...state, read, ...options });
 const edit = transform => path => path === "src/main.js" ? transform(read(path)) : read(path);
 
+test("第三阶段资料按问题取材，排除账号与请求正文", () => {
+  for (const [name, symbol] of [
+    ["api","safeFetchJson"], ["following","createFollowingPager"],
+    ["rooms","handleWatchedRoomOffline"], ["monitor","checkLiveStatusChanges"],
+    ["danmaku","isDuplicateDanmaku"], ["composer","sendLiveDanmaku"],
+    ["socket","parseWsBuffer"],
+  ]) {
+    const text = snapshot(name, { ...state, read });
+    assert.ok(text.includes(symbol) && text.includes("assert."), name);
+    assert.ok(!/document\.cookie|bili_jct|src\/api\/chat.js|src\/api\/navigation.js|function updateMixer/.test(text));
+    assert.ok(Array.from(text).length <= 12000);
+  }
+});
+
 test("第二阶段资料按职责隔离，不读取本地数据", () => {
   for (const [name, fn, check] of [
     ["config", "createState", "pairDirection"],

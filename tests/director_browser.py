@@ -12,8 +12,7 @@ MOUNT = "//! src/main.js | mount BWatch"
 assert RELEASE.count(MOUNT) == 1, "Missing or ambiguous mount marker in BWatch.js"
 MOCK = """
   const restartChecks = startLiveMonitorLoop;
-  startLiveMonitorLoop = connectRoomDanmakuWs = () => {};
-  safeFetchJson = async () => ({code: 0, data: {by_room_ids: window.statuses}});
+  startLiveMonitorLoop = () => {};
   loadStreamIntoInstance = id => {
     const item = activeInstances.get(id);
     item.loadedAudioOnly = isRoomAudioOnly(id);
@@ -29,7 +28,8 @@ MOCK = """
       finally { startVodDashPlayback = original; }
     },
     clearInterruption, addWatchingRoom, removeWatchingRoom, syncGridSlots,
-    handleWatchedRoomOffline, runLiveStatusCheck, renderSidebarContent, directorBoxes};
+    handleStreamDisconnectOrError, handleWatchedRoomOffline, checkLiveStatusChanges,
+    renderSidebarContent, directorBoxes};
 """
 SOURCE = RELEASE.replace(MOUNT, MOCK)
 URL = "https://bwatch.invalid/bwatch"
@@ -123,6 +123,32 @@ def run(page):
             window.saved = structuredClone(value);
           };
           window.GM_xmlhttpRequest = () => { throw Error("unexpected network request"); };
+          window.pages = [];
+          window.posts = 0;
+          window.WebSocket = class {
+            close() {}
+            send() { throw Error("unexpected socket send"); }
+          };
+          window.fetch = async (url, options) => {
+            const {pathname, searchParams} = new URL(url);
+            if (options?.method === "POST") {
+              window.posts++;
+              throw Error("POST blocked in offline fixture");
+            }
+            const reply = data => new Response(JSON.stringify({code:0, data}));
+            if (pathname.endsWith("/following")) {
+              const n = Number(searchParams.get("page"));
+              pages.push(n);
+              if (n === 2 && pages.length === 2) throw Error("offline retry");
+              const ids = n === 1 ? [1] : n === 2 ? [1,2] : [];
+              return reply({list: ids.map(roomid => ({roomid, live_status:1})), has_more:n < 2});
+            }
+            if (pathname.endsWith("/getRoomBaseInfo")) return reply({by_room_ids: window.statuses});
+            if (pathname.endsWith("/getInfoByRoom")) return reply({room_info:{live_status:1}});
+            if (pathname.endsWith("/room_init")) return reply({room_id:searchParams.get("id")});
+            if (pathname.endsWith("/nav") || pathname.endsWith("/getDanmuInfo")) return reply({});
+            throw Error("unexpected offline request");
+          };
         }""", saved or {
             "activeTab": "layout", "watchingIds": list(range(1, n + 1)),
             "savedRooms": [{"room_id": i, "uname": f"模拟 {i}"} for i in range(1, 13)],
@@ -137,7 +163,7 @@ def run(page):
         evaluate("""statuses => {
           window.statuses = Object.fromEntries(Object.entries(statuses).map(
             ([id, value]) => [id, {live_status: value}]));
-          return app.runLiveStatusCheck(false);
+          return app.checkLiveStatusChanges(false);
         }""", {str(key): value for key, value in statuses.items()})
 
     def check(ids, columns):
@@ -149,6 +175,36 @@ def run(page):
         else:
             assert page.locator("[data-arrange]:enabled").count() == 0
         assert evaluate("""() => [...app.activeInstances.values()].every(i => i.loads === 1)""")
+
+    open_rooms(0, 0)
+    click('[data-main-tab="rooms"]')
+    click('[data-room-sub="following"]')
+    # The first short page should trigger a real IntersectionObserver without a click.
+    page.wait_for_function("pages.length === 2 && document.querySelector('.bw-follow-footer button').textContent === '重试'")
+    assert page.locator("[data-toggle-follow]").count() == 1
+    click(".bw-follow-footer button")
+    page.wait_for_function("document.querySelector('.bw-follow-footer span').textContent.includes('已到底')")
+    assert evaluate("pages") == [1, 2, 2]
+    assert page.locator("[data-toggle-follow]").count() == 2
+    click('[data-toggle-follow="2"]')
+    assert evaluate("app.state.watchingIds") == [2]
+    assert evaluate("pages") == [1, 2, 2]
+
+    open_rooms(2, 2)
+    click('[data-main-tab="danmaku"]')
+    page.select_option("#bw-dm-send-room-select", "1")
+    page.fill("#bw-dm-input", "offline draft")
+    evaluate("void app.handleStreamDisconnectOrError(1, 'offline test')")
+    page.wait_for_function("app.activeInstances.get(1).timers.has('backoff')")
+    assert page.is_disabled("#bw-dm-send")
+    page.press("#bw-dm-input", "Enter")
+    assert evaluate("posts") == 0
+    assert evaluate("app.director.mains") == [1, 2]
+    page.wait_for_function("app.activeInstances.get(1).loads === 2")
+    assert evaluate("app.activeInstances.get(2).loads === 1")
+    evaluate("app.clearInterruption(1)")
+    assert page.is_enabled("#bw-dm-send")
+    assert page.input_value("#bw-dm-input") == "offline draft"
 
     open_rooms(1, 1)
     assert evaluate("""() => {

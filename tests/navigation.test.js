@@ -6,17 +6,19 @@ import { modules } from "../scripts/modules.js";
 
 test("维护入口的链接、命令、函数和导出索引没有过期", () => {
   const { scripts } = JSON.parse(readFileSync("package.json", "utf8"));
-  for (const file of ["README.md", "AGENTS.md", "docs/maintenance.md", "docs/state-and-timers.md"]) {
+  for (const file of ["README.md", "AGENTS.md", "docs/maintenance.md", "docs/state-and-timers.md", "docs/rooms-and-danmaku.md"]) {
     const text = readFileSync(file, "utf8");
     for (const [, path] of text.matchAll(/\]\(([^)#]+)(?:#[^)]*)?\)/g)) {
       if (!path.includes("://")) assert.ok(existsSync(resolve(dirname(file), path)), path);
     }
     for (const [, cmd] of text.matchAll(/npm run ([\w:-]+)/g)) assert.ok(scripts[cmd], cmd);
   }
-  const main = readFileSync("src/main.js", "utf8");
   const guide = readFileSync("AGENTS.md", "utf8");
-  for (const [, name] of guide.matchAll(/`(\w+)\(\)`/g)) {
-    assert.ok(main.includes("function " + name + "("), name);
+  for (const row of guide.split("\n")) {
+    const file = row.match(/\]\((src\/[\w./-]+\.js)\)/)?.[1] || "src/main.js";
+    for (const [, name] of row.matchAll(/`(\w+)\(\)`/g)) {
+      assert.ok(readFileSync(file,"utf8").includes("function " + name + "("), file + " " + name);
+    }
   }
   for (const [name, item] of Object.entries(modules)) {
     assert.ok(guide.includes("npm run context -- " + name));

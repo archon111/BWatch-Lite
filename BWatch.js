@@ -412,6 +412,1931 @@
     }));
   }
 
+  // src/api/http.js
+  //! src/api/http.js · JSON 请求和油猴媒体请求。只在函数调用时访问网络。
+  function gmFetchBuffer(url, headers = {}, onHandle = null) {
+    return new Promise((resolve, reject) => {
+      if (typeof GM_xmlhttpRequest !== "function") {
+        reject(new Error("当前脚本管理器未启用 GM_xmlhttpRequest"));
+        return;
+      }
+      const reqHeaders = Object.assign(
+        { Referer: "https://www.bilibili.com/" },
+        headers
+      );
+      const req = GM_xmlhttpRequest({
+        method: "GET",
+        url,
+        headers: reqHeaders,
+        timeout: 12e4,
+        responseType: "arraybuffer",
+        onload: (res) => {
+          if (res.status >= 200 && res.status < 300 && res.response) {
+            resolve({
+              buffer: res.response,
+              status: res.status,
+              responseHeaders: res.responseHeaders || ""
+            });
+          } else {
+            reject(new Error(`媒体分片请求失败 (HTTP ${res.status})`));
+          }
+        },
+        onerror: (err) => {
+          const detail = err?.error || err?.statusText || "连接被重置或跨域受限";
+          reject(new Error(`媒体分片网络连接失败 (${detail})`));
+        },
+        ontimeout: () => reject(new Error("媒体分片请求超时"))
+      });
+      if (typeof onHandle === "function") onHandle(req);
+    });
+  }
+  function gmFetchText(url, headers = {}) {
+    return new Promise((resolve, reject) => {
+      if (typeof GM_xmlhttpRequest !== "function") {
+        reject(new Error("当前脚本管理器未启用 GM_xmlhttpRequest"));
+        return;
+      }
+      GM_xmlhttpRequest({
+        method: "GET",
+        url,
+        headers: Object.assign(
+          {
+            Referer: "https://www.bilibili.com/",
+            Origin: "https://www.bilibili.com"
+          },
+          headers
+        ),
+        onload: (res) => {
+          if (res.status >= 200 && res.status < 300) {
+            resolve(res.responseText || "");
+          } else {
+            reject(new Error(`跨域请求失败 (HTTP ${res.status})`));
+          }
+        },
+        onerror: () => reject(new Error("跨域网络错误")),
+        ontimeout: () => reject(new Error("跨域请求超时"))
+      });
+    });
+  }
+  async function safeFetchJson(url, options = {}, request = fetch) {
+    const headers = Object.assign(
+      { Accept: "application/json, text/plain, */*" },
+      options.headers || {}
+    );
+    const fetchOpts = Object.assign({}, options, {
+      credentials: "include",
+      headers
+    });
+    const shortPath = (() => {
+      try {
+        return new URL(url).pathname;
+      } catch (_) {
+        return String(url).slice(0, 60);
+      }
+    })();
+    const res = await request(url, fetchOpts);
+    const rawText = await res.text();
+    const trimmed = rawText.trim();
+    if (!trimmed) {
+      throw new Error(`[${shortPath}] 返回空内容 (HTTP ${res.status})`);
+    }
+    if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) {
+      if (res.status === 404) {
+        throw new Error(`接口不存在或已变更 [${shortPath}] (HTTP 404)`);
+      }
+      if (res.status === 412 || trimmed.includes("412") || trimmed.includes("security")) {
+        throw new Error(
+          `触发 B站 安全风控 [${shortPath}] (HTTP 412)，请稍候重试`
+        );
+      }
+      if (trimmed.startsWith("<!DOCTYPE") || trimmed.startsWith("<html")) {
+        throw new Error(
+          `[${shortPath}] 返回了网页而非数据 (HTTP ${res.status})，可能请求过快或登录已过期`
+        );
+      }
+      throw new Error(`[${shortPath}] 响应格式异常 (HTTP ${res.status})`);
+    }
+    try {
+      return JSON.parse(trimmed);
+    } catch (_) {
+      throw new Error(`[${shortPath}] JSON 解析失败 (HTTP ${res.status})`);
+    }
+  }
+  function getCookie(name) {
+    const m = document.cookie.match(new RegExp(`(?:^|;\\s*)${name}=([^;]+)`));
+    return m ? decodeURIComponent(m[1]) : "";
+  }
+
+  // src/api/navigation.js
+  //! src/api/navigation.js · 同一页面复用导航结果和正在进行的请求。
+  function md5(str) {
+    function cmn(q, a2, b2, x, s, t) {
+      a2 = (a2 + q | 0) + (x + t | 0) | 0;
+      return (a2 << s | a2 >>> 32 - s) + b2 | 0;
+    }
+    function ff(a2, b2, c2, d2, x, s, t) {
+      return cmn(b2 & c2 | ~b2 & d2, a2, b2, x, s, t);
+    }
+    function gg(a2, b2, c2, d2, x, s, t) {
+      return cmn(b2 & d2 | c2 & ~d2, a2, b2, x, s, t);
+    }
+    function hh(a2, b2, c2, d2, x, s, t) {
+      return cmn(b2 ^ c2 ^ d2, a2, b2, x, s, t);
+    }
+    function ii(a2, b2, c2, d2, x, s, t) {
+      return cmn(c2 ^ (b2 | ~d2), a2, b2, x, s, t);
+    }
+    const bytes = new TextEncoder().encode(str);
+    const n = bytes.length;
+    const words = new Int32Array((n + 8 >>> 6) + 1 << 4);
+    for (let i = 0; i < n; i++) words[i >> 2] |= bytes[i] << (i % 4 << 3);
+    words[n >> 2] |= 128 << (n % 4 << 3);
+    words[words.length - 2] = n << 3;
+    words[words.length - 1] = n >>> 29;
+    let a = 1732584193, b = -271733879, c = -1732584194, d = 271733878;
+    for (let i = 0; i < words.length; i += 16) {
+      const oa = a, ob = b, oc = c, od = d;
+      a = ff(a, b, c, d, words[i], 7, -680876936);
+      d = ff(d, a, b, c, words[i + 1], 12, -389564586);
+      c = ff(c, d, a, b, words[i + 2], 17, 606105819);
+      b = ff(b, c, d, a, words[i + 3], 22, -1044525330);
+      a = ff(a, b, c, d, words[i + 4], 7, -176418897);
+      d = ff(d, a, b, c, words[i + 5], 12, 1200080426);
+      c = ff(c, d, a, b, words[i + 6], 17, -1473231341);
+      b = ff(b, c, d, a, words[i + 7], 22, -45705983);
+      a = ff(a, b, c, d, words[i + 8], 7, 1770035416);
+      d = ff(d, a, b, c, words[i + 9], 12, -1958414417);
+      c = ff(c, d, a, b, words[i + 10], 17, -42063);
+      b = ff(b, c, d, a, words[i + 11], 22, -1990404162);
+      a = ff(a, b, c, d, words[i + 12], 7, 1804603682);
+      d = ff(d, a, b, c, words[i + 13], 12, -40341101);
+      c = ff(c, d, a, b, words[i + 14], 17, -1502002290);
+      b = ff(b, c, d, a, words[i + 15], 22, 1236535329);
+      a = gg(a, b, c, d, words[i + 1], 5, -165796510);
+      d = gg(d, a, b, c, words[i + 6], 9, -1069501632);
+      c = gg(c, d, a, b, words[i + 11], 14, 643717713);
+      b = gg(b, c, d, a, words[i], 20, -373897302);
+      a = gg(a, b, c, d, words[i + 5], 5, -701558691);
+      d = gg(d, a, b, c, words[i + 10], 9, 38016083);
+      c = gg(c, d, a, b, words[i + 15], 14, -660478335);
+      b = gg(b, c, d, a, words[i + 4], 20, -405537848);
+      a = gg(a, b, c, d, words[i + 9], 5, 568446438);
+      d = gg(d, a, b, c, words[i + 14], 9, -1019803690);
+      c = gg(c, d, a, b, words[i + 3], 14, -187363961);
+      b = gg(b, c, d, a, words[i + 8], 20, 1163531501);
+      a = gg(a, b, c, d, words[i + 13], 5, -1444681467);
+      d = gg(d, a, b, c, words[i + 2], 9, -51403784);
+      c = gg(c, d, a, b, words[i + 7], 14, 1735328473);
+      b = gg(b, c, d, a, words[i + 12], 20, -1926607734);
+      a = hh(a, b, c, d, words[i + 5], 4, -378558);
+      d = hh(d, a, b, c, words[i + 8], 11, -2022574463);
+      c = hh(c, d, a, b, words[i + 11], 16, 1839030562);
+      b = hh(b, c, d, a, words[i + 14], 23, -35309556);
+      a = hh(a, b, c, d, words[i + 1], 4, -1530992060);
+      d = hh(d, a, b, c, words[i + 4], 11, 1272893353);
+      c = hh(c, d, a, b, words[i + 7], 16, -155497632);
+      b = hh(b, c, d, a, words[i + 10], 23, -1094730640);
+      a = hh(a, b, c, d, words[i + 13], 4, 681279174);
+      d = hh(d, a, b, c, words[i], 11, -358537222);
+      c = hh(c, d, a, b, words[i + 3], 16, -722521979);
+      b = hh(b, c, d, a, words[i + 6], 23, 76029189);
+      a = hh(a, b, c, d, words[i + 9], 4, -640364487);
+      d = hh(d, a, b, c, words[i + 12], 11, -421815835);
+      c = hh(c, d, a, b, words[i + 15], 16, 530742520);
+      b = hh(b, c, d, a, words[i + 2], 23, -995338651);
+      a = ii(a, b, c, d, words[i], 6, -198630844);
+      d = ii(d, a, b, c, words[i + 7], 10, 1126891415);
+      c = ii(c, d, a, b, words[i + 14], 15, -1416354905);
+      b = ii(b, c, d, a, words[i + 5], 21, -57434055);
+      a = ii(a, b, c, d, words[i + 12], 6, 1700485571);
+      d = ii(d, a, b, c, words[i + 3], 10, -1894986606);
+      c = ii(c, d, a, b, words[i + 10], 15, -1051523);
+      b = ii(b, c, d, a, words[i + 1], 21, -2054922799);
+      a = ii(a, b, c, d, words[i + 8], 6, 1873313359);
+      d = ii(d, a, b, c, words[i + 15], 10, -30611744);
+      c = ii(c, d, a, b, words[i + 6], 15, -1560198380);
+      b = ii(b, c, d, a, words[i + 13], 21, 1309151649);
+      a = ii(a, b, c, d, words[i + 4], 6, -145523070);
+      d = ii(d, a, b, c, words[i + 11], 10, -1120210379);
+      c = ii(c, d, a, b, words[i + 2], 15, 718787259);
+      b = ii(b, c, d, a, words[i + 9], 21, -343485551);
+      a = a + oa | 0;
+      b = b + ob | 0;
+      c = c + oc | 0;
+      d = d + od | 0;
+    }
+    return [a, b, c, d].map((x) => {
+      let s = "";
+      for (let j = 0; j < 4; j++)
+        s += (x >>> j * 8 & 255).toString(16).padStart(2, "0");
+      return s;
+    }).join("");
+  }
+  function createNavigation(safeFetchJson2) {
+    let wbiCache = null;
+    let wbiPendingPromise = null;
+    async function getNavAndWbi() {
+      if (wbiCache && Date.now() - wbiCache.ts < 10 * 60 * 1e3) return wbiCache;
+      if (wbiPendingPromise) return wbiPendingPromise;
+      wbiPendingPromise = (async () => {
+        try {
+          const json = await safeFetchJson2(
+            "https://api.bilibili.com/x/web-interface/nav"
+          );
+          const data = json.data || {};
+          const imgUrl = data.wbi_img?.img_url || "";
+          const subUrl = data.wbi_img?.sub_url || "";
+          const imgKey = imgUrl.slice(
+            imgUrl.lastIndexOf("/") + 1,
+            imgUrl.lastIndexOf(".")
+          );
+          const subKey = subUrl.slice(
+            subUrl.lastIndexOf("/") + 1,
+            subUrl.lastIndexOf(".")
+          );
+          const rawKey = imgKey + subKey;
+          const tab = [
+            46,
+            47,
+            18,
+            2,
+            53,
+            8,
+            23,
+            32,
+            15,
+            50,
+            10,
+            31,
+            58,
+            3,
+            45,
+            35,
+            27,
+            43,
+            5,
+            49,
+            33,
+            9,
+            42,
+            19,
+            29,
+            28,
+            14,
+            39,
+            12,
+            38,
+            41,
+            13,
+            37,
+            48,
+            7,
+            16,
+            24,
+            55,
+            40,
+            61,
+            26,
+            17,
+            0,
+            1,
+            60,
+            51,
+            30,
+            4,
+            22,
+            25,
+            54,
+            21,
+            56,
+            59,
+            6,
+            63,
+            57,
+            62,
+            11,
+            36,
+            20,
+            34,
+            44,
+            52
+          ];
+          const mixinKey = rawKey.length >= 64 ? tab.map((n) => rawKey[n]).join("").slice(0, 32) : "";
+          wbiCache = {
+            ts: Date.now(),
+            mixinKey,
+            isLogin: Boolean(data.isLogin),
+            uname: data.uname || "",
+            face: data.face || ""
+          };
+          return wbiCache;
+        } finally {
+          wbiPendingPromise = null;
+        }
+      })();
+      return wbiPendingPromise;
+    }
+    async function encWbi(params) {
+      let mixinKey = "";
+      try {
+        const nav = await getNavAndWbi();
+        mixinKey = nav.mixinKey;
+      } catch (_) {
+      }
+      const wts = Math.round(Date.now() / 1e3);
+      const all = Object.assign({}, params, { wts });
+      const chrFilter = /[!'()*]/g;
+      const query = Object.keys(all).sort().map(
+        (k) => `${encodeURIComponent(k)}=${encodeURIComponent(String(all[k]).replace(chrFilter, ""))}`
+      ).join("&");
+      if (!mixinKey) return query;
+      const wRid = md5(query + mixinKey);
+      return `${query}&w_rid=${wRid}`;
+    }
+    return { getNavAndWbi, encWbi };
+  }
+
+  // src/api/rooms.js
+  //! src/api/rooms.js · 接口只接受明确的状态。未知值交给监控层跳过。
+  function liveStatus(value) {
+    return [0, 1, 2, "0", "1", "2"].includes(value) ? Number(value) : void 0;
+  }
+  function isOffline(info) {
+    const status = liveStatus(info?.live_status);
+    return status === 0 || status === 2;
+  }
+  function followingPageInfo(data, page, rawCount) {
+    const more = data?.has_more;
+    const pages = Number(data?.totalPage ?? data?.total_page);
+    const liveCount = Number(data?.live_count ?? NaN);
+    const hasMore = rawCount > 0 && (more != null ? Boolean(Number(more)) : !pages || page < pages);
+    return { hasMore, liveCount };
+  }
+  function createRoomApi(safeFetchJson2) {
+    const realRoomIdCache = /* @__PURE__ */ new Map();
+    async function resolveRealRoomId(roomId) {
+      const rid = Number(roomId);
+      if (!rid) return rid;
+      if (realRoomIdCache.has(rid)) return realRoomIdCache.get(rid);
+      try {
+        const json = await safeFetchJson2(
+          `https://api.bilibili.com/room/v1/Room/room_init?id=${rid}`
+        );
+        const realId = Number(json.data?.room_id || rid);
+        realRoomIdCache.set(rid, realId);
+        realRoomIdCache.set(realId, realId);
+        return realId;
+      } catch (_) {
+        return rid;
+      }
+    }
+    async function fetchRoomInfo(roomId) {
+      const json = await safeFetchJson2(
+        `https://api.live.bilibili.com/xlive/web-room/v1/index/getInfoByRoom?room_id=${roomId}`
+      );
+      if (json.code !== 0 || !json.data)
+        throw new Error(json.message || "获取直播间信息失败");
+      const r = json.data.room_info || {};
+      const a = json.data.anchor_info?.base_info || {};
+      const realId = Number(r.room_id || roomId);
+      realRoomIdCache.set(Number(roomId), realId);
+      realRoomIdCache.set(realId, realId);
+      if (r.short_id) realRoomIdCache.set(Number(r.short_id), realId);
+      return {
+        room_id: realId,
+        short_id: Number(r.short_id || 0),
+        uid: Number(r.uid || 0),
+        uname: a.uname || `主播_${realId}`,
+        face: a.face || "",
+        title: r.title || `直播间 ${realId}`,
+        area_name: r.area_name || "",
+        live_status: liveStatus(r.live_status),
+        online: Number(r.online || 0),
+        cover: r.cover || r.keyframe || "",
+        notify: true,
+        autoWatch: false
+      };
+    }
+    async function fetchFollowingPage(page) {
+      const url = `https://api.live.bilibili.com/xlive/web-ucenter/user/following?page=${page}&page_size=10&ignoreRecord=1&hit_ab=true`;
+      const json = await safeFetchJson2(url);
+      if (json.code !== 0) {
+        throw new Error(json.message || "获取关注列表失败，请确认已登录 B站");
+      }
+      const rawItems = Array.isArray(json.data?.list) ? json.data.list : Array.isArray(json.data?.rooms) ? json.data.rooms : [];
+      const list = rawItems.filter(
+        (item) => item.live_status === void 0 || Number(item.live_status) === 1
+      ).map((item) => {
+        const rid = Number(item.roomid || item.room_id);
+        if (rid) realRoomIdCache.set(rid, rid);
+        return {
+          room_id: rid,
+          uid: Number(item.uid || 0),
+          uname: item.uname || "",
+          face: item.face || "",
+          title: item.title || "",
+          area_name: item.area_name || "",
+          live_status: 1,
+          online: Number(item.online || 0)
+        };
+      }).filter((x) => Boolean(x.room_id));
+      return { list, ...followingPageInfo(json.data, page, rawItems.length) };
+    }
+    async function fetchBatchRoomsStatus(roomIds) {
+      const uniqueIds = [...new Set(roomIds.map(Number).filter(Boolean))];
+      const resultMap = /* @__PURE__ */ new Map();
+      if (uniqueIds.length === 0) return resultMap;
+      for (let i = 0; i < uniqueIds.length; i += 30) {
+        const chunk = uniqueIds.slice(i, i + 30);
+        const qs = chunk.map((id) => `room_ids=${id}`).join("&");
+        try {
+          const json = await safeFetchJson2(
+            `https://api.live.bilibili.com/xlive/web-room/v1/index/getRoomBaseInfo?req_biz=web_room_componet&${qs}`
+          );
+          if (json.code !== 0) continue;
+          const byRoom = json.data?.by_room_ids || {};
+          for (const key of Object.keys(byRoom)) {
+            const info = byRoom[key];
+            if (liveStatus(info?.live_status) === void 0) continue;
+            const rid = Number(info.room_id || key);
+            const item = {
+              room_id: rid,
+              uid: Number(info.uid || 0),
+              uname: info.uname || "",
+              title: info.title || "",
+              area_name: info.area_name || "",
+              cover: info.cover || "",
+              live_status: liveStatus(info.live_status)
+            };
+            resultMap.set(rid, item);
+            const queryKey = Number(key);
+            if (queryKey && queryKey !== rid) {
+              resultMap.set(queryKey, item);
+            }
+            const shortId = Number(info.short_id || 0);
+            if (shortId && shortId !== rid) {
+              resultMap.set(shortId, item);
+            }
+          }
+        } catch (_) {
+        }
+      }
+      return resultMap;
+    }
+    return {
+      resolveRealRoomId,
+      fetchRoomInfo,
+      fetchFollowingPage,
+      fetchBatchRoomsStatus
+    };
+  }
+
+  // src/api/search.js
+  //! src/api/search.js · 合并用户与直播间两类搜索结果，按最新开播状态排序。
+  function stripHtmlTags(str) {
+    return String(str || "").replace(/<[^>]*>/g, "");
+  }
+  function normalizeSearchMediaUrl(url) {
+    const raw = String(url || "").trim();
+    if (!raw) return "";
+    if (raw.startsWith("//")) return `https:${raw}`;
+    return raw.replace(/^http:/i, "https:");
+  }
+  function createLiveSearch({ safeFetchJson: safeFetchJson2, encWbi, fetchBatchRoomsStatus }) {
+    return async function searchLiveRooms(keyword) {
+      const q = String(keyword || "").trim();
+      if (!q) return [];
+      const fetchType = async (searchType) => {
+        const qs = await encWbi({
+          search_type: searchType,
+          keyword: q,
+          page: 1,
+          page_size: 16
+        });
+        const json = await safeFetchJson2(
+          `https://api.bilibili.com/x/web-interface/wbi/search/type?${qs}`
+        );
+        if (json.code !== 0) {
+          throw new Error(json.message || `直播搜索(${searchType})失败`);
+        }
+        return Array.isArray(json.data?.result) ? json.data.result : [];
+      };
+      const [userRes, roomRes] = await Promise.allSettled([
+        fetchType("live_user"),
+        fetchType("live_room")
+      ]);
+      if (userRes.status === "rejected" && roomRes.status === "rejected") {
+        throw userRes.reason || roomRes.reason || new Error("直播间搜索失败");
+      }
+      const merged = /* @__PURE__ */ new Map();
+      const upsertRoom = (item, source) => {
+        const rid = Number(item?.roomid || item?.room_id || 0);
+        if (!rid) return;
+        const isLive = Number(item?.live_status) === 1 || item?.is_live === true || Number(item?.is_live) === 1;
+        const uname = stripHtmlTags(item?.uname || "");
+        const title = stripHtmlTags(item?.title || "");
+        const face = normalizeSearchMediaUrl(item?.uface || item?.face || "");
+        const cover = normalizeSearchMediaUrl(
+          item?.cover || item?.user_cover || ""
+        );
+        const area = stripHtmlTags(item?.cate_name || item?.area_name || "");
+        const online = Number(item?.online || 0);
+        const uid = Number(item?.uid || 0);
+        if (!merged.has(rid)) {
+          merged.set(rid, {
+            room_id: rid,
+            short_id: 0,
+            uid,
+            uname: uname || `主播_${rid}`,
+            face,
+            title,
+            area_name: area,
+            cover,
+            live_status: isLive ? 1 : 0,
+            online,
+            _order: merged.size
+          });
+        } else {
+          const cur = merged.get(rid);
+          if (!cur.uid && uid) cur.uid = uid;
+          if ((!cur.uname || /^主播_\d+$/.test(cur.uname)) && uname) {
+            cur.uname = uname;
+          }
+          if (source === "live_user" && face) cur.face = face;
+          else if (!cur.face && face) cur.face = face;
+          if (!cur.title && title) cur.title = title;
+          if (!cur.cover && cover) cur.cover = cover;
+          if (!cur.area_name && area) cur.area_name = area;
+          if (online > cur.online) cur.online = online;
+          if (isLive) cur.live_status = 1;
+        }
+      };
+      if (userRes.status === "fulfilled") {
+        userRes.value.forEach((item) => upsertRoom(item, "live_user"));
+      }
+      if (roomRes.status === "fulfilled") {
+        roomRes.value.forEach((item) => upsertRoom(item, "live_room"));
+      }
+      const list = [...merged.values()].slice(0, 24);
+      if (list.length > 0) {
+        const statusMap = await fetchBatchRoomsStatus(list.map((x) => x.room_id));
+        for (const item of list) {
+          const fresh = statusMap.get(item.room_id);
+          if (!fresh) continue;
+          if (fresh.room_id > 0 && fresh.room_id !== item.room_id) {
+            item.short_id = item.room_id;
+            item.room_id = fresh.room_id;
+          }
+          if (fresh.uname) item.uname = fresh.uname;
+          if (fresh.title) item.title = fresh.title;
+          if (fresh.area_name) item.area_name = fresh.area_name;
+          if (fresh.cover) item.cover = normalizeSearchMediaUrl(fresh.cover);
+          item.live_status = Number(fresh.live_status) === 1 ? 1 : 0;
+        }
+      }
+      const finalMap = /* @__PURE__ */ new Map();
+      for (const item of list) {
+        if (!finalMap.has(item.room_id)) {
+          finalMap.set(item.room_id, item);
+        } else {
+          const cur = finalMap.get(item.room_id);
+          if (!cur.face && item.face) cur.face = item.face;
+          if (!cur.title && item.title) cur.title = item.title;
+          if (!cur.area_name && item.area_name) cur.area_name = item.area_name;
+          if (item.online > cur.online) cur.online = item.online;
+          if (item.live_status === 1) cur.live_status = 1;
+        }
+      }
+      return [...finalMap.values()].sort((a, b) => {
+        if (a.live_status !== b.live_status) return b.live_status - a.live_status;
+        if (a.online !== b.online) return b.online - a.online;
+        return a._order - b._order;
+      });
+    };
+  }
+
+  // src/api/video.js
+  //! src/api/video.js · 主站视频与合集查询、音视频轨和字幕选择。
+  function formatDurationSec(sec) {
+    const n = Number(sec);
+    if (!Number.isFinite(n) || n <= 0) return "0:00";
+    const h = Math.floor(n / 3600);
+    const m = Math.floor(n % 3600 / 60);
+    const s = Math.floor(n % 60);
+    if (h > 0)
+      return `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+    return `${m}:${String(s).padStart(2, "0")}`;
+  }
+  function parseBvOrAid(input) {
+    const raw = String(input || "").trim();
+    const bvMatch = raw.match(/(BV[1-9A-HJ-NP-Za-km-z]{9,})/i);
+    if (bvMatch) return { bvid: bvMatch[1], aid: null };
+    const avMatch = raw.match(/(?:^|\b|av)(\d{1,12})(?:\b|$)/i);
+    if (avMatch) return { bvid: null, aid: Number(avMatch[1]) };
+    return null;
+  }
+  function getVodCacheKey(vod) {
+    if (!vod) return "";
+    return vod.bvid ? String(vod.bvid) : `av${Number(vod.aid || 0)}`;
+  }
+  function parseCollectionFromViewData(d) {
+    if (!d || typeof d !== "object") return null;
+    const season = d.ugc_season;
+    if (season && Array.isArray(season.sections) && season.sections.length > 0) {
+      const sections = season.sections.map((sec, sIdx) => {
+        const episodes = Array.isArray(sec.episodes) ? sec.episodes : [];
+        return {
+          index: sIdx,
+          title: sec.title || `第 ${sIdx + 1} 部分`,
+          episodes: episodes.map((ep, eIdx) => {
+            const arc = ep.arc || {};
+            const pageObj = ep.page || {};
+            return {
+              index: eIdx,
+              bvid: ep.bvid || arc.bvid || "",
+              aid: Number(ep.aid || arc.aid || 0),
+              cid: Number(ep.cid || pageObj.cid || 0),
+              title: ep.title || arc.title || `第 ${eIdx + 1} 集`,
+              duration: formatDurationSec(
+                arc.duration || pageObj.duration || 0
+              ),
+              page: Number(pageObj.page || 1)
+            };
+          })
+        };
+      });
+      const totalEpisodes = Number(
+        season.ep_count || sections.reduce((sum, s) => sum + s.episodes.length, 0)
+      );
+      const curAid = Number(d.aid || 0);
+      const curBvid = String(d.bvid || "");
+      let matchedSectionIdx = 0;
+      let matchedEpPos = 0;
+      sections.forEach((sec, sIdx) => {
+        sec.episodes.forEach((ep, eIdx) => {
+          if (curBvid && ep.bvid === curBvid || curAid && ep.aid === curAid) {
+            matchedSectionIdx = sIdx;
+            matchedEpPos = eIdx + 1;
+          }
+        });
+      });
+      return {
+        kind: "season",
+        title: season.title || d.title || "合集",
+        totalCount: totalEpisodes,
+        currentPos: matchedEpPos,
+        defaultSectionIdx: matchedSectionIdx,
+        sections
+      };
+    }
+    const pages = Array.isArray(d.pages) ? d.pages : [];
+    if (pages.length > 1) {
+      return {
+        kind: "pages",
+        title: d.title || "分P视频",
+        totalCount: pages.length,
+        currentPos: 1,
+        defaultSectionIdx: 0,
+        sections: [
+          {
+            index: 0,
+            title: "分P列表",
+            episodes: pages.map((p, idx) => ({
+              index: idx,
+              bvid: d.bvid || "",
+              aid: Number(d.aid || 0),
+              cid: Number(p.cid || 0),
+              title: p.part || `P${idx + 1}`,
+              duration: formatDurationSec(p.duration || 0),
+              page: Number(p.page || idx + 1)
+            }))
+          }
+        ]
+      };
+    }
+    return null;
+  }
+  async function fetchSubtitleCueBody(subUrl) {
+    const cleanUrl = String(subUrl).startsWith("//") ? `https:${subUrl}` : subUrl;
+    const rawText = await gmFetchText(cleanUrl);
+    const json = JSON.parse(rawText);
+    const body = Array.isArray(json.body) ? json.body : [];
+    return body.map((c) => ({
+      from: Number(c.from || 0),
+      to: Number(c.to || 0),
+      content: String(c.content || "").trim()
+    }));
+  }
+  function createVideoApi({ safeFetchJson: safeFetchJson2, encWbi }) {
+    const vodDetailCache = /* @__PURE__ */ new Map();
+    async function fetchVodViewRaw(vod) {
+      const qs = vod.bvid ? `bvid=${encodeURIComponent(vod.bvid)}` : `aid=${encodeURIComponent(String(vod.aid))}`;
+      const json = await safeFetchJson2(
+        `https://api.bilibili.com/x/web-interface/view?${qs}`
+      );
+      if (json.code !== 0 || !json.data) {
+        throw new Error(json.message || "未找到该主站视频");
+      }
+      return json.data;
+    }
+    async function fetchVodById(idObj) {
+      const d = await fetchVodViewRaw(idObj);
+      const item = {
+        bvid: d.bvid || "",
+        aid: Number(d.aid || 0),
+        cid: Number(d.cid || d.pages?.[0]?.cid || 0),
+        title: d.title || "",
+        author: d.owner?.name || "",
+        pic: d.pic || "",
+        duration: formatDurationSec(d.duration),
+        page: 1
+      };
+      const key = getVodCacheKey(item);
+      if (key) {
+        vodDetailCache.set(key, parseCollectionFromViewData(d));
+      }
+      return item;
+    }
+    async function searchMainSiteVideos(keyword) {
+      const q = String(keyword || "").trim();
+      if (!q) return [];
+      const parsedId = parseBvOrAid(q);
+      if (parsedId && (parsedId.bvid || /^av\d+$/i.test(q) || /^\d+$/.test(q))) {
+        try {
+          const single = await fetchVodById(parsedId);
+          return [single];
+        } catch (_) {
+        }
+      }
+      const qs = await encWbi({
+        search_type: "video",
+        keyword: q,
+        page: 1,
+        page_size: 16
+      });
+      const json = await safeFetchJson2(
+        `https://api.bilibili.com/x/web-interface/wbi/search/type?${qs}`
+      );
+      if (json.code !== 0) {
+        throw new Error(json.message || "主站视频搜索失败");
+      }
+      const list = Array.isArray(json.data?.result) ? json.data.result : [];
+      return list.filter((item) => item && (item.bvid || item.aid)).map((item) => ({
+        bvid: item.bvid || "",
+        aid: Number(item.aid || 0),
+        cid: 0,
+        title: stripHtmlTags(item.title || ""),
+        author: item.author || item.uname || "",
+        pic: item.pic || "",
+        duration: String(item.duration || ""),
+        page: 1
+      }));
+    }
+    async function fetchVodDashAndSubtitles(vod, targetQn) {
+      const viewData = await fetchVodViewRaw(vod);
+      const pages = Array.isArray(viewData.pages) ? viewData.pages : [];
+      const pageIdx = Math.max(0, Number(vod.page || 1) - 1);
+      const targetPage = pages[pageIdx] || pages[0] || {};
+      const cid = Number(vod.cid || targetPage.cid || viewData.cid || 0);
+      const aid = Number(viewData.aid || vod.aid || 0);
+      const bvid = viewData.bvid || vod.bvid || "";
+      if (!cid) throw new Error("无法获取视频分P编号 (cid)");
+      const qn = Number(targetQn || 80);
+      const playParams = {
+        cid,
+        qn,
+        fnval: 16,
+        fnver: 0,
+        fourk: 1
+      };
+      if (bvid) playParams.bvid = bvid;
+      else playParams.avid = aid;
+      const qs = await encWbi(playParams);
+      const playJson = await safeFetchJson2(
+        `https://api.bilibili.com/x/player/wbi/playurl?${qs}`
+      );
+      if (playJson.code !== 0 || !playJson.data) {
+        throw new Error(playJson.message || "获取主站视频流地址失败");
+      }
+      const dash = playJson.data.dash;
+      if (!dash || !Array.isArray(dash.video) || dash.video.length === 0) {
+        throw new Error("该视频未返回 DASH 流，可点击右上角「嵌入」播放");
+      }
+      const acceptQuality = Array.isArray(playJson.data.accept_quality) ? playJson.data.accept_quality.filter((q) => Number(q) <= 120) : [...new Set(dash.video.map((v) => Number(v.id)))].sort((a, b) => b - a);
+      const sortedVideos = [...dash.video].sort((a, b) => {
+        const aAvc = Number(a.codecid) === 7 ? 0 : 1;
+        const bAvc = Number(b.codecid) === 7 ? 0 : 1;
+        if (aAvc !== bAvc) return aAvc - bAvc;
+        return Number(b.id) - Number(a.id);
+      });
+      let chosenVideo = sortedVideos.find(
+        (v) => Number(v.id) === qn && Number(v.codecid) === 7
+      ) || sortedVideos.find((v) => Number(v.id) === qn) || sortedVideos.find((v) => Number(v.id) <= qn && Number(v.codecid) === 7) || sortedVideos[0];
+      const sortedAudios = Array.isArray(dash.audio) ? [...dash.audio].sort(
+        (a, b) => Number(b.bandwidth || 0) - Number(a.bandwidth || 0)
+      ) : [];
+      const chosenAudio = sortedAudios[0] || null;
+      let subtitleTracks = [];
+      try {
+        const subQs = await encWbi({ aid, cid });
+        const subJson = await safeFetchJson2(
+          `https://api.bilibili.com/x/player/wbi/v2?${subQs}`
+        );
+        const rawSubs = subJson.data?.subtitle?.subtitles || viewData.subtitle?.list || [];
+        subtitleTracks = rawSubs.filter((s) => s && s.subtitle_url).map((s) => ({
+          id: String(s.id || s.lan),
+          lan: s.lan || "",
+          lanDoc: s.lan_doc || s.lan || "中文字幕",
+          url: String(s.subtitle_url).replace(/^http:/, "https:")
+        }));
+      } catch (_) {
+      }
+      const getSegBase = (track) => {
+        const sb = track?.SegmentBase || track?.segment_base || {};
+        return {
+          initialization: sb.Initialization || sb.initialization || "",
+          indexRange: sb.indexRange || sb.index_range || ""
+        };
+      };
+      const vSb = getSegBase(chosenVideo);
+      const aSb = chosenAudio ? getSegBase(chosenAudio) : { initialization: "", indexRange: "" };
+      return {
+        aid,
+        bvid,
+        cid,
+        page: Number(targetPage.page || vod.page || 1),
+        totalPages: pages.length || 1,
+        title: viewData.title || vod.title || bvid || `av${aid}`,
+        partTitle: targetPage.part || vod.partTitle || "",
+        author: viewData.owner?.name || vod.author || "",
+        cover: viewData.pic || vod.pic || vod.cover || "",
+        duration: Number(dash.duration || viewData.duration || 0),
+        currentQn: Number(chosenVideo.id || qn),
+        acceptQuality,
+        videoTrack: {
+          url: chosenVideo.baseUrl || chosenVideo.base_url,
+          backupUrls: chosenVideo.backupUrl || chosenVideo.backup_url || [],
+          mimeCodec: `${chosenVideo.mimeType || chosenVideo.mime_type || "video/mp4"}; codecs="${chosenVideo.codecs || "avc1.640028"}"`,
+          bandwidth: Number(chosenVideo.bandwidth || 25e5),
+          width: Number(chosenVideo.width || 1920),
+          height: Number(chosenVideo.height || 1080),
+          frameRate: String(
+            chosenVideo.frameRate || chosenVideo.frame_rate || "30"
+          ),
+          initialization: vSb.initialization,
+          indexRange: vSb.indexRange
+        },
+        audioTrack: chosenAudio ? {
+          url: chosenAudio.baseUrl || chosenAudio.base_url,
+          backupUrls: chosenAudio.backupUrl || chosenAudio.backup_url || [],
+          mimeCodec: `${chosenAudio.mimeType || chosenAudio.mime_type || "audio/mp4"}; codecs="${chosenAudio.codecs || "mp4a.40.2"}"`,
+          bandwidth: Number(chosenAudio.bandwidth || 128e3),
+          initialization: aSb.initialization,
+          indexRange: aSb.indexRange
+        } : null,
+        subtitleTracks
+      };
+    }
+    async function fetchVodMp4FallbackUrls(aid, bvid, cid, qn) {
+      try {
+        const params = { cid, qn, fnval: 1, fnver: 0, fourk: 1 };
+        if (bvid) params.bvid = bvid;
+        else params.avid = aid;
+        const qs = await encWbi(params);
+        const json = await safeFetchJson2(`https://api.bilibili.com/x/player/wbi/playurl?${qs}`);
+        const durl = json?.data?.durl;
+        if (Array.isArray(durl) && durl[0]?.url) {
+          return [durl[0].url, ...durl[0].backup_url || []].filter(Boolean);
+        }
+      } catch (_) {
+      }
+      return [];
+    }
+    return {
+      vodDetailCache,
+      fetchVodViewRaw,
+      fetchVodById,
+      searchMainSiteVideos,
+      fetchVodDashAndSubtitles,
+      fetchVodMp4FallbackUrls
+    };
+  }
+
+  // src/api/stream.js
+  //! src/api/stream.js · 从直播播放信息中选择清晰度、线路和 HLS 后备地址。
+  function formatHostLabel(hostUrl, idx) {
+    try {
+      const hostname = new URL(hostUrl).hostname;
+      const shortName = hostname.split(".")[0];
+      const tag = shortName.length > 16 ? `${shortName.slice(0, 16)}…` : shortName;
+      return `线路 ${idx + 1} · ${tag}`;
+    } catch (_) {
+      return `线路 ${idx + 1}`;
+    }
+  }
+  function createStreamApi({ safeFetchJson: safeFetchJson2, encWbi, resolveRealRoomId }) {
+    return async function fetchPlayStream(roomId, targetQn, preferences) {
+      const realId = await resolveRealRoomId(roomId);
+      const qn = Number(targetQn || preferences.defaultQn || 1e4);
+      const baseParams = {
+        room_id: realId,
+        protocol: "0,1",
+        format: "0,1,2",
+        codec: "0,1",
+        qn,
+        platform: "web",
+        ptype: 8
+      };
+      let json = null;
+      try {
+        const qsFull = await encWbi(
+          Object.assign({}, baseParams, { dolby: 5, panorama: 1 })
+        );
+        json = await safeFetchJson2(
+          `https://api.live.bilibili.com/xlive/web-room/v2/index/getRoomPlayInfo?${qsFull}`
+        );
+      } catch (_) {
+        const qsBasic = await encWbi(baseParams);
+        json = await safeFetchJson2(
+          `https://api.live.bilibili.com/xlive/web-room/v2/index/getRoomPlayInfo?${qsBasic}`
+        );
+      }
+      if (json.code !== 0 || !json.data)
+        throw new Error(json.message || "获取流地址失败");
+      const playurl = json.data.playurl_info?.playurl;
+      if (!playurl || !Array.isArray(playurl.stream) || playurl.stream.length === 0) {
+        throw new Error("当前直播间未开播或无可用流");
+      }
+      const candidates = [];
+      for (const st of playurl.stream) {
+        const proto = st.protocol_name;
+        for (const fmt of st.format || []) {
+          const fmtName = fmt.format_name;
+          for (const cdc of fmt.codec || []) {
+            const baseUrl = cdc.base_url;
+            let urlInfos = [...cdc.url_info || []];
+            if (preferences.avoidMcdn) {
+              urlInfos.sort((a, b) => {
+                const aMcdn = /mcdn|szbdyd|p2p/i.test(a.host) ? 1 : 0;
+                const bMcdn = /mcdn|szbdyd|p2p/i.test(b.host) ? 1 : 0;
+                return aMcdn - bMcdn;
+              });
+            }
+            const lines = urlInfos.map((u, idx) => ({
+              label: formatHostLabel(u.host, idx),
+              url: `${u.host}${baseUrl}${u.extra || ""}`
+            }));
+            if (lines.length > 0) {
+              let priority = 10;
+              if (proto === "http_stream" && fmtName === "flv") priority = 1;
+              else if (proto === "http_stream" && fmtName === "fmp4")
+                priority = 2;
+              else if (proto === "http_hls" && fmtName === "fmp4") priority = 3;
+              else if (proto === "http_hls" && fmtName === "ts") priority = 4;
+              candidates.push({
+                priority,
+                proto,
+                fmtName,
+                codecName: cdc.codec_name,
+                currentQn: Number(cdc.current_qn || qn),
+                acceptQn: cdc.accept_qn || [1e4, 400, 250, 150],
+                lines
+              });
+            }
+          }
+        }
+      }
+      candidates.sort((a, b) => a.priority - b.priority);
+      if (candidates.length === 0) throw new Error("未解析到有效播放线路");
+      const hlsFallback = candidates.find((c) => c.proto === "http_hls");
+      candidates[0].fallbackHlsUrl = hlsFallback?.lines?.[0]?.url || "";
+      return candidates[0];
+    };
+  }
+
+  // src/api/chat.js
+  //! src/api/chat.js · 弹幕相关接口。发送前由调用方核对目标，这里只处理请求和响应。
+  function createChatApi({ safeFetchJson: safeFetchJson2, resolveRealRoomId, getCookie: getCookie2 }) {
+    const medalsState = {
+      loaded: false,
+      loading: false,
+      ts: 0,
+      items: [],
+      wornMedal: null
+    };
+    const emoticonsCache = /* @__PURE__ */ new Map();
+    async function fetchMyMedals(force = false) {
+      if (!force && medalsState.loaded && Date.now() - medalsState.ts < 6e4)
+        return medalsState;
+      if (medalsState.loading) return medalsState;
+      medalsState.loading = true;
+      try {
+        const collected = [];
+        const seenIds = /* @__PURE__ */ new Set();
+        let worn = null;
+        for (let page = 1; page <= 3; page++) {
+          const json = await safeFetchJson2(
+            `https://api.live.bilibili.com/xlive/app-ucenter/v1/fansMedal/panel?page=${page}&page_size=50`
+          );
+          if (json.code !== 0) {
+            if (page === 1) throw new Error(json.message || "获取粉丝勋章失败");
+            break;
+          }
+          const d = json.data || {};
+          const rawList = [
+            ...Array.isArray(d.special_list) ? d.special_list : [],
+            ...Array.isArray(d.list) ? d.list : [],
+            ...Array.isArray(d.items) ? d.items : []
+          ];
+          for (const entry of rawList) {
+            const m = entry.medal || entry;
+            const anchor = entry.anchor_info || {};
+            const medalId = Number(m.medal_id || 0);
+            if (!medalId || seenIds.has(medalId)) continue;
+            seenIds.add(medalId);
+            const item = {
+              medal_id: medalId,
+              medal_name: m.medal_name || "",
+              level: Number(m.level || 1),
+              target_id: Number(m.target_id || anchor.uid || 0),
+              target_name: anchor.nick_name || anchor.uname || m.target_name || "",
+              wearing_status: Number(m.wearing_status || 0)
+            };
+            if (item.wearing_status === 1) worn = item;
+            collected.push(item);
+          }
+          const totalPage = Number(d.page_info?.total_page || 1);
+          if (page >= totalPage || rawList.length === 0) break;
+        }
+        medalsState.items = collected;
+        medalsState.wornMedal = worn;
+        medalsState.loaded = true;
+        medalsState.ts = Date.now();
+      } finally {
+        medalsState.loading = false;
+      }
+      return medalsState;
+    }
+    async function wearOrTakeOffMedal(medalId, wear = true) {
+      const csrf = getCookie2("bili_jct");
+      if (!csrf) throw new Error("未检测到登录态（bili_jct）");
+      const url = wear ? "https://api.live.bilibili.com/xlive/web-room/v1/fansMedal/wear" : "https://api.live.bilibili.com/xlive/web-room/v1/fansMedal/take_off";
+      const body = new URLSearchParams({ csrf, csrf_token: csrf });
+      if (wear) body.set("medal_id", String(medalId));
+      const json = await safeFetchJson2(url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8"
+        },
+        body: body.toString()
+      });
+      if (json.code !== 0) throw new Error(json.message || "勋章操作失败");
+      await fetchMyMedals(true);
+    }
+    async function fetchRoomEmoticons(roomId) {
+      const realId = await resolveRealRoomId(roomId);
+      const cached = emoticonsCache.get(realId);
+      if (cached && Date.now() - cached.ts < 10 * 60 * 1e3) return cached.pkgs;
+      const json = await safeFetchJson2(
+        `https://api.live.bilibili.com/xlive/web-ucenter/v2/emoticon/GetEmoticons?platform=pc&room_id=${realId}`
+      );
+      if (json.code !== 0) throw new Error(json.message || "获取表情失败");
+      const rawPkgs = json.data?.data || [];
+      const pkgs = rawPkgs.filter((p) => Array.isArray(p.emoticons) && p.emoticons.length > 0).map((p) => ({
+        pkg_id: Number(p.pkg_id),
+        pkg_name: p.pkg_name || "表情包",
+        pkg_type: Number(p.pkg_type || 0),
+        emoticons: p.emoticons.map((e) => ({
+          emoji: e.emoji || "",
+          descript: e.descript || e.emoji || "",
+          url: e.url || "",
+          emoticon_unique: e.emoticon_unique || "",
+          perm: Number(e.perm ?? 1)
+        }))
+      }));
+      emoticonsCache.set(realId, { ts: Date.now(), pkgs });
+      return pkgs;
+    }
+    async function postDanmaku(realId, msg, options = {}) {
+      const csrf = getCookie2("bili_jct");
+      if (!csrf) throw new Error("请先在 B站 登录后再发送弹幕");
+      const body = new URLSearchParams({
+        bubble: "0",
+        msg: String(msg),
+        color: "16777215",
+        mode: "1",
+        fontsize: "25",
+        rnd: String(Math.floor(Date.now() / 1e3)),
+        roomid: String(realId),
+        csrf,
+        csrf_token: csrf
+      });
+      if (options.dmType === 1) {
+        body.set("dm_type", "1");
+        if (options.emoticonOptions) {
+          body.set("emoticon_options", String(options.emoticonOptions));
+        }
+      }
+      const json = await safeFetchJson2("https://api.live.bilibili.com/msg/send", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8"
+        },
+        body: body.toString()
+      });
+      if (json.code !== 0)
+        throw new Error(json.message || json.msg || "发送失败");
+      return true;
+    }
+    function fetchDanmuInfo(query) {
+      return safeFetchJson2(
+        `https://api.live.bilibili.com/xlive/web-room/v1/index/getDanmuInfo?${query}`
+      );
+    }
+    return {
+      medalsState,
+      fetchMyMedals,
+      wearOrTakeOffMedal,
+      fetchRoomEmoticons,
+      postDanmaku,
+      fetchDanmuInfo
+    };
+  }
+
+  // src/rooms/favorites.js
+  //! src/rooms/favorites.js · 维护本地收藏和监控基线，不改变网站上的关注关系。
+  function buildSavedRoomPayload(item, notifyFlag) {
+    return {
+      room_id: Number(item.room_id),
+      short_id: Number(item.short_id || 0),
+      uid: Number(item.uid || 0),
+      uname: item.uname || `主播_${item.room_id}`,
+      face: normalizeSearchMediaUrl(item.face || ""),
+      title: item.title || `直播间 ${item.room_id}`,
+      area_name: item.area_name || "",
+      live_status: Number(item.live_status) === 1 ? 1 : 0,
+      online: Number(item.online || 0),
+      cover: normalizeSearchMediaUrl(item.cover || ""),
+      notify: Boolean(notifyFlag),
+      autoWatch: false
+    };
+  }
+  function createFavorites({ state, lastLiveStatusMap, fetchRoomInfo, onDetails }) {
+    const roomInfoFetchPending = /* @__PURE__ */ new Set();
+    function getRoomDisplayName(roomId) {
+      const rid = Number(roomId);
+      const saved = state.savedRooms.find(
+        (r) => Number(r.room_id) === rid || Number(r.short_id) === rid
+      );
+      if (saved && saved.uname && !/^主播_\d+$/.test(saved.uname)) {
+        return saved.uname;
+      }
+      if (!roomInfoFetchPending.has(rid)) {
+        roomInfoFetchPending.add(rid);
+        fetchRoomInfo(rid).then((info) => {
+          roomInfoFetchPending.delete(rid);
+          if (!info || !info.uname || /^主播_\d+$/.test(info.uname)) return;
+          const idx = state.savedRooms.findIndex(
+            (r) => Number(r.room_id) === info.room_id || Number(r.short_id) === rid
+          );
+          if (idx >= 0) {
+            state.savedRooms[idx] = Object.assign(
+              {},
+              state.savedRooms[idx],
+              info
+            );
+          } else {
+            state.savedRooms.push(info);
+          }
+          state.savedRooms = normalizeSavedRooms(state.savedRooms);
+          onDetails();
+        }).catch(() => {
+          roomInfoFetchPending.delete(rid);
+        });
+      }
+      return saved?.uname || `直播间 ${rid}`;
+    }
+    function saveRoomInfo(info, notify) {
+      const rid = Number(info.room_id || info.roomid || info.id || 0);
+      if (!(rid > 0)) return;
+      const idx = state.savedRooms.findIndex((r) => Number(r.room_id ?? r.roomid ?? r.id) === rid);
+      const previous = state.savedRooms[idx];
+      const item = { ...previous, ...info, room_id: rid, notify, autoWatch: previous?.autoWatch ?? false };
+      if (idx >= 0) state.savedRooms[idx] = item;
+      else state.savedRooms.unshift(item);
+      state.savedRooms = normalizeSavedRooms(state.savedRooms);
+      lastLiveStatusMap.set(rid, info.live_status);
+    }
+    function addFavorite(item, append = false) {
+      if (append) state.savedRooms.push(item);
+      else state.savedRooms.unshift(item);
+      state.savedRooms = normalizeSavedRooms(state.savedRooms);
+      lastLiveStatusMap.set(Number(item.room_id), Number(item.live_status) === 1 ? 1 : 0);
+    }
+    function removeFavorite(rid) {
+      state.savedRooms = state.savedRooms.filter((r, idx) => {
+        const rawId = Number(r.room_id ?? r.roomid ?? r.id ?? 0);
+        const itemKey = rawId || -(idx + 1);
+        return itemKey !== rid && rawId !== rid;
+      });
+      if (rid > 0) lastLiveStatusMap.delete(rid);
+    }
+    function toggleAutoWatch(item) {
+      item.autoWatch = !item.autoWatch;
+      if (item.autoWatch) item.notify = true;
+      state.savedRooms = normalizeSavedRooms(state.savedRooms);
+    }
+    return { getRoomDisplayName, saveRoomInfo, addFavorite, removeFavorite, toggleAutoWatch };
+  }
+
+  // src/rooms/following.js
+  //! src/rooms/following.js · 一个关注页持有一个分页器。重试沿用原页码，退出后丢弃迟到的响应。
+  function createFollowingPager(fetchFollowingPage) {
+    const rooms = /* @__PURE__ */ new Map();
+    let disposed = false;
+    const pager = {
+      rooms,
+      page: 0,
+      loading: false,
+      hasMore: true,
+      error: "",
+      dispose() {
+        disposed = true;
+      },
+      async loadMore() {
+        if (disposed || pager.loading || !pager.hasMore) return [];
+        pager.loading = true;
+        pager.error = "";
+        try {
+          const result = await fetchFollowingPage(pager.page + 1);
+          if (disposed) return [];
+          const batch = /* @__PURE__ */ new Map();
+          for (const room of result.list) {
+            if (!rooms.has(room.room_id)) batch.set(room.room_id, room);
+          }
+          for (const [rid, room] of batch) rooms.set(rid, room);
+          pager.page++;
+          pager.hasMore = result.hasMore && !(result.liveCount >= 0 && rooms.size >= result.liveCount);
+          return [...batch.values()];
+        } catch (err) {
+          if (!disposed) pager.error = err.message || "获取关注列表失败";
+          return [];
+        } finally {
+          pager.loading = false;
+        }
+      }
+    };
+    return pager;
+  }
+
+  // src/rooms/watching.js
+  //! src/rooms/watching.js · 观看列表同时决定聚焦、弹幕聚合和初始发送目标。
+  var MAX_WATCHING = 12;
+  function createWatching({ state, getRoomDisplayName, showToast, onChange }) {
+    function addWatchingRoom(roomId) {
+      const rid = Number(roomId);
+      if (!rid) return;
+      if (!state.watchingIds.includes(rid)) {
+        if (state.watchingIds.length >= MAX_WATCHING) {
+          showToast(`最多同时开启 ${MAX_WATCHING} 路直播流`, true);
+          return;
+        }
+        state.watchingIds.push(rid);
+      }
+      if (!state.focusedRoomId) state.focusedRoomId = rid;
+      if (state.dmSendRoomId == null) state.dmSendRoomId = rid;
+      if (Array.isArray(state.dmAggregateIds) && !state.dmAggregateIds.includes(rid)) {
+        state.dmAggregateIds.push(rid);
+      }
+      getRoomDisplayName(rid);
+      onChange();
+    }
+    function removeWatchingRoom(roomId) {
+      const rid = Number(roomId);
+      state.watchingIds = state.watchingIds.filter((id) => Number(id) !== rid);
+      if (Array.isArray(state.dmAggregateIds)) {
+        state.dmAggregateIds = state.dmAggregateIds.filter((id) => Number(id) !== rid);
+      }
+      if (Number(state.mainRoomId) === rid) {
+        state.mainRoomId = null;
+        state.layoutPreset = "auto";
+        state.layoutSubTab = "equal";
+      }
+      if (Number(state.focusedRoomId) === rid) {
+        state.focusedRoomId = state.watchingIds[0] || null;
+      }
+      onChange(rid);
+    }
+    return { addWatchingRoom, removeWatchingRoom };
+  }
+
+  // src/rooms/interruptions.js
+  //! src/rooms/interruptions.js · 断流先核实。临时故障可换位，明确下播才按配置移除。
+  function createInterruptions({
+    state,
+    lastLiveStatusMap,
+    mainSelected,
+    isPlayable,
+    swapSlots,
+    syncComposer,
+    fetchRoomInfo,
+    reload,
+    notifyOffline,
+    onHold,
+    removeWatchingRoom,
+    getRoomDisplayName,
+    clock
+  }) {
+    const director = state.director;
+    const interruptions = /* @__PURE__ */ new Map();
+    function clearInterruption(id) {
+      const entry = interruptions.get(id);
+      if (!entry) return;
+      entry.timers.clearAll();
+      interruptions.delete(id);
+      syncComposer();
+    }
+    function replacementSlot(excluded = /* @__PURE__ */ new Set()) {
+      return director.order.find((id) => !mainSelected(id) && !director.locked.includes(id) && !excluded.has(id) && !interruptions.has(id) && isPlayable(id));
+    }
+    function scheduleReplacement(id, entry) {
+      entry.timers.cancel("replacement");
+      if (!director.mode || director.failover === "hold" || !mainSelected(id) || director.locked.includes(id)) return;
+      const delay = director.failover === "now" ? 0 : director.seconds * 1e3;
+      const remaining = Math.max(0, entry.start + delay - Date.now());
+      entry.timers.after("replacement", remaining, () => {
+        if (interruptions.get(id) !== entry || !director.mode || !mainSelected(id) || director.locked.includes(id)) return;
+        const next = replacementSlot();
+        if (next) swapSlots(id, next);
+      });
+    }
+    function markInterrupted(id, offline = false, checking = false) {
+      let entry = interruptions.get(id);
+      if (!entry) {
+        entry = { timers: createTimers(clock), start: Date.now(), wasMain: !!director.mode && mainSelected(id) };
+        interruptions.set(id, entry);
+        syncComposer();
+      }
+      if (!checking) scheduleReplacement(id, entry);
+      if (!offline || entry.offline || !director.mode || !(entry.wasMain || mainSelected(id))) return;
+      entry.offline = true;
+      const retry = async () => {
+        try {
+          const info = await fetchRoomInfo(id);
+          if (interruptions.get(id) !== entry) return;
+          if (Number(info?.live_status) === 1) {
+            entry.offline = false;
+            reload(id);
+            return;
+          }
+        } catch (_) {
+        }
+        if (interruptions.get(id) === entry) entry.timers.after("retry", 3e4, retry);
+      };
+      entry.timers.after("retry", 3e4, retry);
+    }
+    function handleWatchedRoomOffline(roomId, roomInfo, ending = /* @__PURE__ */ new Set()) {
+      const rid = Number(roomId);
+      if (!state.watchingIds.includes(rid) || !isOffline(roomInfo)) return;
+      const autoClose = state.autoCloseOffline !== false;
+      if (!autoClose) {
+        if (interruptions.get(rid)?.offline) return;
+        markInterrupted(rid, true);
+      }
+      const saved = state.savedRooms.find((r) => Number(r.room_id) === rid);
+      if (saved) {
+        saved.live_status = 0;
+      }
+      lastLiveStatusMap.set(rid, 0);
+      const name = roomInfo?.uname || saved?.uname || getRoomDisplayName(rid);
+      const msg = autoClose ? `主播 ${name} 已下播，已自动关闭直播间` : `主播 ${name} 已下播`;
+      notifyOffline(msg);
+      if (autoClose) {
+        clearInterruption(rid);
+        if (director.mode === "multi" && director.mains.includes(rid)) {
+          const next = state.offlineFill && replacementSlot(ending);
+          if (next) {
+            director.mains[director.mains.indexOf(rid)] = next;
+          } else if (director.mains.length === 1) {
+            director.subsOnly = true;
+          }
+        }
+        removeWatchingRoom(rid);
+      } else {
+        onHold(rid);
+      }
+    }
+    return {
+      interruptions,
+      markInterrupted,
+      clearInterruption,
+      scheduleReplacement,
+      handleWatchedRoomOffline
+    };
+  }
+
+  // src/rooms/monitor.js
+  //! src/rooms/monitor.js · 串行轮询。基线用于记录状态，后续变化才触发提醒。
+  function updateSavedDetails(saved, fresh, status) {
+    if (Number(saved.live_status) === status && (!fresh.title || saved.title === fresh.title)) return false;
+    saved.live_status = status;
+    if (fresh.title) saved.title = fresh.title;
+    if (fresh.area_name) saved.area_name = fresh.area_name;
+    if (fresh.uname) saved.uname = fresh.uname;
+    return true;
+  }
+  function createLiveMonitor({
+    state,
+    activeInstances,
+    lastLiveStatusMap,
+    isHidden,
+    fetchBatchRoomsStatus,
+    fetchFollowingPage,
+    triggerLiveStartAlert,
+    addWatchingRoom,
+    handleWatchedRoomOffline,
+    showToast,
+    onChange
+  }) {
+    let liveBaselineReady = false;
+    let liveCheckTail = Promise.resolve();
+    const pendingLiveChecks = /* @__PURE__ */ new Map();
+    const autoWatchedInSession = /* @__PURE__ */ new Set();
+    function checkLiveStatusChanges(isBaseline = false) {
+      if (pendingLiveChecks.has(isBaseline)) return pendingLiveChecks.get(isBaseline);
+      const check = liveCheckTail.then(() => {
+        pendingLiveChecks.delete(isBaseline);
+        return runLiveStatusCheck(isBaseline);
+      });
+      pendingLiveChecks.set(isBaseline, check);
+      liveCheckTail = check.catch((err) => console.warn("[BWatch] 开播状态检测失败", err));
+      return check;
+    }
+    async function runLiveStatusCheck(isBaseline) {
+      const watchingIds = (state.watchingIds || []).map(Number).filter(Boolean);
+      const hasWatching = watchingIds.length > 0;
+      const hasAutoWatch = (state.savedRooms || []).some(
+        (r) => Boolean(r.autoWatch)
+      );
+      if (!state.notifyEnabled && !isBaseline && !hasWatching && !hasAutoWatch)
+        return;
+      if (isHidden() && !state.notifyDesktop && !isBaseline && !hasWatching && !hasAutoWatch) {
+        return;
+      }
+      const savedIds = state.savedRooms.map((r) => Number(r.room_id));
+      const queryIds = [.../* @__PURE__ */ new Set([...savedIds, ...watchingIds])];
+      const observed = new Map(activeInstances);
+      const statusMap = await fetchBatchRoomsStatus(queryIds);
+      let savedDirty = false;
+      const prevStatusSnapshot = /* @__PURE__ */ new Map();
+      for (const wid of watchingIds) {
+        prevStatusSnapshot.set(wid, lastLiveStatusMap.get(wid));
+      }
+      for (const saved of state.savedRooms) {
+        const rid = Number(saved.room_id);
+        const fresh = statusMap.get(rid);
+        if (!fresh) continue;
+        const realRid = Number(fresh.room_id || rid);
+        const prevStatus = lastLiveStatusMap.has(rid) ? Number(lastLiveStatusMap.get(rid)) : saved.live_status !== void 0 ? Number(saved.live_status) : void 0;
+        const currStatus = Number(fresh.live_status);
+        if (updateSavedDetails(saved, fresh, currStatus)) savedDirty = true;
+        lastLiveStatusMap.set(rid, currStatus);
+        if (realRid !== rid) lastLiveStatusMap.set(realRid, currStatus);
+        if (currStatus !== 1) {
+          autoWatchedInSession.delete(rid);
+          autoWatchedInSession.delete(realRid);
+          continue;
+        }
+        const justWentLive = !isBaseline && liveBaselineReady && prevStatus !== void 0 && prevStatus !== 1;
+        const shouldNotify = Boolean(state.notifyEnabled && saved.notify);
+        const shouldAutoWatch = Boolean(saved.autoWatch);
+        const watchingSet = new Set((state.watchingIds || []).map(Number));
+        if (watchingSet.has(rid) || watchingSet.has(realRid)) {
+          autoWatchedInSession.add(rid);
+          autoWatchedInSession.add(realRid);
+        }
+        if (justWentLive && shouldNotify) triggerLiveStartAlert(saved);
+        if (shouldAutoWatch && watchingSet.size < MAX_WATCHING && !watchingSet.has(rid) && !watchingSet.has(realRid) && !autoWatchedInSession.has(rid) && !autoWatchedInSession.has(realRid)) {
+          addWatchingRoom(rid);
+          const updatedSet = new Set((state.watchingIds || []).map(Number));
+          if (updatedSet.has(rid) || updatedSet.has(realRid)) {
+            autoWatchedInSession.add(rid);
+            autoWatchedInSession.add(realRid);
+            showToast(`已自动将 ${saved.uname || `主播 ${rid}`} 加入导播画面`);
+          }
+        }
+      }
+      if (state.notifyAllFollowing) {
+        try {
+          const { list: liveFollowings } = await fetchFollowingPage(1);
+          const liveSet = new Set(liveFollowings.map((x) => Number(x.room_id)));
+          for (const item of liveFollowings) {
+            const rid = Number(item.room_id);
+            const prevStatus = lastLiveStatusMap.get(rid);
+            lastLiveStatusMap.set(rid, 1);
+            if (!isBaseline && liveBaselineReady && state.notifyEnabled) {
+              const alreadyHandledBySaved = state.savedRooms.some(
+                (s) => Number(s.room_id) === rid
+              );
+              if (!alreadyHandledBySaved && prevStatus !== 1) {
+                triggerLiveStartAlert(item);
+              }
+            }
+          }
+          for (const [rid, st] of lastLiveStatusMap.entries()) {
+            if (st === 1 && !liveSet.has(rid) && !statusMap.has(rid)) {
+              lastLiveStatusMap.set(rid, 0);
+              autoWatchedInSession.delete(rid);
+            }
+          }
+        } catch (_) {
+        }
+      }
+      if (!isBaseline && hasWatching) {
+        const autoClose = state.autoCloseOffline !== false;
+        const ending = new Set(watchingIds.filter((id) => isOffline(statusMap.get(id))));
+        for (const wid of ending) {
+          if (observed.get(wid) !== activeInstances.get(wid)) continue;
+          const fresh = statusMap.get(wid);
+          if (autoClose || prevStatusSnapshot.get(wid) === 1) {
+            savedDirty = true;
+            autoWatchedInSession.delete(wid);
+            handleWatchedRoomOffline(wid, fresh, ending);
+          }
+        }
+      }
+      if (savedDirty) onChange();
+      if (isBaseline && (queryIds.length === 0 || statusMap.size > 0)) {
+        liveBaselineReady = true;
+      }
+    }
+    return { checkLiveStatusChanges, baselineReady: () => liveBaselineReady };
+  }
+
+  // src/danmaku/protocol.js
+  //! src/danmaku/protocol.js · 打包握手和心跳，按顺序解包普通与压缩消息。
+  function buildWsPacket(op, bodyObj) {
+    const bodyBytes = bodyObj ? new TextEncoder().encode(JSON.stringify(bodyObj)) : new Uint8Array(0);
+    const totalLen = 16 + bodyBytes.length;
+    const buf = new ArrayBuffer(totalLen);
+    const view = new DataView(buf);
+    view.setUint32(0, totalLen);
+    view.setUint16(4, 16);
+    view.setUint16(6, 1);
+    view.setUint32(8, op);
+    view.setUint32(12, 1);
+    new Uint8Array(buf, 16).set(bodyBytes);
+    return buf;
+  }
+  async function decompressZlib(bytes) {
+    if (typeof DecompressionStream === "undefined") return null;
+    const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("deflate"));
+    return new Response(stream).arrayBuffer();
+  }
+  async function parseWsBuffer(arrayBuf, onPacket, decoder = new TextDecoder()) {
+    const bytes = new Uint8Array(arrayBuf);
+    const view = new DataView(arrayBuf);
+    let offset = 0;
+    while (offset + 16 <= bytes.length) {
+      const packetLen = view.getUint32(offset);
+      const headerLen = view.getUint16(offset + 4);
+      const protoVer = view.getUint16(offset + 6);
+      const op = view.getUint32(offset + 8);
+      if (headerLen < 16 || packetLen < headerLen || offset + packetLen > bytes.length) break;
+      const bodySlice = bytes.subarray(offset + headerLen, offset + packetLen);
+      if (op === 5) {
+        if (protoVer === 2) {
+          try {
+            const inflated = await decompressZlib(bodySlice);
+            if (inflated) await parseWsBuffer(inflated, onPacket, decoder);
+          } catch (_) {
+          }
+        } else if (protoVer === 0) {
+          try {
+            const text = decoder.decode(bodySlice);
+            const json = JSON.parse(text);
+            onPacket(json);
+          } catch (_) {
+          }
+        }
+      }
+      offset += packetLen;
+    }
+  }
+
+  // src/danmaku/socket.js
+  //! src/danmaku/socket.js · 每个观看实例管理连接、心跳和重试。实际房间号用于排除重复连接。
+  function createRoomSockets({
+    state,
+    activeInstances,
+    resolveRealRoomId,
+    getNavAndWbi,
+    encWbi,
+    fetchDanmuInfo,
+    handleDanmuCmd,
+    getCurrentUserUid,
+    openSocket = (url) => new WebSocket(url)
+  }) {
+    const decoder = new TextDecoder();
+    const activeRoomWsMap = /* @__PURE__ */ new Map();
+    function disconnectRoomDanmaku(inst) {
+      inst.wsDestroyed = true;
+      inst.wsSeq = (inst.wsSeq || 0) + 1;
+      inst.wsConnecting = false;
+      for (const key of ["heartbeat", "wsDelay", "wsRetry"]) inst.timers.cancel(key);
+      const ws = inst.ws;
+      if (!ws) return;
+      if (activeRoomWsMap.get(inst.wsRealId) === ws) activeRoomWsMap.delete(inst.wsRealId);
+      inst.ws = null;
+      closeSocket(ws);
+    }
+    function closeSocket(ws) {
+      ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null;
+      try {
+        ws.close();
+      } catch (_) {
+      }
+    }
+    async function connectRoomDanmakuWs(roomId, delayMs = 0) {
+      const rid = Number(roomId);
+      const inst = activeInstances.get(rid);
+      if (!inst || inst.wsDestroyed || inst.ws || inst.wsConnecting) return;
+      inst.timers.cancel("wsRetry");
+      const seq = inst.wsSeq = (inst.wsSeq || 0) + 1;
+      inst.wsConnecting = true;
+      const isStale = () => inst.wsDestroyed || activeInstances.get(rid) !== inst || inst.wsSeq !== seq || !state.watchingIds.some((x) => Number(x) === rid);
+      try {
+        if (delayMs > 0) {
+          if (!await inst.timers.wait("wsDelay", delayMs)) return;
+          if (isStale()) return;
+        }
+        const realId = await resolveRealRoomId(rid);
+        if (isStale()) return;
+        const nav = await getNavAndWbi().catch(() => ({ isLogin: false }));
+        if (isStale()) return;
+        const qs = await encWbi({ id: realId, type: 0 });
+        if (isStale()) return;
+        const json = await fetchDanmuInfo(qs);
+        if (isStale()) return;
+        const prevGlobalWs = activeRoomWsMap.get(realId);
+        if (prevGlobalWs) {
+          closeSocket(prevGlobalWs);
+          activeRoomWsMap.delete(realId);
+        }
+        const token = json.data?.token || "";
+        const hostInfo = json.data?.host_list?.[0] || {
+          host: "broadcastlv.chat.bilibili.com",
+          wss_port: 443
+        };
+        const ws = openSocket(
+          `wss://${hostInfo.host}:${hostInfo.wss_port}/sub`
+        );
+        ws.binaryType = "arraybuffer";
+        inst.ws = ws;
+        inst.wsRealId = realId;
+        inst.wsConnecting = false;
+        activeRoomWsMap.set(realId, ws);
+        ws.onopen = () => {
+          if (isStale() || inst.ws !== ws || activeRoomWsMap.get(realId) !== ws) {
+            ws.close();
+            return;
+          }
+          const uid = nav.isLogin ? getCurrentUserUid() : 0;
+          ws.send(
+            buildWsPacket(7, {
+              uid,
+              roomid: realId,
+              protover: 2,
+              platform: "web",
+              type: 2,
+              key: token
+            })
+          );
+          inst.timers.every("heartbeat", 3e4, () => {
+            if (inst.ws === ws && ws.readyState === 1) {
+              ws.send(buildWsPacket(2));
+            }
+          });
+        };
+        ws.onmessage = (ev) => {
+          if (isStale() || inst.ws !== ws || activeRoomWsMap.get(realId) !== ws)
+            return;
+          if (ev.data instanceof ArrayBuffer) {
+            parseWsBuffer(ev.data, (packet) => handleDanmuCmd(packet, rid), decoder);
+          }
+        };
+        ws.onclose = () => {
+          if (activeRoomWsMap.get(realId) === ws) {
+            activeRoomWsMap.delete(realId);
+          }
+          if (inst.ws === ws) {
+            inst.timers.cancel("heartbeat");
+            inst.ws = null;
+            if (!isStale()) {
+              connectRoomDanmakuWs(rid, 3e3);
+            }
+          }
+        };
+      } catch (_) {
+        if (activeInstances.get(rid) === inst && inst.wsSeq === seq) {
+          inst.wsConnecting = false;
+          if (!isStale()) {
+            inst.timers.after("wsRetry", 5e3, () => connectRoomDanmakuWs(rid, 0));
+          }
+        }
+      }
+    }
+    return { connectRoomDanmakuWs, disconnectRoomDanmaku };
+  }
+
+  // src/danmaku/messages.js
+  //! src/danmaku/messages.js · 解析命令 → 按房间和消息类型去重 → 存历史 → 通知界面。
+  function readMessageId(info) {
+    try {
+      const raw = info[0]?.[15]?.extra;
+      const extra = typeof raw === "string" ? JSON.parse(raw) : raw;
+      if (extra?.id_str) return String(extra.id_str);
+    } catch (_) {
+    }
+    return String(info[9]?.ct || "");
+  }
+  function createMessages(getRoomDisplayName, enqueueDanmuRender) {
+    const danmakuHistory = [];
+    const scHistory = [];
+    const seenDanmakuIds = /* @__PURE__ */ new Set();
+    const seenDanmakuQueue = [];
+    function isDuplicateDanmaku(key) {
+      if (!key) return false;
+      if (seenDanmakuIds.has(key)) return true;
+      seenDanmakuIds.add(key);
+      seenDanmakuQueue.push(key);
+      if (seenDanmakuQueue.length > 600) {
+        const oldest = seenDanmakuQueue.shift();
+        seenDanmakuIds.delete(oldest);
+      }
+      return false;
+    }
+    function append(item) {
+      if (item.type === "sc") {
+        scHistory.push(item);
+        if (scHistory.length > 80) scHistory.shift();
+      }
+      danmakuHistory.push(item);
+      if (danmakuHistory.length > 260) danmakuHistory.shift();
+      enqueueDanmuRender(item);
+    }
+    function handleDanmuCmd(packet, roomId) {
+      const cmd = String(packet.cmd || "");
+      const roomLabel = getRoomDisplayName(roomId);
+      const rid = Number(roomId);
+      if (cmd.startsWith("DANMU_MSG") && Array.isArray(packet.info)) {
+        const info = packet.info;
+        const msgId = readMessageId(info);
+        if (msgId && isDuplicateDanmaku(`dm_${rid}_${msgId}`)) return;
+        const text = String(info[1] || "");
+        const uid = Number(info[2]?.[0] || 0);
+        const uname = String(info[2]?.[1] || "观众");
+        const medal = Array.isArray(info[3]) && info[3].length >= 2 ? { level: info[3][0], name: info[3][1] } : null;
+        const stickerUrl = info[0]?.[13]?.url || "";
+        const item = {
+          id: msgId || `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          type: "normal",
+          roomId: rid,
+          roomLabel,
+          uid,
+          uname,
+          text,
+          medal,
+          stickerUrl,
+          ts: Date.now()
+        };
+        append(item);
+      } else if (cmd === "SUPER_CHAT_MESSAGE" && packet.data) {
+        const d = packet.data;
+        const scId = d.id ? `sc_${rid}_${d.id}` : "";
+        if (scId && isDuplicateDanmaku(scId)) return;
+        const item = {
+          id: scId || `sc_${Date.now()}`,
+          type: "sc",
+          roomId: rid,
+          roomLabel,
+          uname: d.user_info?.uname || "观众",
+          text: d.message || "",
+          price: Number(d.price || 0),
+          bgColor: d.background_bottom_color || "#2a60b2",
+          ts: Date.now()
+        };
+        append(item);
+      }
+    }
+    return { handleDanmuCmd, danmakuHistory };
+  }
+
+  // src/danmaku/filter.js
+  //! src/danmaku/filter.js · 每批消息只计算一次聚合范围，历史列表和实时追加共用。
+  function createDanmakuFilter(state) {
+    function getDmAggregateRoomSet() {
+      const watching = (state.watchingIds || []).map(Number).filter(Boolean);
+      if (!Array.isArray(state.dmAggregateIds)) {
+        return new Set(watching);
+      }
+      return new Set(
+        state.dmAggregateIds.map(Number).filter((id) => watching.includes(id))
+      );
+    }
+    function visibleMessages(aggregate = getDmAggregateRoomSet()) {
+      const fallback = Number(state.mainRoomId) || state.watchingIds[0] || 0;
+      const target = Number(state.focusedRoomId || fallback);
+      return (dm) => {
+        if (state.dmType === "sc" && dm.type !== "sc") return false;
+        if (state.dmScope === "current") return !target || Number(dm.roomId) === target;
+        return aggregate.has(Number(dm.roomId));
+      };
+    }
+    return { getDmAggregateRoomSet, visibleMessages };
+  }
+
+  // src/danmaku/self.js
+  //! src/danmaku/self.js · 有用户信息时按身份判断，否则只消费一次近期同房同文记录。
+  function createSelfTracker(getCurrentUserUid) {
+    const recentSelfDanmaku = [];
+    function recordSelfDanmaku(roomId, text) {
+      const now = Date.now();
+      while (recentSelfDanmaku.length > 0 && now - recentSelfDanmaku[0].ts > 8e3) {
+        recentSelfDanmaku.shift();
+      }
+      recentSelfDanmaku.push({
+        roomId: Number(roomId),
+        text: String(text || "").trim(),
+        ts: now,
+        consumed: false
+      });
+    }
+    function isSelfDanmakuItem(item) {
+      if (!item) return false;
+      if (typeof item._isSelf === "boolean") return item._isSelf;
+      if (item.isSelf) {
+        item._isSelf = true;
+        return true;
+      }
+      const myUid = getCurrentUserUid();
+      const itemUid = Number(item.uid || 0);
+      if (myUid && itemUid > 0) {
+        item._isSelf = itemUid === myUid;
+        return item._isSelf;
+      }
+      const now = Date.now();
+      const rid = Number(item.roomId);
+      const txt = String(item.text || item.msg || "").trim();
+      if (!txt) {
+        item._isSelf = false;
+        return false;
+      }
+      const matchedEntry = recentSelfDanmaku.find(
+        (x) => !x.consumed && x.roomId === rid && x.text === txt && now - x.ts <= 8e3
+      );
+      if (matchedEntry) {
+        matchedEntry.consumed = true;
+        item._isSelf = true;
+        return true;
+      }
+      item._isSelf = false;
+      return false;
+    }
+    return { recordSelfDanmaku, isSelfDanmakuItem };
+  }
+
+  // src/danmaku/composer.js
+  //! src/danmaku/composer.js · 输入第一字时锁定原房间。解析房号后再次检查，失效时保留草稿。
+  function createComposer({ state, interruptions, resolveRealRoomId, postDanmaku }) {
+    const draft = { room: 0, text: "", busy: false };
+    function canSendTo(id) {
+      return !!id && state.watchingIds.includes(id) && !interruptions.has(id);
+    }
+    function getDmSendRoomId() {
+      if (draft.text) return draft.room;
+      const watching = (state.watchingIds || []).map(Number).filter(Boolean);
+      if (watching.length === 0) return 0;
+      const sendId = Number(state.dmSendRoomId);
+      if (!state.dmFollow && sendId) return sendId;
+      const focused = Number(state.focusedRoomId);
+      if (focused && watching.includes(focused)) return focused;
+      const main = Number(state.mainRoomId);
+      if (main && watching.includes(main)) return main;
+      return watching[0];
+    }
+    function updateDraft(text) {
+      if (!draft.text) draft.room = getDmSendRoomId();
+      draft.text = text;
+    }
+    async function sendLiveDanmaku(roomId, msg, options = {}) {
+      const realId = await resolveRealRoomId(roomId);
+      if (!canSendTo(roomId)) throw new Error("原直播间不可用，已暂停发送");
+      return postDanmaku(realId, msg, options);
+    }
+    return { draft, canSendTo, getDmSendRoomId, updateDraft, sendLiveDanmaku };
+  }
+
   // src/main.js
   (function() {
     "use strict";
@@ -463,7 +2388,6 @@
     </head>
     <body></body>
   `;
-    const MAX_WATCHING = 12;
     const VOD_SLOT_ID = "vod";
     const QN_LABELS = {
       3e4: "杜比",
@@ -846,13 +2770,7 @@
       removeVodHistoryItem
     } = createVodStorage();
     let zoomSlot = null, canvasFront = null, audioFocus = null;
-    const interruptions = /* @__PURE__ */ new Map();
-    const draft = { room: 0, text: "", busy: false };
     const activeInstances = /* @__PURE__ */ new Map();
-    const realRoomIdCache = /* @__PURE__ */ new Map();
-    const roomInfoFetchPending = /* @__PURE__ */ new Set();
-    const danmakuHistory = [];
-    const scHistory = [];
     let pendingDmBatch = [];
     let dmRafScheduled = false;
     let followingView = null;
@@ -861,7 +2779,6 @@
     let vodSearchResults = [];
     let vodSearching = false;
     let vodSearchError = "";
-    const vodDetailCache = /* @__PURE__ */ new Map();
     let vodCollectionLoadingKey = "";
     let activeSeasonSectionIdx = 0;
     let vodPlayerRuntime = null;
@@ -869,47 +2786,110 @@
     let audioCtx = null;
     let stopMixerMeters = null;
     let mixBus = null;
-    let wbiCache = null;
-    let wbiPendingPromise = null;
     const lastLiveStatusMap = /* @__PURE__ */ new Map();
-    let liveBaselineReady = false;
-    let liveCheckTail = Promise.resolve();
-    const pendingLiveChecks = /* @__PURE__ */ new Map();
     const liveAlertLogs = [];
     let activePopupType = null;
     let activeEmoticonTab = "emoji";
     let medalFilterKeyword = "";
     const sharedTextDecoder = new TextDecoder("utf-8");
     const libLoadPromises = /* @__PURE__ */ new Map();
-    const medalsState = {
-      loaded: false,
-      loading: false,
-      ts: 0,
-      items: [],
-      wornMedal: null
-    };
-    const emoticonsCache = /* @__PURE__ */ new Map();
-    function stripHtmlTags(str) {
-      return String(str || "").replace(/<[^>]*>/g, "");
-    }
-    function formatDurationSec(sec) {
-      const n = Number(sec);
-      if (!Number.isFinite(n) || n <= 0) return "0:00";
-      const h = Math.floor(n / 3600);
-      const m = Math.floor(n % 3600 / 60);
-      const s = Math.floor(n % 60);
-      if (h > 0)
-        return `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
-      return `${m}:${String(s).padStart(2, "0")}`;
-    }
-    function parseBvOrAid(input) {
-      const raw = String(input || "").trim();
-      const bvMatch = raw.match(/(BV[1-9A-HJ-NP-Za-km-z]{9,})/i);
-      if (bvMatch) return { bvid: bvMatch[1], aid: null };
-      const avMatch = raw.match(/(?:^|\b|av)(\d{1,12})(?:\b|$)/i);
-      if (avMatch) return { bvid: null, aid: Number(avMatch[1]) };
-      return null;
-    }
+    //! 接口只在导播页组装。播放器和界面共用导航缓存及真实房间号映射。
+    const { getNavAndWbi, encWbi } = createNavigation(safeFetchJson);
+    const { resolveRealRoomId, fetchRoomInfo, fetchFollowingPage, fetchBatchRoomsStatus } = createRoomApi(safeFetchJson);
+    const searchLiveRooms = createLiveSearch({ safeFetchJson, encWbi, fetchBatchRoomsStatus });
+    const fetchPlayStream = createStreamApi({ safeFetchJson, encWbi, resolveRealRoomId });
+    const {
+      vodDetailCache,
+      fetchVodViewRaw,
+      fetchVodById,
+      searchMainSiteVideos,
+      fetchVodDashAndSubtitles,
+      fetchVodMp4FallbackUrls
+    } = createVideoApi({ safeFetchJson, encWbi });
+    const {
+      medalsState,
+      fetchMyMedals,
+      wearOrTakeOffMedal,
+      fetchRoomEmoticons,
+      postDanmaku,
+      fetchDanmuInfo
+    } = createChatApi({ safeFetchJson, resolveRealRoomId, getCookie });
+    //! 直播间只通过下面的回调刷新界面、调整播放和保存设置。
+    const favorites = createFavorites({
+      state,
+      lastLiveStatusMap,
+      fetchRoomInfo,
+      onDetails() {
+        saveState();
+        renderDanmakuHeaderOnly();
+        if (state.activeTab === "mixer" || state.activeTab === "rooms" && state.roomSubTab === "quick") {
+          renderSidebarContent();
+        }
+      }
+    });
+    const { getRoomDisplayName } = favorites;
+    const { addWatchingRoom, removeWatchingRoom } = createWatching({
+      state,
+      getRoomDisplayName,
+      showToast,
+      onChange(removed) {
+        if (removed != null && audioFocus === removed) audioFocus = null;
+        saveState();
+        syncGridSlots();
+        renderSidebarContent();
+      }
+    });
+    const {
+      interruptions,
+      markInterrupted,
+      clearInterruption,
+      scheduleReplacement,
+      handleWatchedRoomOffline
+    } = createInterruptions({
+      state,
+      lastLiveStatusMap,
+      mainSelected,
+      swapSlots,
+      syncComposer,
+      fetchRoomInfo,
+      getRoomDisplayName,
+      removeWatchingRoom,
+      notifyOffline,
+      reload: (id) => loadStreamIntoInstance(id, true, 0),
+      onHold: showOfflineTile,
+      isPlayable: (id) => !isRoomAudioOnly(id) && (id === VOD_SLOT_ID ? hasActiveVod() && (state.vodUseEmbed || vodPlayerRuntime?.video?.readyState >= 2) : activeInstances.get(id)?.video.readyState >= 2)
+    });
+    const { checkLiveStatusChanges, baselineReady } = createLiveMonitor({
+      state,
+      activeInstances,
+      lastLiveStatusMap,
+      fetchBatchRoomsStatus,
+      fetchFollowingPage,
+      triggerLiveStartAlert,
+      addWatchingRoom,
+      handleWatchedRoomOffline,
+      showToast,
+      isHidden: () => document.hidden,
+      onChange() {
+        saveState();
+        if (state.activeTab === "rooms" && state.roomSubTab === "saved") renderSidebarContent();
+      }
+    });
+    //! 弹幕接收和发送各自选择房间，聚合显示不会改变草稿目标。
+    const { danmakuHistory, handleDanmuCmd } = createMessages(getRoomDisplayName, enqueueDanmuRender);
+    const { getDmAggregateRoomSet, visibleMessages } = createDanmakuFilter(state);
+    const { recordSelfDanmaku, isSelfDanmakuItem } = createSelfTracker(getCurrentUserUid);
+    const { draft, canSendTo, getDmSendRoomId, updateDraft, sendLiveDanmaku } = createComposer({ state, interruptions, resolveRealRoomId, postDanmaku });
+    const { connectRoomDanmakuWs, disconnectRoomDanmaku } = createRoomSockets({
+      state,
+      activeInstances,
+      resolveRealRoomId,
+      getNavAndWbi,
+      encWbi,
+      fetchDanmuInfo,
+      getCurrentUserUid,
+      handleDanmuCmd
+    });
     function hasActiveVod() {
       return Boolean(
         state.activeVod && (state.activeVod.bvid || state.activeVod.aid)
@@ -918,115 +2898,6 @@
     function isMainSlotMatch(slotId, mainVal) {
       if (slotId === VOD_SLOT_ID) return String(mainVal) === VOD_SLOT_ID;
       return Number(mainVal) > 0 && Number(slotId) === Number(mainVal);
-    }
-    //! GM 跨域与安全 JSON 网络请求封装
-    function gmFetchBuffer(url, headers = {}, onHandle = null) {
-      return new Promise((resolve, reject) => {
-        if (typeof GM_xmlhttpRequest !== "function") {
-          reject(new Error("当前脚本管理器未启用 GM_xmlhttpRequest"));
-          return;
-        }
-        const reqHeaders = Object.assign(
-          { Referer: "https://www.bilibili.com/" },
-          headers
-        );
-        const req = GM_xmlhttpRequest({
-          method: "GET",
-          url,
-          headers: reqHeaders,
-          timeout: 12e4,
-          responseType: "arraybuffer",
-          onload: (res) => {
-            if (res.status >= 200 && res.status < 300 && res.response) {
-              resolve({
-                buffer: res.response,
-                status: res.status,
-                responseHeaders: res.responseHeaders || ""
-              });
-            } else {
-              reject(new Error(`媒体分片请求失败 (HTTP ${res.status})`));
-            }
-          },
-          onerror: (err) => {
-            const detail = err?.error || err?.statusText || "连接被重置或跨域受限";
-            reject(new Error(`媒体分片网络连接失败 (${detail})`));
-          },
-          ontimeout: () => reject(new Error("媒体分片请求超时"))
-        });
-        if (typeof onHandle === "function") onHandle(req);
-      });
-    }
-    function gmFetchText(url, headers = {}) {
-      return new Promise((resolve, reject) => {
-        if (typeof GM_xmlhttpRequest !== "function") {
-          reject(new Error("当前脚本管理器未启用 GM_xmlhttpRequest"));
-          return;
-        }
-        GM_xmlhttpRequest({
-          method: "GET",
-          url,
-          headers: Object.assign(
-            {
-              Referer: "https://www.bilibili.com/",
-              Origin: "https://www.bilibili.com"
-            },
-            headers
-          ),
-          onload: (res) => {
-            if (res.status >= 200 && res.status < 300) {
-              resolve(res.responseText || "");
-            } else {
-              reject(new Error(`跨域请求失败 (HTTP ${res.status})`));
-            }
-          },
-          onerror: () => reject(new Error("跨域网络错误")),
-          ontimeout: () => reject(new Error("跨域请求超时"))
-        });
-      });
-    }
-    async function safeFetchJson(url, options = {}) {
-      const headers = Object.assign(
-        { Accept: "application/json, text/plain, */*" },
-        options.headers || {}
-      );
-      const fetchOpts = Object.assign({}, options, {
-        credentials: "include",
-        headers
-      });
-      const shortPath = (() => {
-        try {
-          return new URL(url).pathname;
-        } catch (_) {
-          return String(url).slice(0, 60);
-        }
-      })();
-      const res = await fetch(url, fetchOpts);
-      const rawText = await res.text();
-      const trimmed = rawText.trim();
-      if (!trimmed) {
-        throw new Error(`[${shortPath}] 返回空内容 (HTTP ${res.status})`);
-      }
-      if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) {
-        if (res.status === 404) {
-          throw new Error(`接口不存在或已变更 [${shortPath}] (HTTP 404)`);
-        }
-        if (res.status === 412 || trimmed.includes("412") || trimmed.includes("security")) {
-          throw new Error(
-            `触发 B站 安全风控 [${shortPath}] (HTTP 412)，请稍候重试`
-          );
-        }
-        if (trimmed.startsWith("<!DOCTYPE") || trimmed.startsWith("<html")) {
-          throw new Error(
-            `[${shortPath}] 返回了网页而非数据 (HTTP ${res.status})，可能请求过快或登录已过期`
-          );
-        }
-        throw new Error(`[${shortPath}] 响应格式异常 (HTTP ${res.status})`);
-      }
-      try {
-        return JSON.parse(trimmed);
-      } catch (_) {
-        throw new Error(`[${shortPath}] JSON 解析失败 (HTTP ${res.status})`);
-      }
     }
     function saveState() {
       settings.schedule(state);
@@ -1433,10 +3304,6 @@
         }
       }
     }
-    function getCookie(name) {
-      const m = document.cookie.match(new RegExp(`(?:^|;\\s*)${name}=([^;]+)`));
-      return m ? decodeURIComponent(m[1]) : "";
-    }
     function parseRoomId(input) {
       const match = String(input).trim().match(/(?:live\.bilibili\.com\/)?(\d+)/);
       return match ? Number(match[1]) : null;
@@ -1468,16 +3335,6 @@
       }
       return clean;
     }
-    function formatHostLabel(hostUrl, idx) {
-      try {
-        const hostname = new URL(hostUrl).hostname;
-        const shortName = hostname.split(".")[0];
-        const tag = shortName.length > 16 ? `${shortName.slice(0, 16)}…` : shortName;
-        return `线路 ${idx + 1} · ${tag}`;
-      } catch (_) {
-        return `线路 ${idx + 1}`;
-      }
-    }
     function formatTimeShort(ts) {
       const d = new Date(ts);
       return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}:${String(d.getSeconds()).padStart(2, "0")}`;
@@ -1493,320 +3350,7 @@
       el.className = isError ? "bw-toast error show" : "bw-toast show";
       pageTimers.after("toast", 2500, () => el.classList.remove("show"));
     }
-    //! MD5 & WBI 签名
-    function md5(str) {
-      function cmn(q, a2, b2, x, s, t) {
-        a2 = (a2 + q | 0) + (x + t | 0) | 0;
-        return (a2 << s | a2 >>> 32 - s) + b2 | 0;
-      }
-      function ff(a2, b2, c2, d2, x, s, t) {
-        return cmn(b2 & c2 | ~b2 & d2, a2, b2, x, s, t);
-      }
-      function gg(a2, b2, c2, d2, x, s, t) {
-        return cmn(b2 & d2 | c2 & ~d2, a2, b2, x, s, t);
-      }
-      function hh(a2, b2, c2, d2, x, s, t) {
-        return cmn(b2 ^ c2 ^ d2, a2, b2, x, s, t);
-      }
-      function ii(a2, b2, c2, d2, x, s, t) {
-        return cmn(c2 ^ (b2 | ~d2), a2, b2, x, s, t);
-      }
-      const bytes = new TextEncoder().encode(str);
-      const n = bytes.length;
-      const words = new Int32Array((n + 8 >>> 6) + 1 << 4);
-      for (let i = 0; i < n; i++) words[i >> 2] |= bytes[i] << (i % 4 << 3);
-      words[n >> 2] |= 128 << (n % 4 << 3);
-      words[words.length - 2] = n << 3;
-      words[words.length - 1] = n >>> 29;
-      let a = 1732584193, b = -271733879, c = -1732584194, d = 271733878;
-      for (let i = 0; i < words.length; i += 16) {
-        const oa = a, ob = b, oc = c, od = d;
-        a = ff(a, b, c, d, words[i], 7, -680876936);
-        d = ff(d, a, b, c, words[i + 1], 12, -389564586);
-        c = ff(c, d, a, b, words[i + 2], 17, 606105819);
-        b = ff(b, c, d, a, words[i + 3], 22, -1044525330);
-        a = ff(a, b, c, d, words[i + 4], 7, -176418897);
-        d = ff(d, a, b, c, words[i + 5], 12, 1200080426);
-        c = ff(c, d, a, b, words[i + 6], 17, -1473231341);
-        b = ff(b, c, d, a, words[i + 7], 22, -45705983);
-        a = ff(a, b, c, d, words[i + 8], 7, 1770035416);
-        d = ff(d, a, b, c, words[i + 9], 12, -1958414417);
-        c = ff(c, d, a, b, words[i + 10], 17, -42063);
-        b = ff(b, c, d, a, words[i + 11], 22, -1990404162);
-        a = ff(a, b, c, d, words[i + 12], 7, 1804603682);
-        d = ff(d, a, b, c, words[i + 13], 12, -40341101);
-        c = ff(c, d, a, b, words[i + 14], 17, -1502002290);
-        b = ff(b, c, d, a, words[i + 15], 22, 1236535329);
-        a = gg(a, b, c, d, words[i + 1], 5, -165796510);
-        d = gg(d, a, b, c, words[i + 6], 9, -1069501632);
-        c = gg(c, d, a, b, words[i + 11], 14, 643717713);
-        b = gg(b, c, d, a, words[i], 20, -373897302);
-        a = gg(a, b, c, d, words[i + 5], 5, -701558691);
-        d = gg(d, a, b, c, words[i + 10], 9, 38016083);
-        c = gg(c, d, a, b, words[i + 15], 14, -660478335);
-        b = gg(b, c, d, a, words[i + 4], 20, -405537848);
-        a = gg(a, b, c, d, words[i + 9], 5, 568446438);
-        d = gg(d, a, b, c, words[i + 14], 9, -1019803690);
-        c = gg(c, d, a, b, words[i + 3], 14, -187363961);
-        b = gg(b, c, d, a, words[i + 8], 20, 1163531501);
-        a = gg(a, b, c, d, words[i + 13], 5, -1444681467);
-        d = gg(d, a, b, c, words[i + 2], 9, -51403784);
-        c = gg(c, d, a, b, words[i + 7], 14, 1735328473);
-        b = gg(b, c, d, a, words[i + 12], 20, -1926607734);
-        a = hh(a, b, c, d, words[i + 5], 4, -378558);
-        d = hh(d, a, b, c, words[i + 8], 11, -2022574463);
-        c = hh(c, d, a, b, words[i + 11], 16, 1839030562);
-        b = hh(b, c, d, a, words[i + 14], 23, -35309556);
-        a = hh(a, b, c, d, words[i + 1], 4, -1530992060);
-        d = hh(d, a, b, c, words[i + 4], 11, 1272893353);
-        c = hh(c, d, a, b, words[i + 7], 16, -155497632);
-        b = hh(b, c, d, a, words[i + 10], 23, -1094730640);
-        a = hh(a, b, c, d, words[i + 13], 4, 681279174);
-        d = hh(d, a, b, c, words[i], 11, -358537222);
-        c = hh(c, d, a, b, words[i + 3], 16, -722521979);
-        b = hh(b, c, d, a, words[i + 6], 23, 76029189);
-        a = hh(a, b, c, d, words[i + 9], 4, -640364487);
-        d = hh(d, a, b, c, words[i + 12], 11, -421815835);
-        c = hh(c, d, a, b, words[i + 15], 16, 530742520);
-        b = hh(b, c, d, a, words[i + 2], 23, -995338651);
-        a = ii(a, b, c, d, words[i], 6, -198630844);
-        d = ii(d, a, b, c, words[i + 7], 10, 1126891415);
-        c = ii(c, d, a, b, words[i + 14], 15, -1416354905);
-        b = ii(b, c, d, a, words[i + 5], 21, -57434055);
-        a = ii(a, b, c, d, words[i + 12], 6, 1700485571);
-        d = ii(d, a, b, c, words[i + 3], 10, -1894986606);
-        c = ii(c, d, a, b, words[i + 10], 15, -1051523);
-        b = ii(b, c, d, a, words[i + 1], 21, -2054922799);
-        a = ii(a, b, c, d, words[i + 8], 6, 1873313359);
-        d = ii(d, a, b, c, words[i + 15], 10, -30611744);
-        c = ii(c, d, a, b, words[i + 6], 15, -1560198380);
-        b = ii(b, c, d, a, words[i + 13], 21, 1309151649);
-        a = ii(a, b, c, d, words[i + 4], 6, -145523070);
-        d = ii(d, a, b, c, words[i + 11], 10, -1120210379);
-        c = ii(c, d, a, b, words[i + 2], 15, 718787259);
-        b = ii(b, c, d, a, words[i + 9], 21, -343485551);
-        a = a + oa | 0;
-        b = b + ob | 0;
-        c = c + oc | 0;
-        d = d + od | 0;
-      }
-      return [a, b, c, d].map((x) => {
-        let s = "";
-        for (let j = 0; j < 4; j++)
-          s += (x >>> j * 8 & 255).toString(16).padStart(2, "0");
-        return s;
-      }).join("");
-    }
-    async function getNavAndWbi() {
-      if (wbiCache && Date.now() - wbiCache.ts < 10 * 60 * 1e3) return wbiCache;
-      if (wbiPendingPromise) return wbiPendingPromise;
-      wbiPendingPromise = (async () => {
-        try {
-          const json = await safeFetchJson(
-            "https://api.bilibili.com/x/web-interface/nav"
-          );
-          const data = json.data || {};
-          const imgUrl = data.wbi_img?.img_url || "";
-          const subUrl = data.wbi_img?.sub_url || "";
-          const imgKey = imgUrl.slice(
-            imgUrl.lastIndexOf("/") + 1,
-            imgUrl.lastIndexOf(".")
-          );
-          const subKey = subUrl.slice(
-            subUrl.lastIndexOf("/") + 1,
-            subUrl.lastIndexOf(".")
-          );
-          const rawKey = imgKey + subKey;
-          const tab = [
-            46,
-            47,
-            18,
-            2,
-            53,
-            8,
-            23,
-            32,
-            15,
-            50,
-            10,
-            31,
-            58,
-            3,
-            45,
-            35,
-            27,
-            43,
-            5,
-            49,
-            33,
-            9,
-            42,
-            19,
-            29,
-            28,
-            14,
-            39,
-            12,
-            38,
-            41,
-            13,
-            37,
-            48,
-            7,
-            16,
-            24,
-            55,
-            40,
-            61,
-            26,
-            17,
-            0,
-            1,
-            60,
-            51,
-            30,
-            4,
-            22,
-            25,
-            54,
-            21,
-            56,
-            59,
-            6,
-            63,
-            57,
-            62,
-            11,
-            36,
-            20,
-            34,
-            44,
-            52
-          ];
-          const mixinKey = rawKey.length >= 64 ? tab.map((n) => rawKey[n]).join("").slice(0, 32) : "";
-          wbiCache = {
-            ts: Date.now(),
-            mixinKey,
-            isLogin: Boolean(data.isLogin),
-            uname: data.uname || "",
-            face: data.face || ""
-          };
-          return wbiCache;
-        } finally {
-          wbiPendingPromise = null;
-        }
-      })();
-      return wbiPendingPromise;
-    }
-    async function encWbi(params) {
-      let mixinKey = "";
-      try {
-        const nav = await getNavAndWbi();
-        mixinKey = nav.mixinKey;
-      } catch (_) {
-      }
-      const wts = Math.round(Date.now() / 1e3);
-      const all = Object.assign({}, params, { wts });
-      const chrFilter = /[!'()*]/g;
-      const query = Object.keys(all).sort().map(
-        (k) => `${encodeURIComponent(k)}=${encodeURIComponent(String(all[k]).replace(chrFilter, ""))}`
-      ).join("&");
-      if (!mixinKey) return query;
-      const wRid = md5(query + mixinKey);
-      return `${query}&w_rid=${wRid}`;
-    }
     //! 主站视频 DASH 流、外挂 CC 字幕、倍速与合集选集
-    function getVodCacheKey(vod) {
-      if (!vod) return "";
-      return vod.bvid ? String(vod.bvid) : `av${Number(vod.aid || 0)}`;
-    }
-    function parseCollectionFromViewData(d) {
-      if (!d || typeof d !== "object") return null;
-      const season = d.ugc_season;
-      if (season && Array.isArray(season.sections) && season.sections.length > 0) {
-        const sections = season.sections.map((sec, sIdx) => {
-          const episodes = Array.isArray(sec.episodes) ? sec.episodes : [];
-          return {
-            index: sIdx,
-            title: sec.title || `第 ${sIdx + 1} 部分`,
-            episodes: episodes.map((ep, eIdx) => {
-              const arc = ep.arc || {};
-              const pageObj = ep.page || {};
-              return {
-                index: eIdx,
-                bvid: ep.bvid || arc.bvid || "",
-                aid: Number(ep.aid || arc.aid || 0),
-                cid: Number(ep.cid || pageObj.cid || 0),
-                title: ep.title || arc.title || `第 ${eIdx + 1} 集`,
-                duration: formatDurationSec(
-                  arc.duration || pageObj.duration || 0
-                ),
-                page: Number(pageObj.page || 1)
-              };
-            })
-          };
-        });
-        const totalEpisodes = Number(
-          season.ep_count || sections.reduce((sum, s) => sum + s.episodes.length, 0)
-        );
-        const curAid = Number(d.aid || 0);
-        const curBvid = String(d.bvid || "");
-        let matchedSectionIdx = 0;
-        let matchedEpPos = 0;
-        sections.forEach((sec, sIdx) => {
-          sec.episodes.forEach((ep, eIdx) => {
-            if (curBvid && ep.bvid === curBvid || curAid && ep.aid === curAid) {
-              matchedSectionIdx = sIdx;
-              matchedEpPos = eIdx + 1;
-            }
-          });
-        });
-        return {
-          kind: "season",
-          title: season.title || d.title || "合集",
-          totalCount: totalEpisodes,
-          currentPos: matchedEpPos,
-          defaultSectionIdx: matchedSectionIdx,
-          sections
-        };
-      }
-      const pages = Array.isArray(d.pages) ? d.pages : [];
-      if (pages.length > 1) {
-        return {
-          kind: "pages",
-          title: d.title || "分P视频",
-          totalCount: pages.length,
-          currentPos: 1,
-          defaultSectionIdx: 0,
-          sections: [
-            {
-              index: 0,
-              title: "分P列表",
-              episodes: pages.map((p, idx) => ({
-                index: idx,
-                bvid: d.bvid || "",
-                aid: Number(d.aid || 0),
-                cid: Number(p.cid || 0),
-                title: p.part || `P${idx + 1}`,
-                duration: formatDurationSec(p.duration || 0),
-                page: Number(p.page || idx + 1)
-              }))
-            }
-          ]
-        };
-      }
-      return null;
-    }
-    async function fetchVodViewRaw(vod) {
-      const qs = vod.bvid ? `bvid=${encodeURIComponent(vod.bvid)}` : `aid=${encodeURIComponent(String(vod.aid))}`;
-      const json = await safeFetchJson(
-        `https://api.bilibili.com/x/web-interface/view?${qs}`
-      );
-      if (json.code !== 0 || !json.data) {
-        throw new Error(json.message || "未找到该主站视频");
-      }
-      return json.data;
-    }
     async function ensureActiveVodCollectionLoaded() {
       if (!hasActiveVod()) return;
       const key = getVodCacheKey(state.activeVod);
@@ -1830,175 +3374,6 @@
           renderSidebarContent();
         }
       }
-    }
-    async function fetchVodById(idObj) {
-      const d = await fetchVodViewRaw(idObj);
-      const item = {
-        bvid: d.bvid || "",
-        aid: Number(d.aid || 0),
-        cid: Number(d.cid || d.pages?.[0]?.cid || 0),
-        title: d.title || "",
-        author: d.owner?.name || "",
-        pic: d.pic || "",
-        duration: formatDurationSec(d.duration),
-        page: 1
-      };
-      const key = getVodCacheKey(item);
-      if (key) {
-        vodDetailCache.set(key, parseCollectionFromViewData(d));
-      }
-      return item;
-    }
-    async function searchMainSiteVideos(keyword) {
-      const q = String(keyword || "").trim();
-      if (!q) return [];
-      const parsedId = parseBvOrAid(q);
-      if (parsedId && (parsedId.bvid || /^av\d+$/i.test(q) || /^\d+$/.test(q))) {
-        try {
-          const single = await fetchVodById(parsedId);
-          return [single];
-        } catch (_) {
-        }
-      }
-      const qs = await encWbi({
-        search_type: "video",
-        keyword: q,
-        page: 1,
-        page_size: 16
-      });
-      const json = await safeFetchJson(
-        `https://api.bilibili.com/x/web-interface/wbi/search/type?${qs}`
-      );
-      if (json.code !== 0) {
-        throw new Error(json.message || "主站视频搜索失败");
-      }
-      const list = Array.isArray(json.data?.result) ? json.data.result : [];
-      return list.filter((item) => item && (item.bvid || item.aid)).map((item) => ({
-        bvid: item.bvid || "",
-        aid: Number(item.aid || 0),
-        cid: 0,
-        title: stripHtmlTags(item.title || ""),
-        author: item.author || item.uname || "",
-        pic: item.pic || "",
-        duration: String(item.duration || ""),
-        page: 1
-      }));
-    }
-    async function fetchVodDashAndSubtitles(vod, targetQn) {
-      const viewData = await fetchVodViewRaw(vod);
-      const pages = Array.isArray(viewData.pages) ? viewData.pages : [];
-      const pageIdx = Math.max(0, Number(vod.page || 1) - 1);
-      const targetPage = pages[pageIdx] || pages[0] || {};
-      const cid = Number(vod.cid || targetPage.cid || viewData.cid || 0);
-      const aid = Number(viewData.aid || vod.aid || 0);
-      const bvid = viewData.bvid || vod.bvid || "";
-      if (!cid) throw new Error("无法获取视频分P编号 (cid)");
-      const qn = Number(targetQn || state.vodQn || 80);
-      const playParams = {
-        cid,
-        qn,
-        fnval: 16,
-        fnver: 0,
-        fourk: 1
-      };
-      if (bvid) playParams.bvid = bvid;
-      else playParams.avid = aid;
-      const qs = await encWbi(playParams);
-      const playJson = await safeFetchJson(
-        `https://api.bilibili.com/x/player/wbi/playurl?${qs}`
-      );
-      if (playJson.code !== 0 || !playJson.data) {
-        throw new Error(playJson.message || "获取主站视频流地址失败");
-      }
-      const dash = playJson.data.dash;
-      if (!dash || !Array.isArray(dash.video) || dash.video.length === 0) {
-        throw new Error("该视频未返回 DASH 流，可点击右上角「嵌入」播放");
-      }
-      const acceptQuality = Array.isArray(playJson.data.accept_quality) ? playJson.data.accept_quality.filter((q) => Number(q) <= 120) : [...new Set(dash.video.map((v) => Number(v.id)))].sort((a, b) => b - a);
-      const sortedVideos = [...dash.video].sort((a, b) => {
-        const aAvc = Number(a.codecid) === 7 ? 0 : 1;
-        const bAvc = Number(b.codecid) === 7 ? 0 : 1;
-        if (aAvc !== bAvc) return aAvc - bAvc;
-        return Number(b.id) - Number(a.id);
-      });
-      let chosenVideo = sortedVideos.find(
-        (v) => Number(v.id) === qn && Number(v.codecid) === 7
-      ) || sortedVideos.find((v) => Number(v.id) === qn) || sortedVideos.find((v) => Number(v.id) <= qn && Number(v.codecid) === 7) || sortedVideos[0];
-      const sortedAudios = Array.isArray(dash.audio) ? [...dash.audio].sort(
-        (a, b) => Number(b.bandwidth || 0) - Number(a.bandwidth || 0)
-      ) : [];
-      const chosenAudio = sortedAudios[0] || null;
-      let subtitleTracks = [];
-      try {
-        const subQs = await encWbi({ aid, cid });
-        const subJson = await safeFetchJson(
-          `https://api.bilibili.com/x/player/wbi/v2?${subQs}`
-        );
-        const rawSubs = subJson.data?.subtitle?.subtitles || viewData.subtitle?.list || [];
-        subtitleTracks = rawSubs.filter((s) => s && s.subtitle_url).map((s) => ({
-          id: String(s.id || s.lan),
-          lan: s.lan || "",
-          lanDoc: s.lan_doc || s.lan || "中文字幕",
-          url: String(s.subtitle_url).replace(/^http:/, "https:")
-        }));
-      } catch (_) {
-      }
-      const getSegBase = (track) => {
-        const sb = track?.SegmentBase || track?.segment_base || {};
-        return {
-          initialization: sb.Initialization || sb.initialization || "",
-          indexRange: sb.indexRange || sb.index_range || ""
-        };
-      };
-      const vSb = getSegBase(chosenVideo);
-      const aSb = chosenAudio ? getSegBase(chosenAudio) : { initialization: "", indexRange: "" };
-      return {
-        aid,
-        bvid,
-        cid,
-        page: Number(targetPage.page || vod.page || 1),
-        totalPages: pages.length || 1,
-        title: viewData.title || vod.title || bvid || `av${aid}`,
-        partTitle: targetPage.part || vod.partTitle || "",
-        author: viewData.owner?.name || vod.author || "",
-        cover: viewData.pic || vod.pic || vod.cover || "",
-        duration: Number(dash.duration || viewData.duration || 0),
-        currentQn: Number(chosenVideo.id || qn),
-        acceptQuality,
-        videoTrack: {
-          url: chosenVideo.baseUrl || chosenVideo.base_url,
-          backupUrls: chosenVideo.backupUrl || chosenVideo.backup_url || [],
-          mimeCodec: `${chosenVideo.mimeType || chosenVideo.mime_type || "video/mp4"}; codecs="${chosenVideo.codecs || "avc1.640028"}"`,
-          bandwidth: Number(chosenVideo.bandwidth || 25e5),
-          width: Number(chosenVideo.width || 1920),
-          height: Number(chosenVideo.height || 1080),
-          frameRate: String(
-            chosenVideo.frameRate || chosenVideo.frame_rate || "30"
-          ),
-          initialization: vSb.initialization,
-          indexRange: vSb.indexRange
-        },
-        audioTrack: chosenAudio ? {
-          url: chosenAudio.baseUrl || chosenAudio.base_url,
-          backupUrls: chosenAudio.backupUrl || chosenAudio.backup_url || [],
-          mimeCodec: `${chosenAudio.mimeType || chosenAudio.mime_type || "audio/mp4"}; codecs="${chosenAudio.codecs || "mp4a.40.2"}"`,
-          bandwidth: Number(chosenAudio.bandwidth || 128e3),
-          initialization: aSb.initialization,
-          indexRange: aSb.indexRange
-        } : null,
-        subtitleTracks
-      };
-    }
-    async function fetchSubtitleCueBody(subUrl) {
-      const cleanUrl = String(subUrl).startsWith("//") ? `https:${subUrl}` : subUrl;
-      const rawText = await gmFetchText(cleanUrl);
-      const json = JSON.parse(rawText);
-      const body = Array.isArray(json.body) ? json.body : [];
-      return body.map((c) => ({
-        from: Number(c.from || 0),
-        to: Number(c.to || 0),
-        content: String(c.content || "").trim()
-      }));
     }
     function destroyVodPlayerRuntime(reuseVideo = null) {
       cancelSeekDrag?.();
@@ -2201,21 +3576,6 @@
       } catch (_) {
       }
       return "";
-    }
-    async function fetchVodMp4FallbackUrls(aid, bvid, cid, qn) {
-      try {
-        const params = { cid, qn, fnval: 1, fnver: 0, fourk: 1 };
-        if (bvid) params.bvid = bvid;
-        else params.avid = aid;
-        const qs = await encWbi(params);
-        const json = await safeFetchJson(`https://api.bilibili.com/x/player/wbi/playurl?${qs}`);
-        const durl = json?.data?.durl;
-        if (Array.isArray(durl) && durl[0]?.url) {
-          return [durl[0].url, ...durl[0].backup_url || []].filter(Boolean);
-        }
-      } catch (_) {
-      }
-      return [];
     }
     async function startVodDashPlayback(vodTile, vod, resumeTimeSec = 0) {
       const videoEl = vodTile.querySelector(".bw-vod-video");
@@ -3324,164 +4684,6 @@
         }
       }
     }
-    //! B站直播接口封装
-    async function resolveRealRoomId(roomId) {
-      const rid = Number(roomId);
-      if (!rid) return rid;
-      if (realRoomIdCache.has(rid)) return realRoomIdCache.get(rid);
-      try {
-        const json = await safeFetchJson(
-          `https://api.bilibili.com/room/v1/Room/room_init?id=${rid}`
-        );
-        const realId = Number(json.data?.room_id || rid);
-        realRoomIdCache.set(rid, realId);
-        realRoomIdCache.set(realId, realId);
-        return realId;
-      } catch (_) {
-        return rid;
-      }
-    }
-    function liveStatus(value) {
-      return [0, 1, 2, "0", "1", "2"].includes(value) ? Number(value) : void 0;
-    }
-    function isOffline(info) {
-      const status = liveStatus(info?.live_status);
-      return status === 0 || status === 2;
-    }
-    async function fetchRoomInfo(roomId) {
-      const json = await safeFetchJson(
-        `https://api.live.bilibili.com/xlive/web-room/v1/index/getInfoByRoom?room_id=${roomId}`
-      );
-      if (json.code !== 0 || !json.data)
-        throw new Error(json.message || "获取直播间信息失败");
-      const r = json.data.room_info || {};
-      const a = json.data.anchor_info?.base_info || {};
-      const realId = Number(r.room_id || roomId);
-      realRoomIdCache.set(Number(roomId), realId);
-      realRoomIdCache.set(realId, realId);
-      if (r.short_id) realRoomIdCache.set(Number(r.short_id), realId);
-      return {
-        room_id: realId,
-        short_id: Number(r.short_id || 0),
-        uid: Number(r.uid || 0),
-        uname: a.uname || `主播_${realId}`,
-        face: a.face || "",
-        title: r.title || `直播间 ${realId}`,
-        area_name: r.area_name || "",
-        live_status: liveStatus(r.live_status),
-        online: Number(r.online || 0),
-        cover: r.cover || r.keyframe || "",
-        notify: true,
-        autoWatch: false
-      };
-    }
-    function getRoomDisplayName(roomId) {
-      const rid = Number(roomId);
-      const saved = state.savedRooms.find(
-        (r) => Number(r.room_id) === rid || Number(r.short_id) === rid
-      );
-      if (saved && saved.uname && !/^主播_\d+$/.test(saved.uname)) {
-        return saved.uname;
-      }
-      if (!roomInfoFetchPending.has(rid)) {
-        roomInfoFetchPending.add(rid);
-        fetchRoomInfo(rid).then((info) => {
-          roomInfoFetchPending.delete(rid);
-          if (!info || !info.uname || /^主播_\d+$/.test(info.uname)) return;
-          const idx = state.savedRooms.findIndex(
-            (r) => Number(r.room_id) === info.room_id || Number(r.short_id) === rid
-          );
-          if (idx >= 0) {
-            state.savedRooms[idx] = Object.assign(
-              {},
-              state.savedRooms[idx],
-              info
-            );
-          } else {
-            state.savedRooms.push(info);
-          }
-          state.savedRooms = normalizeSavedRooms(state.savedRooms);
-          saveState();
-          renderDanmakuHeaderOnly();
-          if (state.activeTab === "mixer" || state.activeTab === "rooms" && state.roomSubTab === "quick") {
-            renderSidebarContent();
-          }
-        }).catch(() => {
-          roomInfoFetchPending.delete(rid);
-        });
-      }
-      return saved?.uname || `直播间 ${rid}`;
-    }
-    async function fetchFollowingPage(page) {
-      const url = `https://api.live.bilibili.com/xlive/web-ucenter/user/following?page=${page}&page_size=10&ignoreRecord=1&hit_ab=true`;
-      const json = await safeFetchJson(url);
-      if (json.code !== 0) {
-        throw new Error(json.message || "获取关注列表失败，请确认已登录 B站");
-      }
-      const rawItems = Array.isArray(json.data?.list) ? json.data.list : Array.isArray(json.data?.rooms) ? json.data.rooms : [];
-      const list = rawItems.filter(
-        (item) => item.live_status === void 0 || Number(item.live_status) === 1
-      ).map((item) => {
-        const rid = Number(item.roomid || item.room_id);
-        if (rid) realRoomIdCache.set(rid, rid);
-        return {
-          room_id: rid,
-          uid: Number(item.uid || 0),
-          uname: item.uname || "",
-          face: item.face || "",
-          title: item.title || "",
-          area_name: item.area_name || "",
-          live_status: 1,
-          online: Number(item.online || 0)
-        };
-      }).filter((x) => Boolean(x.room_id));
-      const more = json.data?.has_more;
-      const pages = Number(json.data?.totalPage ?? json.data?.total_page);
-      const liveCount = Number(json.data?.live_count ?? NaN);
-      const hasMore = rawItems.length > 0 && (more != null ? Boolean(Number(more)) : !pages || page < pages);
-      return { list, hasMore, liveCount };
-    }
-    async function fetchBatchRoomsStatus(roomIds) {
-      const uniqueIds = [...new Set(roomIds.map(Number).filter(Boolean))];
-      const resultMap = /* @__PURE__ */ new Map();
-      if (uniqueIds.length === 0) return resultMap;
-      for (let i = 0; i < uniqueIds.length; i += 30) {
-        const chunk = uniqueIds.slice(i, i + 30);
-        const qs = chunk.map((id) => `room_ids=${id}`).join("&");
-        try {
-          const json = await safeFetchJson(
-            `https://api.live.bilibili.com/xlive/web-room/v1/index/getRoomBaseInfo?req_biz=web_room_componet&${qs}`
-          );
-          if (json.code !== 0) continue;
-          const byRoom = json.data?.by_room_ids || {};
-          for (const key of Object.keys(byRoom)) {
-            const info = byRoom[key];
-            if (liveStatus(info?.live_status) === void 0) continue;
-            const rid = Number(info.room_id || key);
-            const item = {
-              room_id: rid,
-              uid: Number(info.uid || 0),
-              uname: info.uname || "",
-              title: info.title || "",
-              area_name: info.area_name || "",
-              cover: info.cover || "",
-              live_status: liveStatus(info.live_status)
-            };
-            resultMap.set(rid, item);
-            const queryKey = Number(key);
-            if (queryKey && queryKey !== rid) {
-              resultMap.set(queryKey, item);
-            }
-            const shortId = Number(info.short_id || 0);
-            if (shortId && shortId !== rid) {
-              resultMap.set(shortId, item);
-            }
-          }
-        } catch (_) {
-        }
-      }
-      return resultMap;
-    }
     //! 开播提醒引擎
     function playLiveAlertChime() {
       if (!state.notifySound) return;
@@ -3620,18 +4822,6 @@
         } catch (_) {
         }
       }
-      const saved = state.savedRooms.find((r) => Number(r.room_id) === rid);
-      const realRid = realRoomIdCache.get(rid) || rid;
-      const watchingSet = new Set((state.watchingIds || []).map(Number));
-      if (!isTest && saved && saved.autoWatch && watchingSet.size < MAX_WATCHING && !watchingSet.has(rid) && !watchingSet.has(realRid)) {
-        addWatchingRoom(rid);
-        const updatedSet = new Set((state.watchingIds || []).map(Number));
-        if (updatedSet.has(rid) || updatedSet.has(realRid)) {
-          autoWatchedInSession.add(rid);
-          autoWatchedInSession.add(realRid);
-          showToast(`已自动将 ${alertObj.uname} 加入导播画面`);
-        }
-      }
       if (state.activeTab === "rooms") renderSidebarContent();
     }
     function updateUnreadAlertBadge() {
@@ -3642,21 +4832,7 @@
         badge.textContent = unread > 9 ? "9+" : String(unread);
       }
     }
-    function handleWatchedRoomOffline(roomId, roomInfo, ending = /* @__PURE__ */ new Set()) {
-      const rid = Number(roomId);
-      if (!state.watchingIds.includes(rid) || !isOffline(roomInfo)) return;
-      const autoClose = state.autoCloseOffline !== false;
-      if (!autoClose) {
-        if (interruptions.get(rid)?.offline) return;
-        markInterrupted(rid, true);
-      }
-      const saved = state.savedRooms.find((r) => Number(r.room_id) === rid);
-      if (saved) {
-        saved.live_status = 0;
-      }
-      lastLiveStatusMap.set(rid, 0);
-      const name = roomInfo?.uname || saved?.uname || getRoomDisplayName(rid);
-      const msg = autoClose ? `主播 ${name} 已下播，已自动关闭直播间` : `主播 ${name} 已下播`;
+    function notifyOffline(msg) {
       showToast(msg);
       if (state.notifySound && typeof playLiveAlertChime === "function") {
         try {
@@ -3678,360 +4854,25 @@
         } catch (_) {
         }
       }
-      if (autoClose) {
-        clearInterruption(rid);
-        if (director.mode === "multi" && director.mains.includes(rid)) {
-          const next = state.offlineFill && replacementSlot(ending);
-          if (next) {
-            director.mains[director.mains.indexOf(rid)] = next;
-          } else if (director.mains.length === 1) {
-            director.subsOnly = true;
-          }
-        }
-        removeWatchingRoom(rid);
-      } else {
-        const inst = activeInstances.get(rid);
-        if (inst) {
-          inst.reconnectAttempts = 0;
-          inst.isHandlingDisconnect = false;
-          if (inst.tipEl && inst.subEl) {
-            inst.tipEl.style.display = "flex";
-            inst.subEl.textContent = "主播已下播";
-          }
-        }
-      }
     }
-    const autoWatchedInSession = /* @__PURE__ */ new Set();
-    function checkLiveStatusChanges(isBaseline = false) {
-      if (pendingLiveChecks.has(isBaseline)) return pendingLiveChecks.get(isBaseline);
-      const check = liveCheckTail.then(() => {
-        pendingLiveChecks.delete(isBaseline);
-        return runLiveStatusCheck(isBaseline);
-      });
-      pendingLiveChecks.set(isBaseline, check);
-      liveCheckTail = check.catch((err) => console.warn("[BWatch] 开播状态检测失败", err));
-      return check;
-    }
-    async function runLiveStatusCheck(isBaseline) {
-      const watchingIds = (state.watchingIds || []).map(Number).filter(Boolean);
-      const hasWatching = watchingIds.length > 0;
-      const hasAutoWatch = (state.savedRooms || []).some(
-        (r) => Boolean(r.autoWatch)
-      );
-      if (!state.notifyEnabled && !isBaseline && !hasWatching && !hasAutoWatch)
-        return;
-      if (document.hidden && !state.notifyDesktop && !isBaseline && !hasWatching && !hasAutoWatch) {
-        return;
-      }
-      const savedIds = state.savedRooms.map((r) => Number(r.room_id));
-      const queryIds = [.../* @__PURE__ */ new Set([...savedIds, ...watchingIds])];
-      const observed = new Map(activeInstances);
-      const statusMap = await fetchBatchRoomsStatus(queryIds);
-      let savedDirty = false;
-      const prevStatusSnapshot = /* @__PURE__ */ new Map();
-      for (const wid of watchingIds) {
-        prevStatusSnapshot.set(wid, lastLiveStatusMap.get(wid));
-      }
-      for (const saved of state.savedRooms) {
-        const rid = Number(saved.room_id);
-        const fresh = statusMap.get(rid);
-        if (!fresh) continue;
-        const realRid = Number(fresh.room_id || rid);
-        const prevStatus = lastLiveStatusMap.has(rid) ? Number(lastLiveStatusMap.get(rid)) : saved.live_status !== void 0 ? Number(saved.live_status) : void 0;
-        const currStatus = Number(fresh.live_status);
-        if (Number(saved.live_status) !== currStatus || fresh.title && saved.title !== fresh.title) {
-          saved.live_status = currStatus;
-          if (fresh.title) saved.title = fresh.title;
-          if (fresh.area_name) saved.area_name = fresh.area_name;
-          if (fresh.uname) saved.uname = fresh.uname;
-          savedDirty = true;
+    function showOfflineTile(rid) {
+      const inst = activeInstances.get(rid);
+      if (inst) {
+        inst.reconnectAttempts = 0;
+        inst.isHandlingDisconnect = false;
+        if (inst.tipEl && inst.subEl) {
+          inst.tipEl.style.display = "flex";
+          inst.subEl.textContent = "主播已下播";
         }
-        lastLiveStatusMap.set(rid, currStatus);
-        if (realRid !== rid) lastLiveStatusMap.set(realRid, currStatus);
-        if (currStatus !== 1) {
-          autoWatchedInSession.delete(rid);
-          autoWatchedInSession.delete(realRid);
-          continue;
-        }
-        const justWentLive = !isBaseline && liveBaselineReady && prevStatus !== void 0 && prevStatus !== 1;
-        const shouldNotify = Boolean(state.notifyEnabled && saved.notify);
-        const shouldAutoWatch = Boolean(saved.autoWatch);
-        const watchingSet = new Set((state.watchingIds || []).map(Number));
-        if (watchingSet.has(rid) || watchingSet.has(realRid)) {
-          autoWatchedInSession.add(rid);
-          autoWatchedInSession.add(realRid);
-        }
-        if (justWentLive && shouldNotify) {
-          triggerLiveStartAlert(saved);
-        } else if (shouldAutoWatch && watchingSet.size < MAX_WATCHING && !watchingSet.has(rid) && !watchingSet.has(realRid) && !autoWatchedInSession.has(rid) && !autoWatchedInSession.has(realRid)) {
-          addWatchingRoom(rid);
-          const updatedSet = new Set((state.watchingIds || []).map(Number));
-          if (updatedSet.has(rid) || updatedSet.has(realRid)) {
-            autoWatchedInSession.add(rid);
-            autoWatchedInSession.add(realRid);
-            showToast(`已自动将 ${saved.uname || `主播 ${rid}`} 加入导播画面`);
-          }
-        }
-      }
-      if (state.notifyAllFollowing) {
-        try {
-          const { list: liveFollowings } = await fetchFollowingPage(1);
-          const liveSet = new Set(liveFollowings.map((x) => Number(x.room_id)));
-          for (const item of liveFollowings) {
-            const rid = Number(item.room_id);
-            const prevStatus = lastLiveStatusMap.get(rid);
-            lastLiveStatusMap.set(rid, 1);
-            if (!isBaseline && liveBaselineReady && state.notifyEnabled) {
-              const alreadyHandledBySaved = state.savedRooms.some(
-                (s) => Number(s.room_id) === rid
-              );
-              if (!alreadyHandledBySaved && prevStatus !== 1) {
-                triggerLiveStartAlert(item);
-              }
-            }
-          }
-          for (const [rid, st] of lastLiveStatusMap.entries()) {
-            if (st === 1 && !liveSet.has(rid) && !statusMap.has(rid)) {
-              lastLiveStatusMap.set(rid, 0);
-              autoWatchedInSession.delete(rid);
-            }
-          }
-        } catch (_) {
-        }
-      }
-      if (!isBaseline && hasWatching) {
-        const autoClose = state.autoCloseOffline !== false;
-        const ending = new Set(watchingIds.filter((id) => isOffline(statusMap.get(id))));
-        for (const wid of ending) {
-          if (observed.get(wid) !== activeInstances.get(wid)) continue;
-          const fresh = statusMap.get(wid);
-          if (autoClose || prevStatusSnapshot.get(wid) === 1) {
-            savedDirty = true;
-            autoWatchedInSession.delete(wid);
-            handleWatchedRoomOffline(wid, fresh, ending);
-          }
-        }
-      }
-      if (savedDirty) {
-        saveState();
-        if (state.activeTab === "rooms" && state.roomSubTab === "saved") {
-          renderSidebarContent();
-        }
-      }
-      if (isBaseline && (queryIds.length === 0 || statusMap.size > 0)) {
-        liveBaselineReady = true;
       }
     }
     function startLiveMonitorLoop() {
       restartMonitor(
         pageTimers,
         state.notifyIntervalSec,
-        () => checkLiveStatusChanges(!liveBaselineReady),
+        () => checkLiveStatusChanges(!baselineReady()),
         () => checkLiveStatusChanges(false)
       );
-    }
-    //! 直播流获取、粉丝牌、房间表情与发送
-    async function fetchPlayStream(roomId, targetQn) {
-      const realId = await resolveRealRoomId(roomId);
-      const qn = Number(targetQn || state.defaultQn || 1e4);
-      const baseParams = {
-        room_id: realId,
-        protocol: "0,1",
-        format: "0,1,2",
-        codec: "0,1",
-        qn,
-        platform: "web",
-        ptype: 8
-      };
-      let json = null;
-      try {
-        const qsFull = await encWbi(
-          Object.assign({}, baseParams, { dolby: 5, panorama: 1 })
-        );
-        json = await safeFetchJson(
-          `https://api.live.bilibili.com/xlive/web-room/v2/index/getRoomPlayInfo?${qsFull}`
-        );
-      } catch (_) {
-        const qsBasic = await encWbi(baseParams);
-        json = await safeFetchJson(
-          `https://api.live.bilibili.com/xlive/web-room/v2/index/getRoomPlayInfo?${qsBasic}`
-        );
-      }
-      if (json.code !== 0 || !json.data)
-        throw new Error(json.message || "获取流地址失败");
-      const playurl = json.data.playurl_info?.playurl;
-      if (!playurl || !Array.isArray(playurl.stream) || playurl.stream.length === 0) {
-        throw new Error("当前直播间未开播或无可用流");
-      }
-      const candidates = [];
-      for (const st of playurl.stream) {
-        const proto = st.protocol_name;
-        for (const fmt of st.format || []) {
-          const fmtName = fmt.format_name;
-          for (const cdc of fmt.codec || []) {
-            const baseUrl = cdc.base_url;
-            let urlInfos = [...cdc.url_info || []];
-            if (state.avoidMcdn) {
-              urlInfos.sort((a, b) => {
-                const aMcdn = /mcdn|szbdyd|p2p/i.test(a.host) ? 1 : 0;
-                const bMcdn = /mcdn|szbdyd|p2p/i.test(b.host) ? 1 : 0;
-                return aMcdn - bMcdn;
-              });
-            }
-            const lines = urlInfos.map((u, idx) => ({
-              label: formatHostLabel(u.host, idx),
-              url: `${u.host}${baseUrl}${u.extra || ""}`
-            }));
-            if (lines.length > 0) {
-              let priority = 10;
-              if (proto === "http_stream" && fmtName === "flv") priority = 1;
-              else if (proto === "http_stream" && fmtName === "fmp4")
-                priority = 2;
-              else if (proto === "http_hls" && fmtName === "fmp4") priority = 3;
-              else if (proto === "http_hls" && fmtName === "ts") priority = 4;
-              candidates.push({
-                priority,
-                proto,
-                fmtName,
-                codecName: cdc.codec_name,
-                currentQn: Number(cdc.current_qn || qn),
-                acceptQn: cdc.accept_qn || [1e4, 400, 250, 150],
-                lines
-              });
-            }
-          }
-        }
-      }
-      candidates.sort((a, b) => a.priority - b.priority);
-      if (candidates.length === 0) throw new Error("未解析到有效播放线路");
-      const hlsFallback = candidates.find((c) => c.proto === "http_hls");
-      candidates[0].fallbackHlsUrl = hlsFallback?.lines?.[0]?.url || "";
-      return candidates[0];
-    }
-    async function fetchMyMedals(force = false) {
-      if (!force && medalsState.loaded && Date.now() - medalsState.ts < 6e4)
-        return medalsState;
-      if (medalsState.loading) return medalsState;
-      medalsState.loading = true;
-      try {
-        const collected = [];
-        const seenIds = /* @__PURE__ */ new Set();
-        let worn = null;
-        for (let page = 1; page <= 3; page++) {
-          const json = await safeFetchJson(
-            `https://api.live.bilibili.com/xlive/app-ucenter/v1/fansMedal/panel?page=${page}&page_size=50`
-          );
-          if (json.code !== 0) {
-            if (page === 1) throw new Error(json.message || "获取粉丝勋章失败");
-            break;
-          }
-          const d = json.data || {};
-          const rawList = [
-            ...Array.isArray(d.special_list) ? d.special_list : [],
-            ...Array.isArray(d.list) ? d.list : [],
-            ...Array.isArray(d.items) ? d.items : []
-          ];
-          for (const entry of rawList) {
-            const m = entry.medal || entry;
-            const anchor = entry.anchor_info || {};
-            const medalId = Number(m.medal_id || 0);
-            if (!medalId || seenIds.has(medalId)) continue;
-            seenIds.add(medalId);
-            const item = {
-              medal_id: medalId,
-              medal_name: m.medal_name || "",
-              level: Number(m.level || 1),
-              target_id: Number(m.target_id || anchor.uid || 0),
-              target_name: anchor.nick_name || anchor.uname || m.target_name || "",
-              wearing_status: Number(m.wearing_status || 0)
-            };
-            if (item.wearing_status === 1) worn = item;
-            collected.push(item);
-          }
-          const totalPage = Number(d.page_info?.total_page || 1);
-          if (page >= totalPage || rawList.length === 0) break;
-        }
-        medalsState.items = collected;
-        medalsState.wornMedal = worn;
-        medalsState.loaded = true;
-        medalsState.ts = Date.now();
-      } finally {
-        medalsState.loading = false;
-      }
-      return medalsState;
-    }
-    async function wearOrTakeOffMedal(medalId, wear = true) {
-      const csrf = getCookie("bili_jct");
-      if (!csrf) throw new Error("未检测到登录态（bili_jct）");
-      const url = wear ? "https://api.live.bilibili.com/xlive/web-room/v1/fansMedal/wear" : "https://api.live.bilibili.com/xlive/web-room/v1/fansMedal/take_off";
-      const body = new URLSearchParams({ csrf, csrf_token: csrf });
-      if (wear) body.set("medal_id", String(medalId));
-      const json = await safeFetchJson(url, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8"
-        },
-        body: body.toString()
-      });
-      if (json.code !== 0) throw new Error(json.message || "勋章操作失败");
-      await fetchMyMedals(true);
-    }
-    async function fetchRoomEmoticons(roomId) {
-      const realId = await resolveRealRoomId(roomId);
-      const cached = emoticonsCache.get(realId);
-      if (cached && Date.now() - cached.ts < 10 * 60 * 1e3) return cached.pkgs;
-      const json = await safeFetchJson(
-        `https://api.live.bilibili.com/xlive/web-ucenter/v2/emoticon/GetEmoticons?platform=pc&room_id=${realId}`
-      );
-      if (json.code !== 0) throw new Error(json.message || "获取表情失败");
-      const rawPkgs = json.data?.data || [];
-      const pkgs = rawPkgs.filter((p) => Array.isArray(p.emoticons) && p.emoticons.length > 0).map((p) => ({
-        pkg_id: Number(p.pkg_id),
-        pkg_name: p.pkg_name || "表情包",
-        pkg_type: Number(p.pkg_type || 0),
-        emoticons: p.emoticons.map((e) => ({
-          emoji: e.emoji || "",
-          descript: e.descript || e.emoji || "",
-          url: e.url || "",
-          emoticon_unique: e.emoticon_unique || "",
-          perm: Number(e.perm ?? 1)
-        }))
-      }));
-      emoticonsCache.set(realId, { ts: Date.now(), pkgs });
-      return pkgs;
-    }
-    async function sendLiveDanmaku(roomId, msg, options = {}) {
-      const realId = await resolveRealRoomId(roomId);
-      if (!canSendTo(roomId)) throw new Error("原直播间不可用，已暂停发送");
-      const csrf = getCookie("bili_jct");
-      if (!csrf) throw new Error("请先在 B站 登录后再发送弹幕");
-      const body = new URLSearchParams({
-        bubble: "0",
-        msg: String(msg),
-        color: "16777215",
-        mode: "1",
-        fontsize: "25",
-        rnd: String(Math.floor(Date.now() / 1e3)),
-        roomid: String(realId),
-        csrf,
-        csrf_token: csrf
-      });
-      if (options.dmType === 1) {
-        body.set("dm_type", "1");
-        if (options.emoticonOptions) {
-          body.set("emoticon_options", String(options.emoticonOptions));
-        }
-      }
-      const json = await safeFetchJson("https://api.live.bilibili.com/msg/send", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8"
-        },
-        body: body.toString()
-      });
-      if (json.code !== 0)
-        throw new Error(json.message || json.msg || "发送失败");
-      return true;
     }
     //! 播放器实例管理（断流重连上限见 MAX_RECONNECT_ATTEMPTS）
     function destroyMediaEngine(instRecord) {
@@ -4086,26 +4927,7 @@
       if (inst.hasWebAudio) {
         for (const node of Object.values(inst.video._bwAudioChain)) node.disconnect();
       }
-      if (closeWs) {
-        inst.wsDestroyed = true;
-        inst.wsSeq = (inst.wsSeq || 0) + 1;
-        inst.wsConnecting = false;
-        if (inst.ws) {
-          const ws = inst.ws;
-          if (inst.wsRealId && activeRoomWsMap.get(inst.wsRealId) === ws) {
-            activeRoomWsMap.delete(inst.wsRealId);
-          }
-          try {
-            ws.onopen = null;
-            ws.onmessage = null;
-            ws.onclose = null;
-            ws.onerror = null;
-            ws.close();
-          } catch (_) {
-          }
-          inst.ws = null;
-        }
-      }
+      if (closeWs) disconnectRoomDanmaku(inst);
       if (inst.wrapper && inst.wrapper.parentNode) {
         inst.wrapper.parentNode.removeChild(inst.wrapper);
       }
@@ -4464,7 +5286,7 @@
           if (!await instRecord.timers.wait("stream", delayMs)) return;
           if (!activeInstances.has(rid) || instRecord.loadSeq !== loadSeq) return;
         }
-        const streamInfo = await fetchPlayStream(rid, targetQn);
+        const streamInfo = await fetchPlayStream(rid, targetQn, state);
         if (!activeInstances.has(rid) || instRecord.loadSeq !== loadSeq) return;
         instRecord.loadedQn = streamInfo.currentQn;
         instRecord.loadedAudioOnly = roomAudioOnly;
@@ -4633,231 +5455,6 @@
         inst.tipEl.style.display = "none";
       }
     }
-    //! 弹幕 WebSocket
-    function buildWsPacket(op, bodyObj) {
-      const bodyBytes = bodyObj ? new TextEncoder().encode(JSON.stringify(bodyObj)) : new Uint8Array(0);
-      const totalLen = 16 + bodyBytes.length;
-      const buf = new ArrayBuffer(totalLen);
-      const view = new DataView(buf);
-      view.setUint32(0, totalLen);
-      view.setUint16(4, 16);
-      view.setUint16(6, 1);
-      view.setUint32(8, op);
-      view.setUint32(12, 1);
-      new Uint8Array(buf, 16).set(bodyBytes);
-      return buf;
-    }
-    async function decompressZlib(uint8Arr) {
-      if (typeof DecompressionStream === "undefined") return null;
-      const ds = new DecompressionStream("deflate");
-      const writer = ds.writable.getWriter();
-      writer.write(uint8Arr);
-      writer.close();
-      const out = await new Response(ds.readable).arrayBuffer();
-      return new Uint8Array(out);
-    }
-    async function parseWsBuffer(arrayBuf, roomId) {
-      const bytes = new Uint8Array(arrayBuf);
-      const view = new DataView(arrayBuf);
-      let offset = 0;
-      while (offset + 16 <= bytes.length) {
-        const packetLen = view.getUint32(offset);
-        const headerLen = view.getUint16(offset + 4);
-        const protoVer = view.getUint16(offset + 6);
-        const op = view.getUint32(offset + 8);
-        if (packetLen <= 0 || offset + packetLen > bytes.length) break;
-        const bodySlice = bytes.subarray(offset + headerLen, offset + packetLen);
-        if (op === 5) {
-          if (protoVer === 2) {
-            try {
-              const inflated = await decompressZlib(bodySlice);
-              if (inflated) await parseWsBuffer(inflated.buffer, roomId);
-            } catch (_) {
-            }
-          } else if (protoVer === 0) {
-            try {
-              const text = sharedTextDecoder.decode(bodySlice);
-              const json = JSON.parse(text);
-              handleDanmuCmd(json, roomId);
-            } catch (_) {
-            }
-          }
-        }
-        offset += packetLen;
-      }
-    }
-    const seenDanmakuIds = /* @__PURE__ */ new Set();
-    const seenDanmakuQueue = [];
-    function isDuplicateDanmaku(key) {
-      if (!key) return false;
-      if (seenDanmakuIds.has(key)) return true;
-      seenDanmakuIds.add(key);
-      seenDanmakuQueue.push(key);
-      if (seenDanmakuQueue.length > 600) {
-        const oldest = seenDanmakuQueue.shift();
-        seenDanmakuIds.delete(oldest);
-      }
-      return false;
-    }
-    function handleDanmuCmd(packet, roomId) {
-      const cmd = String(packet.cmd || "");
-      const roomLabel = getRoomDisplayName(roomId);
-      const rid = Number(roomId);
-      if (cmd.startsWith("DANMU_MSG") && Array.isArray(packet.info)) {
-        const info = packet.info;
-        let msgId = "";
-        try {
-          const extraRaw = info[0]?.[15]?.extra;
-          if (extraRaw) {
-            const extraObj = typeof extraRaw === "string" ? JSON.parse(extraRaw) : extraRaw;
-            msgId = String(extraObj?.id_str || "");
-          }
-        } catch (_) {
-        }
-        if (!msgId) msgId = String(info[9]?.ct || "");
-        if (msgId && isDuplicateDanmaku(`dm_${rid}_${msgId}`)) return;
-        const text = String(info[1] || "");
-        const uid = Number(info[2]?.[0] || 0);
-        const uname = String(info[2]?.[1] || "观众");
-        const medal = Array.isArray(info[3]) && info[3].length >= 2 ? { level: info[3][0], name: info[3][1] } : null;
-        const stickerUrl = info[0]?.[13]?.url || "";
-        const item = {
-          id: msgId || `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-          type: "normal",
-          roomId: rid,
-          roomLabel,
-          uid,
-          uname,
-          text,
-          medal,
-          stickerUrl,
-          ts: Date.now()
-        };
-        danmakuHistory.push(item);
-        if (danmakuHistory.length > 260) danmakuHistory.shift();
-        enqueueDanmuRender(item);
-      } else if (cmd === "SUPER_CHAT_MESSAGE" && packet.data) {
-        const d = packet.data;
-        const scId = d.id ? `sc_${rid}_${d.id}` : "";
-        if (scId && isDuplicateDanmaku(scId)) return;
-        const item = {
-          id: scId || `sc_${Date.now()}`,
-          type: "sc",
-          roomId: rid,
-          roomLabel,
-          uname: d.user_info?.uname || "观众",
-          text: d.message || "",
-          price: Number(d.price || 0),
-          bgColor: d.background_bottom_color || "#2a60b2",
-          ts: Date.now()
-        };
-        scHistory.push(item);
-        danmakuHistory.push(item);
-        if (scHistory.length > 80) scHistory.shift();
-        if (danmakuHistory.length > 260) danmakuHistory.shift();
-        enqueueDanmuRender(item);
-      }
-    }
-    const activeRoomWsMap = /* @__PURE__ */ new Map();
-    async function connectRoomDanmakuWs(roomId, delayMs = 0) {
-      const rid = Number(roomId);
-      const inst = activeInstances.get(rid);
-      if (!inst || inst.wsDestroyed || inst.ws || inst.wsConnecting) return;
-      inst.timers.cancel("wsRetry");
-      const seq = inst.wsSeq = (inst.wsSeq || 0) + 1;
-      inst.wsConnecting = true;
-      const isStale = () => inst.wsDestroyed || activeInstances.get(rid) !== inst || inst.wsSeq !== seq || !state.watchingIds.some((x) => Number(x) === rid);
-      try {
-        if (delayMs > 0) {
-          if (!await inst.timers.wait("wsDelay", delayMs)) return;
-          if (isStale()) return;
-        }
-        const realId = await resolveRealRoomId(rid);
-        if (isStale()) return;
-        const nav = await getNavAndWbi().catch(() => ({ isLogin: false }));
-        if (isStale()) return;
-        const qs = await encWbi({ id: realId, type: 0 });
-        if (isStale()) return;
-        const json = await safeFetchJson(
-          `https://api.live.bilibili.com/xlive/web-room/v1/index/getDanmuInfo?${qs}`
-        );
-        if (isStale()) return;
-        const prevGlobalWs = activeRoomWsMap.get(realId);
-        if (prevGlobalWs) {
-          try {
-            prevGlobalWs.onopen = null;
-            prevGlobalWs.onmessage = null;
-            prevGlobalWs.onclose = null;
-            prevGlobalWs.onerror = null;
-            prevGlobalWs.close();
-          } catch (_) {
-          }
-          activeRoomWsMap.delete(realId);
-        }
-        const token = json.data?.token || "";
-        const hostInfo = json.data?.host_list?.[0] || {
-          host: "broadcastlv.chat.bilibili.com",
-          wss_port: 443
-        };
-        const ws = new WebSocket(
-          `wss://${hostInfo.host}:${hostInfo.wss_port}/sub`
-        );
-        ws.binaryType = "arraybuffer";
-        inst.ws = ws;
-        inst.wsRealId = realId;
-        inst.wsConnecting = false;
-        activeRoomWsMap.set(realId, ws);
-        ws.onopen = () => {
-          if (isStale() || inst.ws !== ws || activeRoomWsMap.get(realId) !== ws) {
-            ws.close();
-            return;
-          }
-          const uidMatch = document.cookie.match(/(?:^|;\s*)DedeUserID=(\d+)/);
-          const uid = nav.isLogin && uidMatch ? Number(uidMatch[1]) : 0;
-          ws.send(
-            buildWsPacket(7, {
-              uid,
-              roomid: realId,
-              protover: 2,
-              platform: "web",
-              type: 2,
-              key: token
-            })
-          );
-          inst.timers.every("heartbeat", 3e4, () => {
-            if (inst.ws === ws && ws.readyState === WebSocket.OPEN) {
-              ws.send(buildWsPacket(2));
-            }
-          });
-        };
-        ws.onmessage = (ev) => {
-          if (isStale() || inst.ws !== ws || activeRoomWsMap.get(realId) !== ws)
-            return;
-          if (ev.data instanceof ArrayBuffer) {
-            parseWsBuffer(ev.data, rid);
-          }
-        };
-        ws.onclose = () => {
-          if (activeRoomWsMap.get(realId) === ws) {
-            activeRoomWsMap.delete(realId);
-          }
-          if (inst.ws === ws) {
-            inst.timers.cancel("heartbeat");
-            inst.ws = null;
-            if (!isStale()) {
-              connectRoomDanmakuWs(rid, 3e3);
-            }
-          }
-        };
-      } catch (_) {
-        if (activeInstances.get(rid) === inst && inst.wsSeq === seq) {
-          inst.wsConnecting = false;
-          if (!isStale()) {
-            inst.timers.after("wsRetry", 5e3, () => connectRoomDanmakuWs(rid, 0));
-          }
-        }
-      }
-    }
     //! 多画面网格与音频池同步
     function mainSelected(id) {
       return director.mode ? director.mains.includes(id) : getEffectiveMainSlotId() === id;
@@ -4915,52 +5512,6 @@
       }
       zoomSlot = null;
       refreshDirector();
-    }
-    function clearInterruption(id) {
-      const entry = interruptions.get(id);
-      if (!entry) return;
-      entry.timers.clearAll();
-      interruptions.delete(id);
-      syncComposer();
-    }
-    function replacementSlot(excluded = /* @__PURE__ */ new Set()) {
-      return director.order.find((id) => !mainSelected(id) && !director.locked.includes(id) && !excluded.has(id) && !interruptions.has(id) && !isRoomAudioOnly(id) && (id === VOD_SLOT_ID ? hasActiveVod() && (state.vodUseEmbed || vodPlayerRuntime?.video?.readyState >= 2) : activeInstances.get(id)?.video.readyState >= 2));
-    }
-    function scheduleReplacement(id, entry) {
-      entry.timers.cancel("replacement");
-      if (!director.mode || director.failover === "hold" || !mainSelected(id) || director.locked.includes(id)) return;
-      const delay = director.failover === "now" ? 0 : director.seconds * 1e3;
-      const remaining = Math.max(0, entry.start + delay - Date.now());
-      entry.timers.after("replacement", remaining, () => {
-        if (interruptions.get(id) !== entry || !director.mode || !mainSelected(id) || director.locked.includes(id)) return;
-        const next = replacementSlot();
-        if (next) swapSlots(id, next);
-      });
-    }
-    function markInterrupted(id, offline = false, checking = false) {
-      let entry = interruptions.get(id);
-      if (!entry) {
-        entry = { timers: createTimers(), start: Date.now(), wasMain: !!director.mode && mainSelected(id) };
-        interruptions.set(id, entry);
-        syncComposer();
-      }
-      if (!checking) scheduleReplacement(id, entry);
-      if (!offline || entry.offline || !director.mode || !(entry.wasMain || mainSelected(id))) return;
-      entry.offline = true;
-      const retry = async () => {
-        try {
-          const info = await fetchRoomInfo(id);
-          if (interruptions.get(id) !== entry) return;
-          if (Number(info?.live_status) === 1) {
-            entry.offline = false;
-            loadStreamIntoInstance(id, true, 0);
-            return;
-          }
-        } catch (_) {
-        }
-        if (interruptions.get(id) === entry) entry.timers.after("retry", 3e4, retry);
-      };
-      entry.timers.after("retry", 3e4, retry);
     }
     function mainLayout() {
       return director.layoutByCount[director.mains.length] || { mode: "auto", lastRow: "stretch" };
@@ -5500,45 +6051,6 @@
       setupDirector(gridEl, slottedItems);
       if (director.mode) saveState();
     }
-    function addWatchingRoom(roomId) {
-      const rid = Number(roomId);
-      if (!rid) return;
-      if (!state.watchingIds.includes(rid)) {
-        if (state.watchingIds.length >= MAX_WATCHING) {
-          showToast(`最多同时开启 ${MAX_WATCHING} 路直播流`, true);
-          return;
-        }
-        state.watchingIds.push(rid);
-      }
-      if (!state.focusedRoomId) state.focusedRoomId = rid;
-      if (state.dmSendRoomId == null) state.dmSendRoomId = rid;
-      if (Array.isArray(state.dmAggregateIds) && !state.dmAggregateIds.includes(rid)) {
-        state.dmAggregateIds.push(rid);
-      }
-      getRoomDisplayName(rid);
-      saveState();
-      syncGridSlots();
-      renderSidebarContent();
-    }
-    function removeWatchingRoom(roomId) {
-      const rid = Number(roomId);
-      state.watchingIds = state.watchingIds.filter((id) => Number(id) !== rid);
-      if (Array.isArray(state.dmAggregateIds)) {
-        state.dmAggregateIds = state.dmAggregateIds.filter((id) => Number(id) !== rid);
-      }
-      if (audioFocus === rid) audioFocus = null;
-      if (Number(state.mainRoomId) === rid) {
-        state.mainRoomId = null;
-        state.layoutPreset = "auto";
-        state.layoutSubTab = "equal";
-      }
-      if (Number(state.focusedRoomId) === rid) {
-        state.focusedRoomId = state.watchingIds[0] || null;
-      }
-      saveState();
-      syncGridSlots();
-      renderSidebarContent();
-    }
     //! 弹幕列表与表情/粉丝牌弹窗
     function renderDanmuItemHtml(item) {
       if (item.type === "sc") {
@@ -5562,18 +6074,6 @@
       </div>
     `;
     }
-    function getDmAggregateRoomSet() {
-      const watching = (state.watchingIds || []).map(Number).filter(Boolean);
-      if (!Array.isArray(state.dmAggregateIds)) {
-        return new Set(watching);
-      }
-      return new Set(
-        state.dmAggregateIds.map(Number).filter((id) => watching.includes(id))
-      );
-    }
-    function canSendTo(id) {
-      return !!id && state.watchingIds.includes(id) && !interruptions.has(id);
-    }
     function syncComposer() {
       const sel = document.getElementById("bw-dm-send-room-select");
       if (!sel) return;
@@ -5591,65 +6091,9 @@
       sel.title = valid ? "发送至 " + label : "原目标不可用，保留草稿。清空后可重新选房";
       document.getElementById("bw-dm-send").disabled = draft.busy || !valid;
     }
-    function getDmSendRoomId() {
-      if (draft.text) return draft.room;
-      const watching = (state.watchingIds || []).map(Number).filter(Boolean);
-      if (watching.length === 0) return 0;
-      const sendId = Number(state.dmSendRoomId);
-      if (!state.dmFollow && sendId) return sendId;
-      const focused = Number(state.focusedRoomId);
-      if (focused && watching.includes(focused)) return focused;
-      const main = Number(state.mainRoomId);
-      if (main && watching.includes(main)) return main;
-      return watching[0];
-    }
-    const recentSelfDanmaku = [];
     function getCurrentUserUid() {
       const m = document.cookie.match(/(?:^|;\s*)DedeUserID=(\d+)/);
       return m ? Number(m[1]) : 0;
-    }
-    function recordSelfDanmaku(roomId, text) {
-      const now = Date.now();
-      while (recentSelfDanmaku.length > 0 && now - recentSelfDanmaku[0].ts > 8e3) {
-        recentSelfDanmaku.shift();
-      }
-      recentSelfDanmaku.push({
-        roomId: Number(roomId),
-        text: String(text || "").trim(),
-        ts: now,
-        consumed: false
-      });
-    }
-    function isSelfDanmakuItem(item) {
-      if (!item) return false;
-      if (typeof item._isSelf === "boolean") return item._isSelf;
-      if (item.isSelf) {
-        item._isSelf = true;
-        return true;
-      }
-      const myUid = getCurrentUserUid();
-      const itemUid = Number(item.uid || 0);
-      if (myUid && itemUid > 0) {
-        item._isSelf = itemUid === myUid;
-        return item._isSelf;
-      }
-      const now = Date.now();
-      const rid = Number(item.roomId);
-      const txt = String(item.text || item.msg || "").trim();
-      if (!txt) {
-        item._isSelf = false;
-        return false;
-      }
-      const matchedEntry = recentSelfDanmaku.find(
-        (x) => !x.consumed && x.roomId === rid && x.text === txt && now - x.ts <= 8e3
-      );
-      if (matchedEntry) {
-        matchedEntry.consumed = true;
-        item._isSelf = true;
-        return true;
-      }
-      item._isSelf = false;
-      return false;
     }
     function enqueueDanmuRender(item) {
       if (state.activeTab !== "danmaku") return;
@@ -5663,19 +6107,11 @@
           pendingDmBatch = [];
           return;
         }
-        const fallbackMain = Number(state.mainRoomId) || state.watchingIds[0] || 0;
-        const targetRid = Number(state.focusedRoomId || fallbackMain);
-        const aggSet = state.dmScope === "all" ? getDmAggregateRoomSet() : null;
+        const visible = visibleMessages();
         const isNearBottom = listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight < 64;
         const fragHtml = [];
         for (const dm of pendingDmBatch) {
-          if (state.dmType === "sc" && dm.type !== "sc") continue;
-          if (state.dmScope === "current") {
-            if (targetRid && Number(dm.roomId) !== targetRid) continue;
-          } else if (aggSet && !aggSet.has(Number(dm.roomId))) {
-            continue;
-          }
-          fragHtml.push(renderDanmuItemHtml(dm));
+          if (visible(dm)) fragHtml.push(renderDanmuItemHtml(dm));
         }
         pendingDmBatch = [];
         if (fragHtml.length > 0) {
@@ -5965,6 +6401,7 @@
       const container = document.getElementById("bw-sb-content");
       if (!container) return;
       if (followingView && (state.activeTab !== "rooms" || state.roomSubTab !== "following")) {
+        followingView.dispose();
         followingView.observer.disconnect();
         followingView = null;
       }
@@ -6000,12 +6437,6 @@
       }
     };
     let addSearchSeq = 0;
-    function normalizeSearchMediaUrl(url) {
-      const raw = String(url || "").trim();
-      if (!raw) return "";
-      if (raw.startsWith("//")) return `https:${raw}`;
-      return raw.replace(/^http:/i, "https:");
-    }
     function formatOnlineCount(num) {
       const n = Number(num || 0);
       if (!Number.isFinite(n) || n <= 0) return "";
@@ -6033,139 +6464,13 @@
       }
       return { kind: "keyword", keyword: raw };
     }
-    async function searchLiveRooms(keyword) {
-      const q = String(keyword || "").trim();
-      if (!q) return [];
-      const fetchType = async (searchType) => {
-        const qs = await encWbi({
-          search_type: searchType,
-          keyword: q,
-          page: 1,
-          page_size: 16
-        });
-        const json = await safeFetchJson(
-          `https://api.bilibili.com/x/web-interface/wbi/search/type?${qs}`
-        );
-        if (json.code !== 0) {
-          throw new Error(json.message || `直播搜索(${searchType})失败`);
-        }
-        return Array.isArray(json.data?.result) ? json.data.result : [];
-      };
-      const [userRes, roomRes] = await Promise.allSettled([
-        fetchType("live_user"),
-        fetchType("live_room")
-      ]);
-      if (userRes.status === "rejected" && roomRes.status === "rejected") {
-        throw userRes.reason || roomRes.reason || new Error("直播间搜索失败");
-      }
-      const merged = /* @__PURE__ */ new Map();
-      const upsertRoom = (item, source) => {
-        const rid = Number(item?.roomid || item?.room_id || 0);
-        if (!rid) return;
-        const isLive = Number(item?.live_status) === 1 || item?.is_live === true || Number(item?.is_live) === 1;
-        const uname = stripHtmlTags(item?.uname || "");
-        const title = stripHtmlTags(item?.title || "");
-        const face = normalizeSearchMediaUrl(item?.uface || item?.face || "");
-        const cover = normalizeSearchMediaUrl(
-          item?.cover || item?.user_cover || ""
-        );
-        const area = stripHtmlTags(item?.cate_name || item?.area_name || "");
-        const online = Number(item?.online || 0);
-        const uid = Number(item?.uid || 0);
-        if (!merged.has(rid)) {
-          merged.set(rid, {
-            room_id: rid,
-            short_id: 0,
-            uid,
-            uname: uname || `主播_${rid}`,
-            face,
-            title,
-            area_name: area,
-            cover,
-            live_status: isLive ? 1 : 0,
-            online,
-            _order: merged.size
-          });
-        } else {
-          const cur = merged.get(rid);
-          if (!cur.uid && uid) cur.uid = uid;
-          if ((!cur.uname || /^主播_\d+$/.test(cur.uname)) && uname) {
-            cur.uname = uname;
-          }
-          if (source === "live_user" && face) cur.face = face;
-          else if (!cur.face && face) cur.face = face;
-          if (!cur.title && title) cur.title = title;
-          if (!cur.cover && cover) cur.cover = cover;
-          if (!cur.area_name && area) cur.area_name = area;
-          if (online > cur.online) cur.online = online;
-          if (isLive) cur.live_status = 1;
-        }
-      };
-      if (userRes.status === "fulfilled") {
-        userRes.value.forEach((item) => upsertRoom(item, "live_user"));
-      }
-      if (roomRes.status === "fulfilled") {
-        roomRes.value.forEach((item) => upsertRoom(item, "live_room"));
-      }
-      const list = [...merged.values()].slice(0, 24);
-      if (list.length > 0) {
-        const statusMap = await fetchBatchRoomsStatus(list.map((x) => x.room_id));
-        for (const item of list) {
-          const fresh = statusMap.get(item.room_id);
-          if (!fresh) continue;
-          if (fresh.room_id > 0 && fresh.room_id !== item.room_id) {
-            item.short_id = item.room_id;
-            item.room_id = fresh.room_id;
-          }
-          if (fresh.uname) item.uname = fresh.uname;
-          if (fresh.title) item.title = fresh.title;
-          if (fresh.area_name) item.area_name = fresh.area_name;
-          if (fresh.cover) item.cover = normalizeSearchMediaUrl(fresh.cover);
-          item.live_status = Number(fresh.live_status) === 1 ? 1 : 0;
-        }
-      }
-      const finalMap = /* @__PURE__ */ new Map();
-      for (const item of list) {
-        if (!finalMap.has(item.room_id)) {
-          finalMap.set(item.room_id, item);
-        } else {
-          const cur = finalMap.get(item.room_id);
-          if (!cur.face && item.face) cur.face = item.face;
-          if (!cur.title && item.title) cur.title = item.title;
-          if (!cur.area_name && item.area_name) cur.area_name = item.area_name;
-          if (item.online > cur.online) cur.online = item.online;
-          if (item.live_status === 1) cur.live_status = 1;
-        }
-      }
-      return [...finalMap.values()].sort((a, b) => {
-        if (a.live_status !== b.live_status) return b.live_status - a.live_status;
-        if (a.online !== b.online) return b.online - a.online;
-        return a._order - b._order;
-      });
-    }
-    function buildSavedRoomPayload(item, notifyFlag) {
-      return {
-        room_id: Number(item.room_id),
-        short_id: Number(item.short_id || 0),
-        uid: Number(item.uid || 0),
-        uname: item.uname || `主播_${item.room_id}`,
-        face: normalizeSearchMediaUrl(item.face || ""),
-        title: item.title || `直播间 ${item.room_id}`,
-        area_name: item.area_name || "",
-        live_status: Number(item.live_status) === 1 ? 1 : 0,
-        online: Number(item.online || 0),
-        cover: normalizeSearchMediaUrl(item.cover || ""),
-        notify: Boolean(notifyFlag),
-        autoWatch: false
-      };
-    }
     function renderFollowingTab(container, subTabsHtml) {
       if (followingView) {
         followingView.refresh(subTabsHtml);
         return;
       }
-      const rooms = /* @__PURE__ */ new Map();
-      const view = followingView = { page: 0, loading: false, hasMore: true, error: "" };
+      const view = followingView = createFollowingPager(fetchFollowingPage);
+      const { rooms } = view;
       container.innerHTML = `${subTabsHtml}
       <div class="bw-room-grid"></div>
       <div class="bw-follow-footer">
@@ -6222,22 +6527,14 @@
               exist.notify ? `已开启 ${exist.uname} 开播提醒` : `已关闭 ${exist.uname} 开播提醒`
             );
           } else {
-            state.savedRooms.unshift(
-              Object.assign({ notify: true, autoWatch: false }, item)
-            );
-            state.savedRooms = normalizeSavedRooms(state.savedRooms);
-            lastLiveStatusMap.set(rid, 1);
+            favorites.addFavorite({ notify: true, autoWatch: false, ...item });
             showToast(`已开启 ${item.uname} 开播提醒`);
           }
           saveState();
           renderSidebarContent();
         } else {
           if (!state.savedRooms.some((s) => Number(s.room_id) === rid)) {
-            state.savedRooms.push(
-              Object.assign({ notify: true, autoWatch: false }, item)
-            );
-            state.savedRooms = normalizeSavedRooms(state.savedRooms);
-            lastLiveStatusMap.set(rid, 1);
+            favorites.addFavorite({ notify: true, autoWatch: false, ...item }, true);
           }
           if (state.watchingIds.includes(rid)) removeWatchingRoom(rid);
           else addWatchingRoom(rid);
@@ -6252,31 +6549,13 @@
       async function loadMore() {
         if (view !== followingView || view.loading || !view.hasMore) return;
         view.observer.disconnect();
-        view.loading = true;
-        view.error = "";
-        let added = 0;
+        const pending = view.loadMore();
         updateFooter();
-        try {
-          const result = await fetchFollowingPage(view.page + 1);
-          if (view !== followingView) return;
-          const batch = /* @__PURE__ */ new Map();
-          for (const room of result.list) {
-            if (!rooms.has(room.room_id)) batch.set(room.room_id, room);
-          }
-          grid.insertAdjacentHTML("beforeend", Array.from(batch.values(), renderCard).join(""));
-          for (const [rid, room] of batch) rooms.set(rid, room);
-          added = batch.size;
-          view.page++;
-          view.hasMore = result.hasMore && !(result.liveCount >= 0 && rooms.size >= result.liveCount);
-        } catch (err) {
-          view.error = err.message || "获取关注列表失败";
-        } finally {
-          view.loading = false;
-          if (view === followingView) {
-            updateFooter();
-            if (added && view.hasMore) view.observer.observe(footer);
-          }
-        }
+        const batch = await pending;
+        if (view !== followingView) return;
+        grid.insertAdjacentHTML("beforeend", batch.map(renderCard).join(""));
+        updateFooter();
+        if (batch.length && view.hasMore) view.observer.observe(footer);
       }
       button.addEventListener("click", loadMore);
       view.observer = new IntersectionObserver((entries) => {
@@ -6496,29 +6775,7 @@
             btn.textContent = "处理中…";
             try {
               const info = await fetchRoomInfo(rid);
-              info.notify = nextAlsoNotify;
-              const targetRid = Number(info.room_id || info.roomid || info.id || 0);
-              const idx = state.savedRooms.findIndex(
-                (r) => targetRid > 0 && Number(r.room_id ?? r.roomid ?? r.id ?? 0) === targetRid
-              );
-              if (idx >= 0) {
-                state.savedRooms[idx] = Object.assign(
-                  {},
-                  state.savedRooms[idx],
-                  info,
-                  {
-                    room_id: targetRid,
-                    notify: nextAlsoNotify,
-                    autoWatch: state.savedRooms[idx].autoWatch ?? false
-                  }
-                );
-              } else if (targetRid > 0) {
-                state.savedRooms.unshift(
-                  Object.assign({}, info, { room_id: targetRid })
-                );
-              }
-              state.savedRooms = normalizeSavedRooms(state.savedRooms);
-              lastLiveStatusMap.set(info.room_id, info.live_status);
+              favorites.saveRoomInfo(info, nextAlsoNotify);
               state.roomSubTab = "saved";
               saveState();
               if (nextAlsoWatch) addWatchingRoom(info.room_id);
@@ -6605,15 +6862,12 @@
               (r) => Number(r.room_id ?? r.roomid ?? r.id ?? 0) === rid
             );
             if (idx >= 0) {
-              state.savedRooms.splice(idx, 1);
-              lastLiveStatusMap.delete(rid);
+              favorites.removeFavorite(rid);
               const inst = activeInstances.get(rid);
               if (inst?.btnNotify) inst.btnNotify.classList.toggle("active", false);
               showToast(`已从本地收藏移除：${item.uname}`);
             } else {
-              state.savedRooms.unshift(buildSavedRoomPayload(item, false));
-              state.savedRooms = normalizeSavedRooms(state.savedRooms);
-              lastLiveStatusMap.set(rid, Number(item.live_status) === 1 ? 1 : 0);
+              favorites.addFavorite(buildSavedRoomPayload(item, false));
               showToast(`已加入本地收藏：${item.uname}`);
             }
             saveState();
@@ -6635,9 +6889,7 @@
               );
             } else {
               exist = buildSavedRoomPayload(item, true);
-              state.savedRooms.unshift(exist);
-              state.savedRooms = normalizeSavedRooms(state.savedRooms);
-              lastLiveStatusMap.set(rid, Number(item.live_status) === 1 ? 1 : 0);
+              favorites.addFavorite(exist);
               showToast(`已加入本地收藏并开启 ${item.uname} 开播提醒`);
             }
             const inst = activeInstances.get(rid);
@@ -7170,9 +7422,7 @@
               showToast("无法识别该直播间编号", true);
               return;
             }
-            item.autoWatch = !item.autoWatch;
-            if (item.autoWatch) item.notify = true;
-            state.savedRooms = normalizeSavedRooms(state.savedRooms);
+            favorites.toggleAutoWatch(item);
             saveState();
             btn.classList.toggle("active", item.autoWatch);
             showToast(
@@ -7191,13 +7441,8 @@
         container.querySelectorAll("[data-del-room]").forEach((b) => {
           b.addEventListener("click", () => {
             const rid = Number(b.dataset.delRoom);
-            state.savedRooms = state.savedRooms.filter((r, idx) => {
-              const rawId = Number(r.room_id ?? r.roomid ?? r.id ?? 0);
-              const itemKey = rawId || -(idx + 1);
-              return itemKey !== rid && rawId !== rid;
-            });
+            favorites.removeFavorite(rid);
             if (rid > 0) {
-              lastLiveStatusMap.delete(rid);
               removeWatchingRoom(rid);
             } else {
               saveState();
@@ -7212,6 +7457,7 @@
       container.querySelectorAll("[data-room-sub]").forEach((btn) => {
         btn.addEventListener("click", () => {
           if (followingView && btn.dataset.roomSub === "following") {
+            followingView.dispose();
             followingView.observer.disconnect();
             followingView = null;
           }
@@ -7259,15 +7505,7 @@
             </div>
           </div>
         ` : `<select id="bw-dm-room-select" class="bw-select sm">${roomOpts}</select>`;
-      const filteredDms = danmakuHistory.filter((dm) => {
-        if (state.dmType === "sc" && dm.type !== "sc") return false;
-        if (state.dmScope === "current") {
-          if (targetRid && Number(dm.roomId) !== targetRid) return false;
-        } else if (!aggSet.has(Number(dm.roomId))) {
-          return false;
-        }
-        return true;
-      }).slice(-120);
+      const filteredDms = danmakuHistory.filter(visibleMessages(aggSet)).slice(-120);
       const listHtml = filteredDms.map(renderDanmuItemHtml).join("");
       container.innerHTML = `
       <div class="bw-dm-stream-pane">
@@ -7318,10 +7556,7 @@
           const nextSet = getDmAggregateRoomSet();
           aggBtn.textContent = state.watchingIds.length === 0 ? "暂无直播间 ▾" : `聚合 (${nextSet.size}/${state.watchingIds.length}) ▾`;
           if (listEl) {
-            const nextHtml = danmakuHistory.filter((dm) => {
-              if (state.dmType === "sc" && dm.type !== "sc") return false;
-              return nextSet.has(Number(dm.roomId));
-            }).slice(-120).map(renderDanmuItemHtml).join("");
+            const nextHtml = danmakuHistory.filter(visibleMessages(nextSet)).slice(-120).map(renderDanmuItemHtml).join("");
             listEl.innerHTML = nextHtml;
             listEl.scrollTop = listEl.scrollHeight;
           }
@@ -7391,8 +7626,7 @@
       const sendBtn = container.querySelector("#bw-dm-send");
       inputEl.value = draft.text;
       inputEl.addEventListener("input", () => {
-        if (!draft.text) draft.room = getDmSendRoomId();
-        draft.text = inputEl.value;
+        updateDraft(inputEl.value);
         syncComposer();
       });
       syncComposer();

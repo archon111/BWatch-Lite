@@ -1,6 +1,87 @@
 // 任务导航与聊天快照共用这份索引。只登记明确允许分享的源码、测试和片段。
 // block 定位固定缩进的代码块，缩进变化时校验会提醒更新位置。
 export const modules = {
+  api: {
+    title: "接口响应与直播状态",
+    guide: "只看 JSON 错误分类和状态解析。未包含个人信息、房间详情构造、登录和发送请求。",
+    tests: "node --test tests/api.test.js",
+    parts: [
+      { file: "src/api/http.js", block: "export async function safeFetchJson(" },
+      { file: "src/api/rooms.js", block: "export function liveStatus(" },
+      { file: "src/api/rooms.js", block: "export function isOffline(" },
+      { file: "src/api/rooms.js", block: "function followingPageInfo(" },
+      { file: "tests/api.test.js", block: "async function checkResponses(" },
+    ],
+  },
+  following: {
+    title: "关注瀑布流与手动重试",
+    guide: "fetchFollowingPage 每次请求 10 条。此处只列分页判定、列表状态与加载回调，不含卡片和房间资料。观察器在 renderFollowingTab 中创建。",
+    tests: "node --test tests/following.test.js",
+    parts: [
+      { file: "src/api/rooms.js", block: "function followingPageInfo(" },
+      { file: "src/rooms/following.js", symbols: ["export function createFollowingPager("] },
+      { file: "src/main.js", block: "    async function loadMore(" },
+      { file: "tests/following.test.js", symbols: ["assert.equal(pager.page, 2)"] },
+    ],
+  },
+  rooms: {
+    title: "上下屏、断流与确认下播补位",
+    guide: "加载器在核实期间调用 markInterrupted，确认下播交给 handleWatchedRoomOffline。isPlayable 由入口提供，排除纯音频和未就绪画面。未含实际拉流。",
+    tests: "node --test tests/rooms.test.js",
+    parts: [
+      { file: "src/rooms/watching.js", symbols: ["export function createWatching("] },
+      { file: "src/rooms/interruptions.js", symbols: ["function handleWatchedRoomOffline("] },
+      { file: "src/api/rooms.js", block: "export function liveStatus(" },
+      { file: "src/api/rooms.js", block: "export function isOffline(" },
+      { file: "tests/rooms.test.js", block: "function setupBreak(" },
+      { file: "tests/rooms.test.js", block: "function checkReplacement(" },
+    ],
+  },
+  monitor: {
+    title: "直播状态轮询、过期检查与自动观看",
+    guide: "createLiveMonitor 持有基线标记、请求队列和本次开播的自动观看记录。省略收藏详情更新和网络层。",
+    tests: "node --test tests/rooms.test.js",
+    parts: [
+      { file: "src/rooms/monitor.js", block: "  function checkLiveStatusChanges(" },
+      { file: "src/rooms/monitor.js", block: "  async function runLiveStatusCheck(" },
+      { file: "tests/rooms.test.js", block: "function monitoring(" },
+      { file: "tests/rooms.test.js", block: "async function checkStalePoll(" },
+    ],
+  },
+  danmaku: {
+    title: "弹幕去重与聚合显示",
+    guide: "handleDanmuCmd 分别用 dm、sc 前缀加房间和消息标识去重，空标识不拦截。省略个人资料、内容映射与 DOM。",
+    tests: "node --test tests/danmaku.test.js",
+    parts: [
+      { file: "src/danmaku/messages.js", block: "function readMessageId(" },
+      { file: "src/danmaku/messages.js", block: "  function isDuplicateDanmaku(" },
+      { file: "src/danmaku/messages.js", block: "  function append(" },
+      { file: "src/danmaku/filter.js", symbols: ["export function createDanmakuFilter("] },
+      { file: "tests/danmaku.test.js", block: "function regular(" },
+      { file: "tests/danmaku.test.js", block: "function checkDuplicates(" },
+    ],
+  },
+  composer: {
+    title: "发送目标与草稿保护",
+    guide: "只模拟发送。文字和表情共用目标校验，postDanmaku 由接口层提供。不要提供真实账号、请求正文或草稿。",
+    tests: "node --test tests/composer.test.js",
+    parts: [
+      { file: "src/danmaku/composer.js", symbols: ["async function sendLiveDanmaku("] },
+      { file: "src/main.js", block: "  function syncComposer(" },
+      { file: "tests/composer.test.js", symbols: ["function setupComposer("] },
+    ],
+  },
+  socket: {
+    title: "弹幕协议、连接与释放",
+    guide: "只含编解码、连接释放与离线测试。连接握手和网络响应未导出。不要提供真实数据包。",
+    tests: "node --test tests/socket.test.js",
+    parts: [
+      { file: "src/danmaku/protocol.js", symbols: ["export async function parseWsBuffer("] },
+      { file: "src/danmaku/socket.js", block: "  function disconnectRoomDanmaku(" },
+      { file: "src/danmaku/socket.js", block: "  function closeSocket(" },
+      { file: "tests/socket.test.js", symbols: ["function setupSockets("] },
+    ],
+  },
   config: {
     title: "默认配置和旧版导播迁移",
     guide: "入口传入保存值和预设。收藏合并由 normalizeSavedRooms 负责，此快照不含收藏处理和房间资料。",
