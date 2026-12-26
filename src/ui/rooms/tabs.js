@@ -1,6 +1,6 @@
 import { normalizeSavedRooms } from "../../config.js";
 
-//! src/ui/rooms/tabs.js · 直播间子页只在这里分派。关注页自行保留卡片和重新绑定顶部按钮。
+//! src/ui/rooms/tabs.js · 直播间子页统一分派。每次子页重绘后只绑定一次顶部按钮。
 export function createRoomTabs({
   state, liveAlertLogs, saveState, renderSidebarContent, hasActiveVod, following,
   renderAdd, renderSaved, renderQuick, renderQuickVideo, renderAlerts,
@@ -31,7 +31,7 @@ export function createRoomTabs({
     `;
 
     if (state.roomSubTab === "following") {
-      following.renderFollowingTab(container, subTabsHtml, bindRoomSubEvents);
+      following.renderFollowingTab(container, subTabsHtml);
     } else if (state.roomSubTab === "add") renderAdd(container, subTabsHtml, renderRoomsTab);
     else if (state.roomSubTab === "alerts") renderAlerts(container, subTabsHtml);
     else if (state.roomSubTab === "quick") {

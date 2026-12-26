@@ -15,7 +15,7 @@ export function createFollowingPanel({
     followingView = null;
   }
 
-  function renderFollowingTab(container, subTabsHtml, bindRoomSubEvents) {
+  function renderFollowingTab(container, subTabsHtml) {
     if (followingView) {
       followingView.refresh(subTabsHtml);
       return;
@@ -28,7 +28,6 @@ export function createFollowingPanel({
         <span></span>
         <button type="button" class="bw-mini-btn active">加载更多</button>
       </div>`;
-    bindRoomSubEvents(container);
     const grid = container.querySelector(".bw-room-grid");
     const footer = container.querySelector(".bw-follow-footer");
     const status = footer.querySelector("span");
@@ -59,7 +58,6 @@ export function createFollowingPanel({
     view.refresh = (tabs) => {
       const top = container.scrollTop;
       container.querySelector(".bw-subtabs").outerHTML = tabs;
-      bindRoomSubEvents(container);
       grid.innerHTML = Array.from(rooms.values(), renderCard).join("");
       container.scrollTop = top;
     };

@@ -209,6 +209,12 @@ def run(page):
     click('[data-toggle-follow="2"]')
     assert evaluate("app.state.watchingIds") == [2]
     assert evaluate("pages") == [1, 2, 2]
+    # Test both a redrawn header and a fresh view. Each click starts exactly one sequence.
+    for refresh_count in (1, 2):
+        click('[data-room-sub="following"]')
+        page.wait_for_function("document.querySelector('.bw-follow-footer span').textContent.includes('已到底')")
+        assert evaluate("pages") == [1, 2, 2] + [1, 2] * refresh_count, evaluate("pages")
+        assert page.locator("[data-toggle-follow]").count() == 2
 
     open_rooms(2, 2)
     click('[data-main-tab="danmaku"]')
