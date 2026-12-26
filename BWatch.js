@@ -8231,10 +8231,6 @@
             player.reset();
           } catch (_) {
           }
-          try {
-            URL.revokeObjectURL(mpdUrl);
-          } catch (_) {
-          }
         };
         startVodDashPlayback._cleanupDash = cleanupDash;
         player.on(dashLib.MediaPlayer.events.STREAM_INITIALIZED, () => {

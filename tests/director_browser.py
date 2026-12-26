@@ -124,12 +124,46 @@ def track_tasks(page):
     }""")
 
 
+def check_players(page):
+    open_fixture(page)
+    track_tasks(page)
+    page.evaluate(Path(__file__).with_name("player_browser.js").read_text(encoding="utf-8"))
+    page.evaluate(RELEASE)
+    page.wait_for_function("playback.video.length && playback.manifests.length")
+    assert page.evaluate("playback.video") == [True]
+    # Fake decoders have no blob source. Trigger the mix timer through the actual panel.
+    page.evaluate("document.querySelector('[data-bus=autoLevel]').dispatchEvent(new Event('change'))")
+    assert page.evaluate("tasksAt(100)") == 1
+    page.evaluate("document.querySelector('[data-mix-ao=\"1\"]').click()")
+    page.wait_for_function("playback.video.length === 2")
+    assert page.evaluate("playback.video") == [True, False]
+    assert page.locator("#bw-audio-pool [data-room-id]").count() == 1
+    page.evaluate("document.querySelector('[data-mix-ao=\"1\"]').click()")
+    page.wait_for_function("playback.video.length === 3")
+    assert page.evaluate("playback.video") == [True, False, True]
+    assert page.evaluate("playback.closed") == 2
+    page.keyboard.press("ArrowRight")
+    assert page.evaluate("playback.seek") == [5]
+    page.evaluate("document.querySelector('.bw-vod-qn').dispatchEvent(new Event('change'))")
+    page.wait_for_function("playback.manifests.length === 2")
+    assert page.evaluate("playback.resets === 1 && playback.revoked.length === 1 && playback.revoked[0] === playback.manifests[0]"), page.evaluate("playback.revoked.length")
+    page.evaluate("document.querySelector('.bw-btn-vod-mode').click()")
+    assert page.locator(".bw-vod-iframe").count() == 1
+    assert page.locator('[data-mix-vol="vod"]').count() == 0
+    assert page.evaluate("playback.resets === 2 && playback.revoked.length === 2 && playback.revoked[1] === playback.manifests[1]")
+    page.evaluate("document.querySelector('.bw-btn-vod-close').click()")
+    page.evaluate("document.querySelector('.bw-btn-close').click()")
+    assert page.evaluate("playback.closed === 3 && !tasksAt(100) && !tasksAt(2000)")
+    assert page.locator("#bw-grid .bw-tile").count() == 0
+
+
 def run(page):
     errors = []
     page.on("pageerror", lambda error: errors.append(str(error)))
     page.set_default_timeout(3000)
     page.route("**/*", offline)
     check_release(page)
+    check_players(page)
     evaluate = page.evaluate
     click = page.click
 
@@ -249,6 +283,14 @@ def run(page):
     assert evaluate("app.director.mains") == [1, 2]
     page.wait_for_function("app.activeInstances.get(1).loads === 2")
     assert evaluate("app.activeInstances.get(2).loads === 1")
+    assert evaluate("""async () => {
+      const inst = app.activeInstances.get(1);
+      inst.reconnectAttempts = 5;
+      await app.handleStreamDisconnectOrError(1, "test");
+      if (inst.timers.has("backoff") || inst.loads !== 2) return false;
+      inst.subEl.querySelector(".bw-btn-retry-live").click();
+      return inst.loads === 3 && inst.reconnectAttempts === 0;
+    }""")
     evaluate("app.clearInterruption(1)")
     assert page.is_enabled("#bw-dm-send")
     assert page.input_value("#bw-dm-input") == "offline draft"

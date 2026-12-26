@@ -1676,9 +1676,6 @@ import { styles } from "./styles/index.js";
         try {
           player.reset();
         } catch (_) { }
-        try {
-          URL.revokeObjectURL(mpdUrl);
-        } catch (_) { }
       };
       startVodDashPlayback._cleanupDash = cleanupDash;
 
