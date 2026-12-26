@@ -31,9 +31,9 @@
 
 ### Task 2: 接手与本地资料
 
-- [ ] 在 `tests/context.test.js` 覆盖白名单、隐私、体积、缺失、过期和失败清理。先确认导出入口尚不可用。
-- [ ] 建立 `scripts/context.js` 和布局索引。用 `npm run context -- layout` 验证只输出本地 Markdown，手动检查内容。
-- [ ] 更新 README、AGENTS.md、交接模板与教学手册。检查导航，进行无历史接手演练。运行全部回归与构建一致性检查，单独提交。
+- [x] 在 `tests/context.test.js` 覆盖白名单、隐私、体积、缺失、过期和失败清理。先确认导出入口尚不可用。
+- [x] 建立 `scripts/context.js` 和布局索引。用 `npm run context -- layout` 验证只输出本地 Markdown，手动检查内容。
+- [x] 更新 README、AGENTS.md、交接模板与教学手册。检查导航，进行无历史接手演练。运行全部回归与构建一致性检查，单独提交。
 
 ### Task 3: 独立复核
 
