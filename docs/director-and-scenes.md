@@ -24,7 +24,7 @@ node --input-type=module -e "import {resizeGrid} from './src/layout/geometry.js'
 
 - 首次切换时，`directorBoxes` 可以从另一模式生成初始坐标。此后分别读写 `director.grid` 和 `director.canvas`。多主屏读 `layoutByCount`，只按当前主屏数选偏好。
 - 切到不占画面的纯音频时，`syncDirector` 把主屏原序号放进 `hiddenMains`。关闭来源会丢弃该记录。临时隐藏也会清理旧坐标和锁定，恢复时只找回主屏顺序。
-- 坐标正确但画面丢失时，看[容器切换](../src/layout/grid.js)里的 `syncGridSlots`。播放实例由[入口](../src/main.js)的 `syncRoomPlayers` 管理。拖动期间只重新定位，松手后再同步。
+- 坐标正确但画面丢失时，看[容器切换](../src/layout/grid.js)里的 `syncGridSlots`。播放实例由[直播模块](../src/player/live/index.js)的 `syncRoomPlayers` 管理。拖动期间只重新定位，松手后再同步。
 - 运行 `node --test tests/director.test.js tests/layout.test.js`。浏览器交互步骤可搜索[离线回归](../tests/director_browser.py)中的 `resize_tile`。
 
 ## 练习二　返回上一场景与恢复进入前有何区别

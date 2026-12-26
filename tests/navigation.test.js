@@ -7,7 +7,7 @@ import { modules } from "../scripts/modules.js";
 test("维护入口的链接、命令、函数和导出索引没有过期", () => {
   const { scripts } = JSON.parse(readFileSync("package.json", "utf8"));
   for (const file of ["README.md", "AGENTS.md", "docs/maintenance.md", "docs/state-and-timers.md",
-    "docs/rooms-and-danmaku.md", "docs/director-and-scenes.md"]) {
+    "docs/rooms-and-danmaku.md", "docs/director-and-scenes.md", "docs/player-and-audio.md"]) {
     const text = readFileSync(file, "utf8");
     for (const [, path] of text.matchAll(/\]\(([^)#]+)(?:#[^)]*)?\)/g)) {
       if (!path.includes("://")) assert.ok(existsSync(resolve(dirname(file), path)), path);

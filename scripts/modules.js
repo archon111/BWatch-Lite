@@ -1,6 +1,47 @@
 // 任务导航与聊天快照共用这份索引。只登记明确允许分享的源码、测试和片段。
 // block 定位固定缩进的代码块，缩进变化时校验会提醒更新位置。
 export const modules = {
+  "live-player": {
+    title: "直播重连、卡顿与卸载",
+    guide: "核实下播和退避等待都会重新检查实例与序号。此处省略请求、播放器库和弹幕连接，确认下播后的补位见 rooms。",
+    tests: "node --test tests/live.test.js",
+    parts: [
+      { file: "src/player/live/reconnect.js", symbols: ["function handleStreamDisconnectOrError("] },
+      { file: "src/player/live/watchdog.js", symbols: ["export function startStreamWatchdog("] },
+      { file: "src/player/live/engine.js", symbols: ["export function destroyMediaEngine("] },
+      { file: "tests/live.test.js", symbols: ["function setupLive("] },
+    ],
+  },
+  "vod-player": {
+    title: "主站进度回调、换画质和关闭",
+    guide: "当前实例保存在 vodSlot.current。换画质可以复用音频链，关闭则释放。这里只含生命周期、时间轴和离线样例。保存格式见 vod-storage。",
+    tests: "node --test tests/vod.test.js",
+    parts: [
+      { file: "src/player/vod/runtime.js", symbols: ["export function releaseRuntime("] },
+      { file: "src/player/vod/timeline.js", symbols: ["export function prepareTimeline("] },
+      { file: "tests/vod.test.js", symbols: ["assert.ok(runtime.aborted)"] },
+    ],
+  },
+  mixer: {
+    title: "自动均衡、优先与免避让",
+    guide: "当前直播和可处理的主站实例由 mixSources 提供。每 100 毫秒计算一次，电平表独立运行。音频节点连接与限幅见 audio。",
+    tests: "node --test tests/audio.test.js",
+    parts: [
+      { file: "src/audio/mixer.js", symbols: ["function updateMixer(", "function priorityIds("] },
+      { file: "src/audio/levels.js", symbols: ["export function setMixDb("] },
+      { file: "tests/audio.test.js", symbols: ["function setupMix("] },
+    ],
+  },
+  audio: {
+    title: "音频链、手动增益与总线限幅",
+    guide: "原生直连音量上限为 1。只有可接入的媒体才通过 Web Audio 增益和总线。省略 UI 和后台调节算法。音频输出还需离线浏览器验证。",
+    tests: "node --test tests/audio.test.js",
+    parts: [
+      { file: "src/audio/index.js", symbols: ["function ensureWebAudioChain(", "function applyRoomAudioState("] },
+      { file: "src/audio/bus.js", symbols: ["function getMixBus("] },
+      { file: "tests/audio.test.js", symbols: ["assert.equal(vod.video.volume, 1)"] },
+    ],
+  },
   api: {
     title: "接口响应与直播状态",
     guide: "只看 JSON 错误分类和状态解析。未包含个人信息、房间详情构造、登录和发送请求。",
@@ -121,7 +162,7 @@ export const modules = {
     parts: [
       { file: "src/timers.js", symbols: ["export function createTimers(", "export function restartMonitor("] },
       { file: "src/main.js", block: "  function startLiveMonitorLoop(" },
-      { file: "src/main.js", block: "  function syncMixTimer(" },
+      { file: "src/audio/mixer.js", block: "  function syncMixTimer(" },
       { file: "tests/timers.test.js", symbols: ["timers.wait(\"ws\""] },
       { file: "tests/clock.js", symbols: ["export function fakeClock("], optional: true },
     ],

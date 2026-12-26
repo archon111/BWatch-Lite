@@ -7,10 +7,14 @@
 - 排列问题先读[布局算法](src/layout/arrange.js)和[坐标测试](tests/layout.test.js)。
 - 选项在[导播面板](src/ui/director.js)的 `updateLayoutPicker()` 和 `setMainLayout()`。主屏偏好按数量保存。
 - [坐标](src/layout/geometry.js)的 `directorBoxes()` 给出百分比。[舞台](src/layout/stage.js)和缩略图共用 `placeSlot`。
-- 练习见[设置与计时](docs/state-and-timers.md)、[接口、直播间与弹幕](docs/rooms-and-danmaku.md)、[导播、场景与面板](docs/director-and-scenes.md)。每个命令生成一份本地资料，复查时追加 `--check`。不要向真实直播间发测试弹幕。
+- 练习见[设置与计时](docs/state-and-timers.md)、[接口、直播间与弹幕](docs/rooms-and-danmaku.md)、[导播、场景与面板](docs/director-and-scenes.md)、[播放与混音](docs/player-and-audio.md)。每个命令生成一份本地资料，复查时追加 `--check`。不要向真实直播间发测试弹幕。
 
 | 问题 | 最小阅读范围 | 纯聊天导出 |
 | --- | --- | --- |
+| 卡顿、重连和卸载 | [重连](src/player/live/reconnect.js) `handleStreamDisconnectOrError()`、[卡顿](src/player/live/watchdog.js)、[测试](tests/live.test.js) | `npm run context -- live-player` |
+| 主站换画质、续播、关闭 | [清理](src/player/vod/runtime.js) `releaseRuntime()`、[时间轴](src/player/vod/timeline.js)、[测试](tests/vod.test.js) | `npm run context -- vod-player` |
+| 均衡、优先和免避让 | [调节](src/audio/mixer.js) `updateMixer()`、[采样](src/audio/levels.js)、[测试](tests/audio.test.js) | `npm run context -- mixer` |
+| 音量、声像、人声和限幅 | [音频链](src/audio/index.js) `applyRoomAudioState()`、[总线](src/audio/bus.js)、[离线渲染](tests/director_browser.py) | `npm run context -- audio` |
 | 主屏恢复、网格和画布拖动 | [调度](src/layout/director.js) `syncDirector()`、[坐标](src/layout/geometry.js)、[导播测试](tests/director.test.js) | `npm run context -- director` |
 | 场景内容或位置不对 | [场景数据](src/scenes/model.js) `scenePlan()`、`applySceneData()`、[场景测试](tests/scenes.test.js) | `npm run context -- scenes` |
 | 取消、返回、恢复 | [历史](src/scenes/session.js) `switchScene()`、[确认对话框](src/ui/scenes.js)、[场景测试](tests/scenes.test.js) | `npm run context -- scene-history` |
@@ -27,7 +31,7 @@
 | 弹幕断线、解包 | [连接](src/danmaku/socket.js) `connectRoomDanmakuWs()`、[协议测试](tests/socket.test.js) | `npm run context -- socket` |
 | 草稿和发送目标 | [目标检查](src/danmaku/composer.js) `sendLiveDanmaku()`、[模拟发送](tests/composer.test.js) | `npm run context -- composer` |
 
-- [入口](src/main.js)组装各模块，仍管理播放器和混音链路。面板和样式可从下表定位。
+- [入口](src/main.js)负责组装和启动。[来源](src/player/sources.js)统一判断补位和混音能力，主站槽位为字符串 `vod`，直播槽位为数字。
 - [油猴头](src/metadata.txt)由[构建脚本](scripts/build.js)放在首行。根目录 BWatch.js 是生成文件。先看 `git diff -- src scripts tests docs`，仅在核对成品时读相应片段。
 
 | 症状 | 从这里开始 |
@@ -35,7 +39,9 @@
 | 启动与设置 | [页面骨架](src/ui/shell.js) `injectStylesAndMountShell()`、[设置](src/ui/settings.js) |
 | 画面挂载和移除 | [舞台同步](src/layout/grid.js) `syncGridSlots()`、[常规预设](src/layout/classic.js) |
 | 关注分页 | [关注面板](src/ui/rooms/following.js) `renderFollowingTab()`、[子页入口](src/ui/rooms/tabs.js) |
-| 播放与混音 | [入口](src/main.js) `handleStreamDisconnectOrError()`、`updateMixer()`、[混音面板](src/ui/mixer.js) |
+| 切流或切换纯音频 | [直播加载](src/player/live/stream.js) `loadStreamIntoInstance()`、[实例](src/player/live/index.js)、[混音面板](src/ui/mixer.js) |
+| 主站解析与嵌入切换 | [直接播放](src/player/vod/playback.js) `startVodDashPlayback()`、[主站卡片](src/player/vod/tile.js) |
+| 开播提示与通知音 | [通知](src/ui/notifications.js) `triggerLiveStartAlert()`、[提醒列表](src/ui/rooms/alerts.js) |
 | 弹幕输入与表情 | [弹幕面板](src/ui/danmaku.js) `syncComposer()`、[弹窗](src/ui/popups.js) |
 | 样式覆盖 | [加载顺序](src/styles/index.js)、[舞台](src/styles/stage.css)、[收起状态](src/styles/collapsed.css) |
 

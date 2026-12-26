@@ -3,16 +3,18 @@ import { escapeHtml } from "./format.js";
 
 //! src/ui/mixer.js · 混音控制面板，播放节点和混音更新由入口提供。
 export function createMixerPanel({
-  state, activeInstances, hasActiveVod, saveState, getAudioPref, getStreamPref, isRoomAudioOnly,
-  toggleVodAudioOnly, mixSource, mixSources, routeMixBus, resetLevel, updateMixer, syncMixTimer,
+  state, sources, saveState, toggleVodAudioOnly, routeMixBus, resetLevel, updateMixer, syncMixTimer,
   applyRoomAudioState, syncGridSlots, getRoomDisplayName, meters,
 }) {
   const director = state.director;
+  const {
+    activeInstances, hasActiveVod, getAudioPref, getStreamPref, isRoomAudioOnly, mixSource, mixSources,
+  } = sources;
   const { startMixerMeters, stopMeters } = meters;
 
   return function renderMixerTab(container) {
     stopMeters();
-    const hasVodNative = hasActiveVod() && !state.vodUseEmbed;
+    const hasVodNative = sources.canMix(VOD_SLOT_ID);
     if (state.watchingIds.length === 0 && !hasVodNative) {
       container.innerHTML = `<div class="bw-pop-loading">${hasActiveVod() ? "官方嵌入视频请使用播放器自带的音量控制" : "暂无正在播放的音频流"}</div>`;
       return;

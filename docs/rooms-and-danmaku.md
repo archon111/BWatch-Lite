@@ -14,7 +14,7 @@
 
 ## 练习二　临时断流和真正下播
 
-- 播放器报错后，入口的 `handleStreamDisconnectOrError` 先调用 [markInterrupted](../src/rooms/interruptions.js) 暂停发送，再查询状态。只有数字或字符串形式的 0 和 2 代表明确下播。空值、请求失败和不认识的状态不会据此移除房间。
+- 播放器报错后，[重连模块](../src/player/live/reconnect.js)的 `handleStreamDisconnectOrError` 先调用 [markInterrupted](../src/rooms/interruptions.js) 暂停发送，再查询状态。只有数字或字符串形式的 0 和 2 代表明确下播。空值、请求失败和不认识的状态不会据此移除房间。
 - [轮询](../src/rooms/monitor.js) 记录请求发出时的实例。把同一房间关闭再打开，旧对象与新对象不相等，旧结果不能移除新实例。初次检查建立基线，后续才按变化通知。
 - [补位](../src/rooms/interruptions.js) 依次检查主屏、锁定、同批下播、中断和可播放条件。入口提供 `isPlayable`，排除纯音频和未就绪画面。默认减少主屏数，开启补位后才挑选副屏。未开启自动退出时保留实例。
 - 从 [观看列表](../src/rooms/watching.js) 移除房间会刷新聚合范围与聚焦，随后入口同步播放器、音频和弹幕连接。[收藏](../src/rooms/favorites.js) 单独管理本地设置。运行 `node --test tests/rooms.test.js` 可练习把副屏设为锁定，观察补位顺序。

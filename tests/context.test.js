@@ -13,6 +13,20 @@ const layoutFiles = ["src/layout/arrange.js", "src/layout/geometry.js", "src/lay
 const edit = transform => path => ["src/ui/director.js", "src/layout/stage.js"].includes(path)
   ? transform(read(path)) : read(path);
 
+test("第五阶段资料包含对应行为断言，排除解码库、分片请求与真实播放地址", () => {
+  for (const [name, symbols] of [
+    ["live-player", ["handleStreamDisconnectOrError", "startStreamWatchdog", "destroyMediaEngine"]],
+    ["vod-player", ["releaseRuntime", "prepareTimeline", "flushProgress"]],
+    ["mixer", ["priorityIds", "updateMixer", "setMixDb"]],
+    ["audio", ["getMixBus", "applyRoomAudioState", "ensureWebAudioChain"]],
+  ]) {
+    const text = snapshot(name, { ...state, read });
+    for (const key of [...symbols, "assert."]) assert.ok(text.includes(key), name + " " + key);
+    assert.ok(!/src\/main\.js|GM_xmlhttpRequest|XMLHttpRequest|gmFetchBuffer|cdn\.jsdelivr|document\.cookie/.test(text));
+    assert.ok(Array.from(text).length <= 12000);
+  }
+});
+
 test("第四阶段资料区分导播、场景数据、历史与侧栏，不需要入口和播放器", () => {
   for (const [name, symbols] of [
     ["director", ["syncDirector", "resizeGrid", "canvasBox"]],

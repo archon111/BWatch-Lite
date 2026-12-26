@@ -13,21 +13,21 @@ assert RELEASE.count(MOUNT) == 1, "Missing or ambiguous mount marker in BWatch.j
 MOCK = """
   const restartChecks = startLiveMonitorLoop;
   startLiveMonitorLoop = () => {};
-  loadStreamIntoInstance = id => {
+  live.loadStreamIntoInstance = id => {
     const item = activeInstances.get(id);
     item.loadedAudioOnly = isRoomAudioOnly(id);
     item.loads = (item.loads || 0) + 1;
     Object.defineProperty(item.video, "readyState", { value: 3, configurable: true });
   };
   window.app = {state, director, activeInstances, interruptions, markInterrupted,
-    restartChecks, showInAppLiveBanner, saveState, syncMixTimer, startHlsPlayback,
+    restartChecks, showInAppLiveBanner, saveState, syncMixTimer, startHlsPlayback: live.startHlsPlayback,
     checkBalance() {
       // The mixer samples even when its panel is closed. Never play any sound.
       const ctx = new OfflineAudioContext(2, 2048, 44100);
       const source = {gainNode:ctx.createGain(), autoGain:ctx.createGain(), video:{readyState:3}};
-      const previous = activeInstances.get(1), oldCtx = audioCtx, auto = state.autoLevel;
+      const previous = activeInstances.get(1), clock = ensureAudioContext(), auto = state.autoLevel;
       try {
-        audioCtx = {state:"running", currentTime:0};
+        Object.defineProperty(clock, "state", {value:"running", configurable:true});
         activeInstances.set(1, source);
         state.autoLevel = true;
         updateMixer();
@@ -37,18 +37,12 @@ MOCK = """
         return source.mixTap === null;
       } finally {
         activeInstances.set(1, previous);
-        audioCtx = oldCtx;
+        delete clock.state;
         state.autoLevel = auto;
       }
     },
-    mockVideoTile() {
-      const original = startVodDashPlayback;
-      startVodDashPlayback = () => {};
-      try { return createVodTileWrapper({bvid:"example",title:"Test"}); }
-      finally { startVodDashPlayback = original; }
-    },
     clearInterruption, addWatchingRoom, removeWatchingRoom, syncGridSlots,
-    handleStreamDisconnectOrError, handleWatchedRoomOffline, checkLiveStatusChanges,
+    handleStreamDisconnectOrError: live.handleStreamDisconnectOrError, handleWatchedRoomOffline, checkLiveStatusChanges,
     renderSidebarContent, directorBoxes: getStageBoxes};
 """
 SOURCE = RELEASE.replace(MOUNT, MOCK)
@@ -142,6 +136,30 @@ def check_players(page):
     page.wait_for_function("playback.video.length === 3")
     assert page.evaluate("playback.video") == [True, False, True]
     assert page.evaluate("playback.closed") == 2
+    assert page.evaluate("""() => {
+      const slider = document.querySelector(".bw-vod-seek");
+      const add = window.addEventListener, remove = window.removeEventListener;
+      const events = {pointercancel: new Set(), pointerup: new Set()};
+      window.addEventListener = function(type, fn, opts) {
+        events[type]?.add(fn);
+        return add.call(window, type, fn, opts);
+      };
+      window.removeEventListener = function(type, fn, opts) {
+        events[type]?.delete(fn);
+        return remove.call(window, type, fn, opts);
+      };
+      try {
+        for (const event of ["pointerup","pointerup","pointercancel"]) {
+          slider.dispatchEvent(new PointerEvent("pointerdown"));
+          window.dispatchEvent(new PointerEvent(event));
+          if (events.pointerup.size || events.pointercancel.size) return false;
+        }
+        return true;
+      } finally {
+        window.addEventListener = add;
+        window.removeEventListener = remove;
+      }
+    }""")
     page.keyboard.press("ArrowRight")
     assert page.evaluate("playback.seek") == [5]
     page.evaluate("document.querySelector('.bw-vod-qn').dispatchEvent(new Event('change'))")
@@ -157,6 +175,63 @@ def check_players(page):
     assert page.locator("#bw-grid .bw-tile").count() == 0
 
 
+def check_audio(page):
+    # Render four channels in memory. Channels 0/1 measure the final bus, channel 2
+    # taps the manual gain before processing. No signal goes to system audio.
+    open_fixture(page)
+    page.evaluate(Path(__file__).with_name("player_browser.js").read_text(encoding="utf-8"))
+    page.evaluate("""() => {
+      window.GM_getValue = () => ({
+        activeTab:"mixer", watchingIds:[1], savedRooms:[], busLimit:false,
+        autoLevel:false, priorityRoom:"", notifyAllFollowing:false,
+        audioPrefs:{1:{volume:1,pan:0,muted:false,voiceDb:0}},
+      });
+      const ctx = window.offlineMix = new OfflineAudioContext(4,8192,44100);
+      ctx.destination.channelInterpretation = "discrete";
+      ctx.createMediaElementSource = () => {
+        const input = ctx.createConstantSource();
+        input.offset.value = 0.0625;
+        input.start();
+        return input;
+      };
+      // Simulate a running media context, but use real offline nodes for the complete graph.
+      window.AudioContext = function() {
+        return new Proxy(ctx, { get(target, name) {
+          if (name === "state") return "running";
+          const value = target[name];
+          return typeof value === "function" ? value.bind(target) : value;
+        }});
+      };
+    }""")
+    page.evaluate(RELEASE)
+    page.wait_for_function("playback.video.length === 1")
+    result = page.evaluate("""async () => {
+      const video = document.querySelector("#bw-grid video");
+      Object.defineProperty(video,"currentSrc",{value:"blob:offline"});
+      video.dispatchEvent(new Event("loadedmetadata"));
+      const chain = video._bwAudioChain;
+      const volume = document.querySelector("[data-mix-vol]");
+      volume.value = 300;
+      volume.dispatchEvent(new Event("input"));
+      const limiter = document.querySelector("[data-bus=busLimit]");
+      limiter.checked = true;
+      limiter.dispatchEvent(new Event("change"));
+      const tap = offlineMix.createChannelMerger(4);
+      chain.gainNode.connect(tap,0,2);
+      tap.connect(offlineMix.destination);
+      // Supply a loud signal after the per-source compressor to exercise the final limiter.
+      const extra = offlineMix.createConstantSource();
+      extra.offset.value = 4;
+      extra.connect(chain.pannerNode);
+      extra.start();
+      const output = await offlineMix.startRendering();
+      const peak = index => Math.max(...output.getChannelData(index).map(Math.abs));
+      return {manual:peak(2), bus:peak(0), same:video._bwAudioChain === chain};
+    }""")
+    assert result["same"] and abs(result["manual"] - 0.1875) < 0.0001, result
+    assert 0.5 < result["bus"] <= 0.89126, result
+
+
 def run(page):
     errors = []
     page.on("pageerror", lambda error: errors.append(str(error)))
@@ -164,6 +239,7 @@ def run(page):
     page.route("**/*", offline)
     check_release(page)
     check_players(page)
+    check_audio(page)
     evaluate = page.evaluate
     click = page.click
 
@@ -327,30 +403,6 @@ def run(page):
       if (cards.length !== 4 || tasksAt(12000) !== 4) return false;
       cards[0].querySelector("[data-alert-dismiss]").click();
       return tasksAt(12000) === 3;
-    }""")
-    assert evaluate("""() => {
-      const slider = app.mockVideoTile().querySelector(".bw-vod-seek");
-      const add = window.addEventListener, remove = window.removeEventListener;
-      const events = {pointercancel: new Set(), pointerup: new Set()};
-      window.addEventListener = function(type, fn, opts) {
-        events[type]?.add(fn);
-        return add.call(window, type, fn, opts);
-      };
-      window.removeEventListener = function(type, fn, opts) {
-        events[type]?.delete(fn);
-        return remove.call(window, type, fn, opts);
-      };
-      try {
-        for (const event of ["pointerup","pointerup","pointercancel"]) {
-          slider.dispatchEvent(new PointerEvent("pointerdown"));
-          window.dispatchEvent(new PointerEvent(event));
-          if (events.pointerup.size || events.pointercancel.size) return false;
-        }
-        return true;
-      } finally {
-        window.addEventListener = add;
-        window.removeEventListener = remove;
-      }
     }""")
     assert evaluate("""async () => {
       // Simulate a late HLS library load while the room is being switched.
