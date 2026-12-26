@@ -11,6 +11,7 @@ RELEASE = (Path(__file__).resolve().parents[1] / "BWatch.js").read_text(encoding
 MOUNT = "//! src/main.js | mount BWatch"
 assert RELEASE.count(MOUNT) == 1, "Missing or ambiguous mount marker in BWatch.js"
 MOCK = """
+  const restartChecks = startLiveMonitorLoop;
   startLiveMonitorLoop = connectRoomDanmakuWs = () => {};
   safeFetchJson = async () => ({code: 0, data: {by_room_ids: window.statuses}});
   loadStreamIntoInstance = id => {
@@ -20,6 +21,13 @@ MOCK = """
     Object.defineProperty(item.video, "readyState", { value: 3, configurable: true });
   };
   window.app = {state, director, activeInstances, interruptions, markInterrupted,
+    restartChecks, showInAppLiveBanner, saveState, syncMixTimer, startHlsPlayback,
+    mockVideoTile() {
+      const original = startVodDashPlayback;
+      startVodDashPlayback = () => {};
+      try { return createVodTileWrapper({bvid:"example",title:"Test"}); }
+      finally { startVodDashPlayback = original; }
+    },
     clearInterruption, addWatchingRoom, removeWatchingRoom, syncGridSlots,
     handleWatchedRoomOffline, runLiveStatusCheck, renderSidebarContent, directorBoxes};
 """
@@ -63,6 +71,39 @@ def check_release(page):
     assert page.evaluate("typeof window.app === 'undefined'")
 
 
+def track_tasks(page):
+    # Count live registrations, not just how often setup ran.
+    page.evaluate("""() => {
+      const pending = new Map();
+      for (const kind of ["Timeout", "Interval"]) {
+        const start = window["set"+kind].bind(window);
+        const clear = window["clear"+kind].bind(window);
+        window["set"+kind] = (fn, ms, ...args) => {
+          const id = start(() => {
+            if (kind === "Timeout") pending.delete(id);
+            fn(...args);
+          }, ms);
+          pending.set(id,ms);
+          return id;
+        };
+        window["clear"+kind] = id => {pending.delete(id); clear(id);};
+      }
+      window.tasksAt = ms => [...pending.values()].filter(value => value === ms).length;
+      const listeners = new Set();
+      for (const action of ["add","remove"]) {
+        const original = document[action+"EventListener"].bind(document);
+        document[action+"EventListener"] = (type, fn, opts) => {
+          if (type === "visibilitychange") {
+            if (action === "add") listeners.add(fn);
+            else listeners.delete(fn);
+          }
+          return original(type,fn,opts);
+        };
+      }
+      window.visibilityListeners = () => listeners.size;
+    }""")
+
+
 def run(page):
     errors = []
     page.on("pageerror", lambda error: errors.append(str(error)))
@@ -74,9 +115,13 @@ def run(page):
 
     def open_rooms(n, mains, saved=None):
         open_fixture(page)
+        track_tasks(page)
         evaluate("""config => {
           window.GM_getValue = () => config;
-          window.GM_setValue = (_, value) => window.saved = structuredClone(value);
+          window.GM_setValue = (key, value) => {
+            if (key !== "bwatch_monitor_ui_v3") throw Error("storage key changed");
+            window.saved = structuredClone(value);
+          };
           window.GM_xmlhttpRequest = () => { throw Error("unexpected network request"); };
         }""", saved or {
             "activeTab": "layout", "watchingIds": list(range(1, n + 1)),
@@ -104,6 +149,85 @@ def run(page):
         else:
             assert page.locator("[data-arrange]:enabled").count() == 0
         assert evaluate("""() => [...app.activeInstances.values()].every(i => i.loads === 1)""")
+
+    open_rooms(1, 1)
+    assert evaluate("""() => {
+      app.state.sidebarWidth = 421;
+      app.saveState();
+      app.state.sidebarWidth = 422;
+      app.saveState();
+      window.dispatchEvent(new Event("pagehide"));
+      return saved.sidebarWidth === 422 && tasksAt(150) === 0;
+    }""")
+    open_rooms(1, 1, evaluate("window.saved"))
+    assert evaluate("app.state.sidebarWidth === 422 && app.director.layoutByCount[2].mode === 'vertical'")
+    assert evaluate("""() => {
+      for (let i=0; i<6; i++) {
+        app.state.notifyIntervalSec = i%2 ? 20 : 60;
+        app.restartChecks();
+        app.state.activeTab = "mixer";
+        app.renderSidebarContent();
+        if (tasksAt(80) !== 1) return false;
+        app.state.activeTab = "layout";
+        app.renderSidebarContent();
+        if (tasksAt(80)) return false;
+      }
+      return visibilityListeners() === 1 && tasksAt(3500) === 1 &&
+        tasksAt(60000) === 0 && tasksAt(20000) === 1;
+    }""")
+    assert evaluate("""() => {
+      for(let i=0; i<6; i++) app.showInAppLiveBanner({uname:"demo",title:"test"});
+      const cards = document.querySelectorAll(".bw-live-alert-card");
+      if (cards.length !== 4 || tasksAt(12000) !== 4) return false;
+      cards[0].querySelector("[data-alert-dismiss]").click();
+      return tasksAt(12000) === 3;
+    }""")
+    assert evaluate("""() => {
+      const slider = app.mockVideoTile().querySelector(".bw-vod-seek");
+      const add = window.addEventListener, remove = window.removeEventListener;
+      const events = {pointercancel: new Set(), pointerup: new Set()};
+      window.addEventListener = function(type, fn, opts) {
+        events[type]?.add(fn);
+        return add.call(window, type, fn, opts);
+      };
+      window.removeEventListener = function(type, fn, opts) {
+        events[type]?.delete(fn);
+        return remove.call(window, type, fn, opts);
+      };
+      try {
+        for (const event of ["pointerup","pointerup","pointercancel"]) {
+          slider.dispatchEvent(new PointerEvent("pointerdown"));
+          window.dispatchEvent(new PointerEvent(event));
+          if (events.pointerup.size || events.pointercancel.size) return false;
+        }
+        return true;
+      } finally {
+        window.addEventListener = add;
+        window.removeEventListener = remove;
+      }
+    }""")
+    assert evaluate("""async () => {
+      // Simulate a late HLS library load while the room is being switched.
+      const inst = app.activeInstances.get(1);
+      let probed = false;
+      window.Hls = {isSupported() { probed = true; return false; }};
+      const pending = app.startHlsPlayback(inst.video, "", "", inst.tipEl, inst.subEl, inst);
+      inst.loadSeq = (inst.loadSeq || 0) + 1;
+      await pending;
+      delete window.Hls;
+      return !probed;
+    }""")
+    assert evaluate("""async () => {
+      const timers = app.activeInstances.get(1).timers;
+      const waiting = timers.wait("stream", 12500);
+      timers.every("heartbeat", 30000, () => {});
+      app.state.autoLevel = true;
+      app.syncMixTimer();
+      app.syncMixTimer();
+      if (tasksAt(100) !== 1) return false;
+      app.removeWatchingRoom(1);
+      return !tasksAt(30000) && !tasksAt(12500) && !tasksAt(100) && !await waiting;
+    }""")
 
     open_rooms(3, 3)
     click('[data-arrange="horizontal"]')

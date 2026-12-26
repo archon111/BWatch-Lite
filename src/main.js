@@ -1,3 +1,7 @@
+import { createSettingsStore } from "./storage.js";
+import { createTimers, restartMonitor } from "./timers.js";
+import { createState, normalizeSavedRooms } from "./config.js";
+import { createVodStorage } from "./vod-storage.js";
 import { layoutColumns, packSlots } from "./layout/arrange.js";
 
 /* global DecompressionStream */
@@ -58,7 +62,6 @@ import { layoutColumns, packSlots } from "./layout/arrange.js";
     <body></body>
   `;
 
-  const STORAGE_KEY = "bwatch_monitor_ui_v3";
   const MAX_WATCHING = 12;
   const VOD_SLOT_ID = "vod";
 
@@ -430,128 +433,24 @@ import { layoutColumns, packSlots } from "./layout/arrange.js";
 
   const ALL_PRESETS = [...EQUAL_PRESETS, ...FOCUS_PRESETS];
 
-  const defaultState = {
-    activeTab: "rooms",
-    roomSubTab: "saved",
-    quickSubTab: "rooms",
-    layoutSubTab: "equal",
-    layoutPreset: "auto",
-    lastFocusPreset: "main-left-2",
-    audioOccupyScreen: false,
-    mainRoomId: null,
-    sidebarDock: "left",
-    sidebarWidth: 376,
-    sidebarHeight: 248,
-    sidebarCollapsed: false,
-    cols: 2,
-    slots: 4,
-    audioOnly: false,
-    avoidMcdn: true,
-    keepDanmuBackground: false,
-    defaultQn: 10000,
-    dmScope: "current",
-    dmType: "normal",
-    focusedRoomId: null,
-    dmAggregateIds: null,
-    dmSendRoomId: null,
-    notifyEnabled: true,
-    notifyDesktop: true,
-    notifySound: true,
-    notifyAllFollowing: false,
-    notifyIntervalSec: 30,
-    autoCloseOffline: true,
-    offlineFill: false,
-    savedRooms: [],
-    watchingIds: [],
-    audioPrefs: {},
-    autoLevel: false,
-    levelTarget: -24,
-    busLimit: false,
-    priorityRoom: "",
-    audioOnlyExempt: false,
-    duckDepth: 12,
-    streamPrefs: {},
-    vodKeyword: "",
-    activeVod: null,
-    vodAudioOnly: false,
-    vodSpeed: 1.0,
-    vodQn: 80,
-    vodSubtitleEnabled: true,
-    vodSubtitleLan: "",
-    vodUseEmbed: false,
-  };
-
-  let state = Object.assign({}, defaultState, GM_getValue(STORAGE_KEY, {}));
-  const director = state.director = Object.assign({
-    mode: "", mains: [], order: [], locked: [], ratio: 70, scroll: false,
-    layoutByCount: {},
-    failover: "hold", seconds: 60, grid: {}, canvas: {},
-  }, state.director);
-  // 旧版只有双屏方向。旧快照恢复时也按相同规则迁移。
-  function migrateLayouts(config) {
-    config.layoutByCount ||= {};
-    if (config.pairDirection && !config.layoutByCount[2]) {
-      config.layoutByCount[2] = { mode: config.pairDirection, lastRow: "stretch" };
-    }
-    delete config.pairDirection;
-  }
-  migrateLayouts(director);
-  if (state.savedDirector) migrateLayouts(state.savedDirector);
+  const pageTimers = createTimers();
+  const settings = createSettingsStore({
+    getValue: GM_getValue,
+    setValue: GM_setValue,
+    onSaved() {
+      if (state.sceneSession && state.activeTab === "layout") updateSceneIndicator();
+    },
+  });
+  const state = createState(settings.load(), ALL_PRESETS);
+  window.addEventListener("pagehide", settings.flush);
+  const director = state.director;
+  const {
+    loadVodProgressSec, saveVodProgressSec, loadVodHistoryList,
+    saveVodHistoryList, upsertVodHistory, removeVodHistoryItem,
+  } = createVodStorage();
   let zoomSlot = null, canvasFront = null, audioFocus = null;
   const interruptions = new Map();
   const draft = { room: 0, text: "", busy: false };
-  if (!Array.isArray(state.priorityIds)) state.priorityIds = [];
-  if (!["left", "right", "top", "bottom"].includes(state.sidebarDock))
-    state.sidebarDock = "left";
-  if (!["rooms", "vod"].includes(state.quickSubTab))
-    state.quickSubTab = "rooms";
-  if (!Array.isArray(state.savedRooms)) state.savedRooms = [];
-  if (!Array.isArray(state.watchingIds)) state.watchingIds = [];
-  if (!state.audioPrefs || typeof state.audioPrefs !== "object")
-    state.audioPrefs = {};
-  if (!state.streamPrefs || typeof state.streamPrefs !== "object")
-    state.streamPrefs = {};
-  if (state.dmAggregateIds !== null && !Array.isArray(state.dmAggregateIds))
-    state.dmAggregateIds = null;
-  if (state.mainRoomId === null && getActivePreset().mode === "focus") {
-    state.layoutPreset = "auto";
-    state.layoutSubTab = "equal";
-  }
-
-  function normalizeSavedRooms(rooms) {
-    const mergedMap = new Map();
-    const result = [];
-    for (const r of rooms || []) {
-      if (!r || typeof r !== "object") continue;
-      const rid = Number(r.room_id ?? r.roomid ?? r.id ?? 0);
-      const item = Object.assign({}, r, {
-        room_id: rid > 0 ? rid : r.room_id,
-        notify: typeof r.notify === "boolean" ? r.notify : true,
-        autoWatch: typeof r.autoWatch === "boolean" ? r.autoWatch : false,
-      });
-      if (rid > 0) {
-        if (!mergedMap.has(rid)) {
-          mergedMap.set(rid, item);
-          result.push(item);
-        } else {
-          const exist = mergedMap.get(rid);
-          exist.notify = Boolean(exist.notify || item.notify);
-          exist.autoWatch = Boolean(exist.autoWatch || item.autoWatch);
-          if (!exist.uname && item.uname) exist.uname = item.uname;
-          if (!exist.title && item.title) exist.title = item.title;
-          if (!exist.face && item.face) exist.face = item.face;
-          if (!exist.area_name && item.area_name)
-            exist.area_name = item.area_name;
-          if (Number(item.live_status) === 1) exist.live_status = 1;
-        }
-      } else {
-        result.push(item);
-      }
-    }
-    return result;
-  }
-
-  state.savedRooms = normalizeSavedRooms(state.savedRooms);
 
   const activeInstances = new Map();
   const realRoomIdCache = new Map();
@@ -570,17 +469,15 @@ import { layoutColumns, packSlots } from "./layout/arrange.js";
   let vodCollectionLoadingKey = "";
   let activeSeasonSectionIdx = 0;
   let vodPlayerRuntime = null;
+  let cancelSeekDrag = null;
   let audioCtx = null;
   let stopMixerMeters = null;
   let mixBus = null;
-  let mixTimer = null;
   let wbiCache = null;
   let wbiPendingPromise = null;
 
   const lastLiveStatusMap = new Map();
   let liveBaselineReady = false;
-  let liveMonitorTimer = null;
-  let liveMonitorInitTimer = null;
   let liveCheckTail = Promise.resolve();
   const pendingLiveChecks = new Map();
   const liveAlertLogs = [];
@@ -601,7 +498,6 @@ import { layoutColumns, packSlots } from "./layout/arrange.js";
   };
   const emoticonsCache = new Map();
 
-  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
   function stripHtmlTags(str) {
     return String(str || "").replace(/<[^>]*>/g, "");
@@ -760,14 +656,8 @@ import { layoutColumns, packSlots } from "./layout/arrange.js";
     }
   }
 
-  let saveTimer = null;
   function saveState() {
-    if (saveTimer) return;
-    saveTimer = setTimeout(() => {
-      saveTimer = null;
-      GM_setValue(STORAGE_KEY, state);
-      if (state.sceneSession && state.activeTab === "layout") updateSceneIndicator();
-    }, 150);
+    settings.schedule(state);
   }
 
   function getPageGlobal(name) {
@@ -1132,10 +1022,9 @@ import { layoutColumns, packSlots } from "./layout/arrange.js";
 
   function syncMixTimer() {
     const needed = (activeInstances.size || vodPlayerRuntime) && (state.autoLevel || state.priorityRoom);
-    if (needed && !mixTimer) mixTimer = setInterval(updateMixer, 100);
-    if (!needed && mixTimer) {
-      clearInterval(mixTimer);
-      mixTimer = null;
+    if (needed && !pageTimers.has("mix")) pageTimers.every("mix", 100, updateMixer);
+    if (!needed && pageTimers.has("mix")) {
+      pageTimers.cancel("mix");
       for (const [, inst] of mixSources()) resetRoomMix(inst);
     }
   }
@@ -1323,8 +1212,7 @@ import { layoutColumns, packSlots } from "./layout/arrange.js";
     }
     el.textContent = text;
     el.className = isError ? "bw-toast error show" : "bw-toast show";
-    clearTimeout(el._timer);
-    el._timer = setTimeout(() => el.classList.remove("show"), 2500);
+    pageTimers.after("toast", 2500, () => el.classList.remove("show"));
   }
 
   //! MD5 & WBI 签名
@@ -1868,6 +1756,9 @@ import { layoutColumns, packSlots } from "./layout/arrange.js";
   }
 
   function destroyVodPlayerRuntime(reuseVideo = null) {
+    cancelSeekDrag?.();
+    pageTimers.cancel("seekOsd");
+    document.querySelector(".bw-vod-seek-osd")?.remove();
     document.getElementById("bw-vod-seek-preview-box")?.remove();
     if (!vodPlayerRuntime) return;
     if (typeof vodPlayerRuntime.flushProgress === "function") {
@@ -1881,10 +1772,6 @@ import { layoutColumns, packSlots } from "./layout/arrange.js";
     // 切换画质复用同一个媒体元素，不能再次创建 MediaElementSource。
     if (oldVideo !== reuseVideo && oldVideo?._bwAudioChain) {
       for (const node of Object.values(oldVideo._bwAudioChain)) node.disconnect();
-    }
-    if (vodPlayerRuntime.pumpTimer) {
-      clearInterval(vodPlayerRuntime.pumpTimer);
-      vodPlayerRuntime.pumpTimer = null;
     }
     if (
       typeof startVodDashPlayback === "function" &&
@@ -1931,161 +1818,6 @@ import { layoutColumns, packSlots } from "./layout/arrange.js";
 
 
 
-  const VOD_PROGRESS_STORAGE_KEY = "bw_vod_progress_v1";
-
-  function getVodProgressKey(vod, streamData) {
-    const id = vod?.bvid || (vod?.aid ? `av${vod.aid}` : "");
-    const part = vod?.cid || streamData?.cid || vod?.page || 1;
-    return id ? `${id}_p${part}` : "";
-  }
-
-  function loadVodProgressSec(vod, streamData) {
-    try {
-      const key = getVodProgressKey(vod, streamData);
-      if (!key) return 0;
-      const map = JSON.parse(localStorage.getItem(VOD_PROGRESS_STORAGE_KEY) || "{}");
-      const item = map[key];
-      if (!item || !Number.isFinite(item.t) || item.t <= 3) return 0;
-      if (item.dur > 0 && item.t >= item.dur - Math.min(8, item.dur * 0.05)) {
-        return 0;
-      }
-      return item.t;
-    } catch (_) {
-      return 0;
-    }
-  }
-
-  function saveVodProgressSec(vod, streamData, curSec, durSec) {
-    try {
-      const key = getVodProgressKey(vod, streamData);
-      if (!key || !Number.isFinite(curSec)) return;
-      const map = JSON.parse(localStorage.getItem(VOD_PROGRESS_STORAGE_KEY) || "{}");
-      const endMargin = durSec > 0 ? Math.min(8, durSec * 0.05) : 8;
-
-      if (curSec <= 3 || (durSec > 0 && curSec >= durSec - endMargin)) {
-        delete map[key];
-      } else {
-        map[key] = {
-          t: Math.floor(curSec),
-          dur: Number.isFinite(durSec) ? Math.floor(durSec) : 0,
-          updatedAt: Date.now(),
-        };
-        const keys = Object.keys(map);
-        if (keys.length > 100) {
-          keys
-            .sort((a, b) => (map[a]?.updatedAt || 0) - (map[b]?.updatedAt || 0))
-            .slice(0, keys.length - 100)
-            .forEach((oldKey) => delete map[oldKey]);
-        }
-      }
-      localStorage.setItem(VOD_PROGRESS_STORAGE_KEY, JSON.stringify(map));
-      if (typeof upsertVodHistory === "function") {
-        upsertVodHistory(vod, streamData, curSec, durSec);
-      }
-    } catch (_) { }
-  }
-  const VOD_HISTORY_STORAGE_KEY = "bw_vod_history_v1";
-
-  function getVodSeriesKey(vod) {
-    if (vod?.bvid) return String(vod.bvid);
-    if (vod?.aid) return `av${vod.aid}`;
-    return "";
-  }
-
-  function loadVodHistoryList() {
-    try {
-      const list = JSON.parse(localStorage.getItem(VOD_HISTORY_STORAGE_KEY) || "[]");
-      return Array.isArray(list) ? list : [];
-    } catch (_) {
-      return [];
-    }
-  }
-
-  function saveVodHistoryList(list) {
-    try {
-      localStorage.setItem(
-        VOD_HISTORY_STORAGE_KEY,
-        JSON.stringify(list.slice(0, 20)),
-      );
-    } catch (_) { }
-  }
-
-  function upsertVodHistory(vod, streamData, curSec = 0, durSec = 0) {
-    try {
-      const seriesKey = getVodSeriesKey(vod);
-      if (!seriesKey) return;
-
-      const list = loadVodHistoryList();
-      const idx = list.findIndex((item) => item.seriesKey === seriesKey);
-      const prev = idx >= 0 ? list[idx] : {};
-
-      const cid = vod?.cid || streamData?.cid || prev.cid || 0;
-      const page = Number(vod?.page || streamData?.page || prev.page || 1);
-      const partTitle =
-        vod?.partTitle ||
-        vod?.part ||
-        streamData?.partTitle ||
-        prev.partTitle ||
-        "";
-      const title = vod?.title || streamData?.title || prev.title || seriesKey;
-      const author =
-        vod?.author ||
-        vod?.owner?.name ||
-        streamData?.author ||
-        prev.author ||
-        "";
-      const cover = vod?.cover || vod?.pic || prev.cover || "";
-      const totalPages = Math.max(
-        1,
-        Number(
-          vod?.totalPages ||
-          vod?.videos ||
-          (Array.isArray(vod?.pages) ? vod.pages.length : 0) ||
-          prev.totalPages ||
-          vod?.page ||
-          1,
-        ) || 1,
-      );
-
-      const validCur = Number.isFinite(curSec) && curSec > 0 ? Math.floor(curSec) : prev.lastSec || 0;
-      const validDur = Number.isFinite(durSec) && durSec > 0 ? Math.floor(durSec) : prev.durSec || 0;
-
-      const entry = {
-        seriesKey,
-        bvid: vod?.bvid || prev.bvid || "",
-        aid: vod?.aid || prev.aid || 0,
-        cid,
-        page,
-        totalPages,
-        partTitle,
-        title,
-        author,
-        cover,
-        lastSec: validCur,
-        durSec: validDur,
-        updatedAt: Date.now(),
-        vodSnapshot: {
-          ...(prev.vodSnapshot || {}),
-          ...(vod || {}),
-          cid,
-          page,
-          partTitle,
-          title,
-          author,
-          cover,
-        },
-      };
-
-      if (idx >= 0) list.splice(idx, 1);
-      list.unshift(entry);
-      saveVodHistoryList(list);
-    } catch (_) { }
-  }
-
-  function removeVodHistoryItem(seriesKey) {
-    const next = loadVodHistoryList().filter((it) => it.seriesKey !== seriesKey);
-    saveVodHistoryList(next);
-  }
   function renderVodRecentHistory(containerEl, searchInputEl, searchBtnEl) {
     if (!containerEl) return;
     const list = loadVodHistoryList();
@@ -2311,7 +2043,6 @@ import { layoutColumns, packSlots } from "./layout/arrange.js";
       timeLabel,
       mediaSource: null,
       objectUrl: "",
-      pumpTimer: null,
       dashPlayer: null,
       cues: [],
       subtitlesEnabled: Boolean(state.vodSubtitleEnabled),
@@ -2674,10 +2405,7 @@ import { layoutColumns, packSlots } from "./layout/arrange.js";
         }
         osd.textContent = text;
         osd.style.opacity = "1";
-        clearTimeout(osd._hideTimer);
-        osd._hideTimer = setTimeout(() => {
-          osd.style.opacity = "0";
-        }, 850);
+        pageTimers.after("seekOsd", 850, () => { osd.style.opacity = "0"; });
       };
 
       window.addEventListener(
@@ -3365,19 +3093,30 @@ import { layoutColumns, packSlots } from "./layout/arrange.js";
         saveState();
       });
 
-      // 替换 createVodTileWrapper 中 seekEl 的 pointerdown / input / change 事件：
+      // 抬起与取消只会发生一个，任一结束时都要同时解除两个监听器。
       seekEl?.addEventListener("pointerdown", (e) => {
         e.stopPropagation();
+        cancelSeekDrag?.();
         seekEl.dataset.dragging = "1";
         seekEl.dataset.pendingRatio = String(Number(seekEl.value) / 1000);
-        const clearDragFlag = () => {
-          setTimeout(() => {
-            delete seekEl.dataset.dragging;
-            delete seekEl.dataset.pendingRatio;
-          }, 0);
+        const detach = () => {
+          window.removeEventListener("pointerup", finish);
+          window.removeEventListener("pointercancel", finish);
         };
-        window.addEventListener("pointerup", clearDragFlag, { once: true });
-        window.addEventListener("pointercancel", clearDragFlag, { once: true });
+        const finish = () => {
+          detach();
+          // 让本次 change 先读取拖动位置。
+          pageTimers.after("seekEnd", 0, cancelSeekDrag);
+        };
+        cancelSeekDrag = () => {
+          detach();
+          pageTimers.cancel("seekEnd");
+          delete seekEl.dataset.dragging;
+          delete seekEl.dataset.pendingRatio;
+          cancelSeekDrag = null;
+        };
+        window.addEventListener("pointerup", finish);
+        window.addEventListener("pointercancel", finish);
       });
 
       seekEl?.addEventListener("input", (e) => {
@@ -3822,9 +3561,11 @@ import { layoutColumns, packSlots } from "./layout/arrange.js";
       </div>
     `;
 
+    // 卡片本身作为键。自动关闭、手动关闭与被新卡片挤出共用同一任务。
     const closeCard = () => {
+      if (card.classList.contains("hiding")) return;
       card.classList.add("hiding");
-      setTimeout(() => card.remove(), 200);
+      pageTimers.after(card, 200, () => card.remove());
     };
 
     if (!alertObj.room_id) {
@@ -3853,13 +3594,16 @@ import { layoutColumns, packSlots } from "./layout/arrange.js";
 
     stack.appendChild(card);
     while (stack.children.length > 4) {
+      pageTimers.cancel(stack.firstElementChild);
       stack.firstElementChild.remove();
     }
 
-    let timer = setTimeout(closeCard, 12000);
-    card.addEventListener("mouseenter", () => clearTimeout(timer));
+    pageTimers.after(card, 12000, closeCard);
+    card.addEventListener("mouseenter", () => {
+      if (!card.classList.contains("hiding")) pageTimers.cancel(card);
+    });
     card.addEventListener("mouseleave", () => {
-      timer = setTimeout(closeCard, 5000);
+      if (!card.classList.contains("hiding")) pageTimers.after(card, 5000, closeCard);
     });
   }
 
@@ -4176,18 +3920,9 @@ import { layoutColumns, packSlots } from "./layout/arrange.js";
   }
 
   function startLiveMonitorLoop() {
-    if (liveMonitorTimer) clearInterval(liveMonitorTimer);
-    if (liveMonitorInitTimer !== null) clearTimeout(liveMonitorInitTimer);
-    liveMonitorInitTimer = setTimeout(() => {
-      liveMonitorInitTimer = null;
-      checkLiveStatusChanges(!liveBaselineReady);
-    }, 3500);
-    const intervalMs =
-      Math.max(15, Number(state.notifyIntervalSec || 30)) * 1000;
-    liveMonitorTimer = setInterval(
-      () => checkLiveStatusChanges(false),
-      intervalMs,
-    );
+    restartMonitor(pageTimers, state.notifyIntervalSec,
+      () => checkLiveStatusChanges(!liveBaselineReady),
+      () => checkLiveStatusChanges(false));
   }
 
   //! 直播流获取、粉丝牌、房间表情与发送
@@ -4434,10 +4169,7 @@ import { layoutColumns, packSlots } from "./layout/arrange.js";
   function destroyMediaEngine(instRecord) {
     if (!instRecord) return;
     resetRoomMix(instRecord);
-    if (instRecord.bufferTimer) {
-      clearTimeout(instRecord.bufferTimer);
-      instRecord.bufferTimer = null;
-    }
+    instRecord.timers.cancel("hlsStall");
     if (instRecord.player) {
       const p = instRecord.player;
       instRecord.player = null;
@@ -4467,11 +4199,7 @@ import { layoutColumns, packSlots } from "./layout/arrange.js";
     if (!inst) return;
     inst.loadSeq = (inst.loadSeq || 0) + 1;
 
-    if (inst.stallWatchdogTimer) {
-      clearInterval(inst.stallWatchdogTimer);
-      inst.stallWatchdogTimer = null;
-    }
-
+    inst.timers.clearAll();
     destroyMediaEngine(inst);
     if (inst.hasWebAudio) {
       for (const node of Object.values(inst.video._bwAudioChain)) node.disconnect();
@@ -4480,10 +4208,6 @@ import { layoutColumns, packSlots } from "./layout/arrange.js";
       inst.wsDestroyed = true;
       inst.wsSeq = (inst.wsSeq || 0) + 1;
       inst.wsConnecting = false;
-      clearTimeout(inst.wsRetryTimer);
-      inst.wsRetryTimer = null;
-      clearInterval(inst.wsHeartbeat);
-      inst.wsHeartbeat = null;
       if (inst.ws) {
         const ws = inst.ws;
         if (inst.wsRealId && activeRoomWsMap.get(inst.wsRealId) === ws) {
@@ -4519,10 +4243,7 @@ import { layoutColumns, packSlots } from "./layout/arrange.js";
     markInterrupted(rid, false, true);
     const startSeq = instRecord.loadSeq || 0;
 
-    if (instRecord.stallWatchdogTimer) {
-      clearInterval(instRecord.stallWatchdogTimer);
-      instRecord.stallWatchdogTimer = null;
-    }
+    instRecord.timers.cancel("watchdog");
 
     try {
       try {
@@ -4585,7 +4306,7 @@ import { layoutColumns, packSlots } from "./layout/arrange.js";
 
       const backoffMs =
         attempt <= 3 ? 1200 * attempt : Math.min(8000, 1500 * attempt);
-      await sleep(backoffMs);
+      if (!await curInst.timers.wait("backoff", backoffMs)) return;
 
       const afterSleepInst = activeInstances.get(rid);
       if (afterSleepInst !== instRecord || (afterSleepInst.loadSeq || 0) !== startSeq ||
@@ -4609,11 +4330,14 @@ import { layoutColumns, packSlots } from "./layout/arrange.js";
     subEl,
     instRecord,
   ) {
+    const sequence = instRecord.loadSeq;
     destroyMediaEngine(instRecord);
     const HlsLib = await loadExternalLib(
       "Hls",
       "https://cdn.jsdelivr.net/npm/hls.js@1.5.15/dist/hls.min.js",
     );
+    // 等待库加载期间可能换过线路，旧请求不能给新播放器绑定卡顿恢复任务。
+    if (activeInstances.get(instRecord.roomId) !== instRecord || instRecord.loadSeq !== sequence) return;
     if (HlsLib && HlsLib.isSupported()) {
       const hls = new HlsLib({
         enableWorker: true,
@@ -4634,17 +4358,9 @@ import { layoutColumns, packSlots } from "./layout/arrange.js";
       });
       instRecord.hls = hls;
 
-      let stallRecoverTimer = null;
-      const clearStallTimer = () => {
-        if (stallRecoverTimer) {
-          clearTimeout(stallRecoverTimer);
-          stallRecoverTimer = null;
-        }
-      };
-
+      const clearStallTimer = () => instRecord.timers.cancel("hlsStall");
       const onWaiting = () => {
-        clearStallTimer();
-        stallRecoverTimer = setTimeout(() => {
+        instRecord.timers.after("hlsStall", 1800, () => {
           if (!videoEl || instRecord.hls !== hls) return;
           if (
             Number.isFinite(hls.liveSyncPosition) &&
@@ -4655,7 +4371,7 @@ import { layoutColumns, packSlots } from "./layout/arrange.js";
               videoEl.play().catch(() => { });
             } catch (_) { }
           }
-        }, 1800);
+        });
       };
 
       const onPlaying = () => {
@@ -4703,10 +4419,6 @@ import { layoutColumns, packSlots } from "./layout/arrange.js";
             } catch (_) { }
           }
 
-          if (instRecord.bufferTimer) {
-            clearTimeout(instRecord.bufferTimer);
-            instRecord.bufferTimer = null;
-          }
           instRecord.statusText = "线路异常";
           try {
             hls.destroy();
@@ -4928,10 +4640,10 @@ import { layoutColumns, packSlots } from "./layout/arrange.js";
     instRecord.loadedAudioOnly = null;
     instRecord.isHandlingDisconnect = false;
 
-    if (instRecord.stallWatchdogTimer) {
-      clearInterval(instRecord.stallWatchdogTimer);
-      instRecord.stallWatchdogTimer = null;
-    }
+    // 切流只撤销媒体任务，弹幕连接随房间而非画质变化。
+    instRecord.timers.cancel("backoff");
+    instRecord.timers.cancel("stream");
+    instRecord.timers.cancel("watchdog");
 
     // 切流前立即卸载旧引擎，释放 <video> 上的旧 MediaSource
     destroyMediaEngine(instRecord);
@@ -4943,7 +4655,7 @@ import { layoutColumns, packSlots } from "./layout/arrange.js";
 
     try {
       if (delayMs > 0) {
-        await sleep(delayMs);
+        if (!await instRecord.timers.wait("stream", delayMs)) return;
         if (!activeInstances.has(rid) || instRecord.loadSeq !== loadSeq) return;
       }
 
@@ -4984,21 +4696,18 @@ import { layoutColumns, packSlots } from "./layout/arrange.js";
       applyRoomAudioState(rid);
 
       const startStreamWatchdog = () => {
-        if (instRecord.stallWatchdogTimer) {
-          clearInterval(instRecord.stallWatchdogTimer);
-        }
         let lastTime = Number(videoEl.currentTime) || 0;
         let stalledSec = 0;
         let healthySec = 0;
 
-        instRecord.stallWatchdogTimer = setInterval(async () => {
+        instRecord.timers.every("watchdog", 2000, async () => {
           const curInst = activeInstances.get(rid);
           if (
             !curInst ||
             curInst !== instRecord ||
             curInst.loadSeq !== loadSeq
           ) {
-            clearInterval(instRecord.stallWatchdogTimer);
+            instRecord.timers.cancel("watchdog");
             return;
           }
           if (curInst.isHandlingDisconnect || curInst.isLoadingStream) return;
@@ -5026,16 +4735,14 @@ import { layoutColumns, packSlots } from "./layout/arrange.js";
           stalledSec += 2;
           const timeoutSec = curTime <= 0 ? 12 : 6;
           if (stalledSec >= timeoutSec) {
-            clearInterval(curInst.stallWatchdogTimer);
-            curInst.stallWatchdogTimer = null;
-            if (curInst.bufferTimer) clearTimeout(curInst.bufferTimer);
+            curInst.timers.cancel("watchdog");
             curInst.statusText = "画面卡顿";
             await handleStreamDisconnectOrError(
               rid,
               `[${currentFormatTag} · ${activeLineLabel}] ${curTime <= 0 ? "连接超时" : "画面卡顿停滞"}`,
             );
           }
-        }, 2000);
+        });
       };
 
       if (streamInfo.proto === "http_stream") {
@@ -5087,11 +4794,11 @@ import { layoutColumns, packSlots } from "./layout/arrange.js";
                 subEl,
                 instRecord,
               );
+              if (activeInstances.get(rid) !== instRecord || instRecord.loadSeq !== loadSeq) return;
               videoEl.play().catch(() => { });
               return;
             }
 
-            if (instRecord.bufferTimer) clearTimeout(instRecord.bufferTimer);
             instRecord.statusText = "线路异常";
             const codeMsg = errInfo?.code ? ` (${errInfo.code})` : "";
             await handleStreamDisconnectOrError(
@@ -5115,6 +4822,7 @@ import { layoutColumns, packSlots } from "./layout/arrange.js";
         );
       }
 
+      if (activeInstances.get(rid) !== instRecord || instRecord.loadSeq !== loadSeq) return;
       startStreamWatchdog();
 
       await videoEl.play().catch((err) => {
@@ -5133,7 +4841,6 @@ import { layoutColumns, packSlots } from "./layout/arrange.js";
 
     } catch (err) {
       if (!activeInstances.has(rid) || instRecord.loadSeq !== loadSeq) return;
-      if (instRecord.bufferTimer) clearTimeout(instRecord.bufferTimer);
       instRecord.statusText = "线路不可用";
       // 本次加载已失败，先释放同一线路的请求标记，避免挡住重试。
       instRecord.isLoadingStream = false;
@@ -5314,10 +5021,7 @@ import { layoutColumns, packSlots } from "./layout/arrange.js";
     const inst = activeInstances.get(rid);
     if (!inst || inst.wsDestroyed || inst.ws || inst.wsConnecting) return;
 
-    if (inst.wsRetryTimer) {
-      clearTimeout(inst.wsRetryTimer);
-      inst.wsRetryTimer = null;
-    }
+    inst.timers.cancel("wsRetry");
 
     const seq = (inst.wsSeq = (inst.wsSeq || 0) + 1);
     inst.wsConnecting = true;
@@ -5329,7 +5033,7 @@ import { layoutColumns, packSlots } from "./layout/arrange.js";
 
     try {
       if (delayMs > 0) {
-        await sleep(delayMs);
+        if (!await inst.timers.wait("wsDelay", delayMs)) return;
         if (isStale()) return;
       }
 
@@ -5389,12 +5093,11 @@ import { layoutColumns, packSlots } from "./layout/arrange.js";
             key: token,
           }),
         );
-        clearInterval(inst.wsHeartbeat);
-        inst.wsHeartbeat = setInterval(() => {
+        inst.timers.every("heartbeat", 30000, () => {
           if (inst.ws === ws && ws.readyState === WebSocket.OPEN) {
             ws.send(buildWsPacket(2));
           }
-        }, 30000);
+        });
       };
 
       ws.onmessage = (ev) => {
@@ -5410,8 +5113,7 @@ import { layoutColumns, packSlots } from "./layout/arrange.js";
           activeRoomWsMap.delete(realId);
         }
         if (inst.ws === ws) {
-          clearInterval(inst.wsHeartbeat);
-          inst.wsHeartbeat = null;
+          inst.timers.cancel("heartbeat");
           inst.ws = null;
           if (!isStale()) {
             connectRoomDanmakuWs(rid, 3000);
@@ -5422,11 +5124,7 @@ import { layoutColumns, packSlots } from "./layout/arrange.js";
       if (activeInstances.get(rid) === inst && inst.wsSeq === seq) {
         inst.wsConnecting = false;
         if (!isStale()) {
-          clearTimeout(inst.wsRetryTimer);
-          inst.wsRetryTimer = setTimeout(() => {
-            inst.wsRetryTimer = null;
-            connectRoomDanmakuWs(rid, 0);
-          }, 5000);
+          inst.timers.after("wsRetry", 5000, () => connectRoomDanmakuWs(rid, 0));
         }
       }
     }
@@ -5501,8 +5199,7 @@ import { layoutColumns, packSlots } from "./layout/arrange.js";
   function clearInterruption(id) {
     const entry = interruptions.get(id);
     if (!entry) return;
-    clearTimeout(entry.timer);
-    clearTimeout(entry.retry);
+    entry.timers.clearAll();
     interruptions.delete(id);
     syncComposer();
   }
@@ -5516,40 +5213,40 @@ import { layoutColumns, packSlots } from "./layout/arrange.js";
   }
 
   function scheduleReplacement(id, entry) {
-    clearTimeout(entry.timer);
+    entry.timers.cancel("replacement");
     if (!director.mode || director.failover === "hold" || !mainSelected(id) || director.locked.includes(id)) return;
     const delay = director.failover === "now" ? 0 : director.seconds * 1000;
-    entry.timer = setTimeout(() => {
+    const remaining = Math.max(0, entry.start + delay - Date.now());
+    entry.timers.after("replacement", remaining, () => {
       if (interruptions.get(id) !== entry || !director.mode || !mainSelected(id) || director.locked.includes(id)) return;
       const next = replacementSlot();
       if (next) swapSlots(id, next);
-    }, Math.max(0, entry.start + delay - Date.now()));
+    });
   }
 
   function markInterrupted(id, offline = false, checking = false) {
     let entry = interruptions.get(id);
     if (!entry) {
-      entry = { start: Date.now(), wasMain: !!director.mode && mainSelected(id) };
+      entry = { timers: createTimers(), start: Date.now(), wasMain: !!director.mode && mainSelected(id) };
       interruptions.set(id, entry);
       syncComposer();
     }
     if (!checking) scheduleReplacement(id, entry);
-    if (!offline || entry.retry || !director.mode || !(entry.wasMain || mainSelected(id))) return;
+    if (!offline || entry.offline || !director.mode || !(entry.wasMain || mainSelected(id))) return;
     entry.offline = true;
     const retry = async () => {
       try {
         const info = await fetchRoomInfo(id);
         if (interruptions.get(id) !== entry) return;
         if (Number(info?.live_status) === 1) {
-          entry.retry = null;
           entry.offline = false;
           loadStreamIntoInstance(id, true, 0);
           return;
         }
       } catch (_) { }
-      if (interruptions.get(id) === entry) entry.retry = setTimeout(retry, 30000);
+      if (interruptions.get(id) === entry) entry.timers.after("retry", 30000, retry);
     };
-    entry.retry = setTimeout(retry, 30000);
+    entry.timers.after("retry", 30000, retry);
   }
 
   function mainLayout() {
@@ -5934,7 +5631,7 @@ import { layoutColumns, packSlots } from "./layout/arrange.js";
         activeInstances.set(
           id,
           Object.assign(
-            { roomId: id, reconnectAttempts: 0, isHandlingDisconnect: false },
+            { roomId: id, timers: createTimers(), reconnectAttempts: 0, isHandlingDisconnect: false },
             ui,
           ),
         );
@@ -8525,7 +8222,7 @@ import { layoutColumns, packSlots } from "./layout/arrange.js";
     listen: "保留纯音频", replace: "完全替换", merge: "合并观看", background: "额外直播转纯音频",
   };
   const sceneKeys = Object.keys(sceneFields);
-  const sceneLibrary = state.scenes ||= [];
+  const sceneLibrary = state.scenes;
   const sceneById = id => sceneLibrary.find(item => item.id === id);
   const copyFields = (obj, keys) => Object.fromEntries(keys
     .filter(key => obj[key] !== undefined).map(key => [key, structuredClone(obj[key])]));
@@ -9075,9 +8772,9 @@ import { layoutColumns, packSlots } from "./layout/arrange.js";
         });
       }
     }
-    const timer = setInterval(update, 80);
+    pageTimers.every("meters", 80, update);
     stopMixerMeters = () => {
-      clearInterval(timer);
+      pageTimers.cancel("meters");
       busTap?.close();
       cards.forEach(release);
       stopMixerMeters = null;
@@ -10476,11 +10173,13 @@ import { layoutColumns, packSlots } from "./layout/arrange.js";
         resizer.classList.remove("dragging");
         resizer.removeEventListener("pointermove", onMove);
         resizer.removeEventListener("pointerup", onUp);
+        resizer.removeEventListener("pointercancel", onUp);
         saveState();
       };
 
       resizer.addEventListener("pointermove", onMove);
       resizer.addEventListener("pointerup", onUp);
+      resizer.addEventListener("pointercancel", onUp);
     });
 
     document.addEventListener("click", (e) => {
