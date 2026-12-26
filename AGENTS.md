@@ -39,7 +39,7 @@
 | 启动与设置 | [页面骨架](src/ui/shell.js) `injectStylesAndMountShell()`、[设置](src/ui/settings.js) |
 | 画面挂载和移除 | [舞台同步](src/layout/grid.js) `syncGridSlots()`、[常规预设](src/layout/classic.js) |
 | 关注分页 | [关注面板](src/ui/rooms/following.js) `renderFollowingTab()`、[子页入口](src/ui/rooms/tabs.js) |
-| 切流或切换纯音频 | [直播加载](src/player/live/stream.js) `loadStreamIntoInstance()`、[实例](src/player/live/index.js)、[混音面板](src/ui/mixer.js) |
+| 切流或切换纯音频 | [直播加载](src/player/live/stream.js) `loadStreamIntoInstance()`、[实例](src/player/live/index.js)、[混音面板](src/ui/mixer.js)、[切流测试](tests/stream.test.js) |
 | 主站解析与嵌入切换 | [直接播放](src/player/vod/playback.js) `startVodDashPlayback()`、[主站卡片](src/player/vod/tile.js) |
 | 开播提示与通知音 | [通知](src/ui/notifications.js) `triggerLiveStartAlert()`、[提醒列表](src/ui/rooms/alerts.js) |
 | 弹幕输入与表情 | [弹幕面板](src/ui/danmaku.js) `syncComposer()`、[弹窗](src/ui/popups.js) |

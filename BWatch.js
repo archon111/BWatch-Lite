@@ -4068,7 +4068,7 @@
       const sPref = getStreamPref(rid);
       const targetQn = Number(sPref.qn || state.defaultQn || 1e4);
       const roomAudioOnly = isRoomAudioOnly(rid);
-      const requestKey = `${targetQn}_${roomAudioOnly ? 1 : 0}`;
+      const requestKey = `${targetQn}_${roomAudioOnly ? 1 : 0}_${sPref.lineIdx}`;
       if (!forceReload && instRecord.loadedQn === targetQn && instRecord.loadedAudioOnly === roomAudioOnly && (instRecord.player || instRecord.hls)) {
         return;
       }
@@ -4076,6 +4076,7 @@
         return;
       }
       const loadSeq = instRecord.loadSeq = (instRecord.loadSeq || 0) + 1;
+      const isCurrent = () => activeInstances.get(rid) === instRecord && instRecord.loadSeq === loadSeq;
       instRecord.isLoadingStream = true;
       instRecord.inFlightAudioOnly = roomAudioOnly;
       instRecord.inFlightKey = requestKey;
@@ -4093,10 +4094,10 @@
       try {
         if (delayMs > 0) {
           if (!await instRecord.timers.wait("stream", delayMs)) return;
-          if (!activeInstances.has(rid) || instRecord.loadSeq !== loadSeq) return;
+          if (!isCurrent()) return;
         }
         const streamInfo = await fetchPlayStream(rid, targetQn, state);
-        if (!activeInstances.has(rid) || instRecord.loadSeq !== loadSeq) return;
+        if (!isCurrent()) return;
         instRecord.loadedQn = streamInfo.currentQn;
         instRecord.loadedAudioOnly = roomAudioOnly;
         instRecord.streamInfo = streamInfo;
@@ -4119,7 +4120,7 @@
             "mpegts",
             "https://cdn.jsdelivr.net/npm/mpegts.js@1.7.3/dist/mpegts.min.js"
           );
-          if (!activeInstances.has(rid) || instRecord.loadSeq !== loadSeq) return;
+          if (!isCurrent()) return;
           const player = MpegtsLib.createPlayer(
             {
               type: streamInfo.fmtName === "fmp4" ? "mp4" : "flv",
@@ -4143,8 +4144,7 @@
           player.on(
             MpegtsLib.Events.ERROR,
             async (errType, errDetail, errInfo) => {
-              if (!activeInstances.has(rid) || instRecord.loadSeq !== loadSeq)
-                return;
+              if (!isCurrent() || instRecord.player !== player) return;
               if (!fellBackToHls && errDetail === "FormatUnsupported" && streamInfo.fallbackHlsUrl) {
                 fellBackToHls = true;
                 currentFormatTag = "HLS/FALLBACK";
@@ -4157,7 +4157,7 @@
                   subEl,
                   instRecord
                 );
-                if (activeInstances.get(rid) !== instRecord || instRecord.loadSeq !== loadSeq) return;
+                if (!isCurrent()) return;
                 videoEl.play().catch(() => {
                 });
                 return;
@@ -4183,7 +4183,7 @@
             instRecord
           );
         }
-        if (activeInstances.get(rid) !== instRecord || instRecord.loadSeq !== loadSeq) return;
+        if (!isCurrent()) return;
         startStreamWatchdog({
           activeInstances,
           rid,
@@ -4195,6 +4195,7 @@
           handleStreamDisconnectOrError
         });
         await videoEl.play().catch((err) => {
+          if (!isCurrent()) return;
           if (err && err.name === "NotAllowedError") {
             centerEl.dataset.autoplayBlocked = "1";
             centerEl.style.display = "flex";
@@ -4203,11 +4204,11 @@
             console.warn(`[BWatch] 房间 ${roomId} 播放启动异常:`, err);
           }
         });
-        if (centerEl.dataset.autoplayBlocked !== "1") {
+        if (isCurrent() && centerEl.dataset.autoplayBlocked !== "1") {
           updateTileAudioOnlyVisual(rid);
         }
       } catch (err) {
-        if (!activeInstances.has(rid) || instRecord.loadSeq !== loadSeq) return;
+        if (!isCurrent()) return;
         instRecord.statusText = "线路不可用";
         instRecord.isLoadingStream = false;
         await handleStreamDisconnectOrError(rid, `加载失败: ${err.message}`);

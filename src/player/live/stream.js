@@ -21,7 +21,8 @@ export function createLiveStream({
     const sPref = getStreamPref(rid);
     const targetQn = Number(sPref.qn || state.defaultQn || 10000);
     const roomAudioOnly = isRoomAudioOnly(rid);
-    const requestKey = `${targetQn}_${roomAudioOnly ? 1 : 0}`;
+    // 相同画质的不同线路也是不同请求，不能把正在切换的线路合并掉。
+    const requestKey = `${targetQn}_${roomAudioOnly ? 1 : 0}_${sPref.lineIdx}`;
 
     if (
       !forceReload &&
@@ -37,6 +38,7 @@ export function createLiveStream({
     }
 
     const loadSeq = (instRecord.loadSeq = (instRecord.loadSeq || 0) + 1);
+    const isCurrent = () => activeInstances.get(rid) === instRecord && instRecord.loadSeq === loadSeq;
     instRecord.isLoadingStream = true;
     instRecord.inFlightAudioOnly = roomAudioOnly;
     instRecord.inFlightKey = requestKey;
@@ -60,11 +62,11 @@ export function createLiveStream({
     try {
       if (delayMs > 0) {
         if (!await instRecord.timers.wait("stream", delayMs)) return;
-        if (!activeInstances.has(rid) || instRecord.loadSeq !== loadSeq) return;
+        if (!isCurrent()) return;
       }
 
       const streamInfo = await fetchPlayStream(rid, targetQn, state);
-      if (!activeInstances.has(rid) || instRecord.loadSeq !== loadSeq) return;
+      if (!isCurrent()) return;
 
       instRecord.loadedQn = streamInfo.currentQn;
       instRecord.loadedAudioOnly = roomAudioOnly;
@@ -104,7 +106,7 @@ export function createLiveStream({
           "mpegts",
           "https://cdn.jsdelivr.net/npm/mpegts.js@1.7.3/dist/mpegts.min.js",
         );
-        if (!activeInstances.has(rid) || instRecord.loadSeq !== loadSeq) return;
+        if (!isCurrent()) return;
 
         const player = MpegtsLib.createPlayer(
           {
@@ -130,8 +132,7 @@ export function createLiveStream({
         player.on(
           MpegtsLib.Events.ERROR,
           async (errType, errDetail, errInfo) => {
-            if (!activeInstances.has(rid) || instRecord.loadSeq !== loadSeq)
-              return;
+            if (!isCurrent() || instRecord.player !== player) return;
             if (
               !fellBackToHls &&
               errDetail === "FormatUnsupported" &&
@@ -148,7 +149,7 @@ export function createLiveStream({
                 subEl,
                 instRecord,
               );
-              if (activeInstances.get(rid) !== instRecord || instRecord.loadSeq !== loadSeq) return;
+              if (!isCurrent()) return;
               videoEl.play().catch(() => { });
               return;
             }
@@ -176,13 +177,14 @@ export function createLiveStream({
         );
       }
 
-      if (activeInstances.get(rid) !== instRecord || instRecord.loadSeq !== loadSeq) return;
+      if (!isCurrent()) return;
       startStreamWatchdog({
         activeInstances, rid, instRecord, loadSeq, getAudioPref, activeLineLabel,
         format: () => currentFormatTag, handleStreamDisconnectOrError,
       });
 
       await videoEl.play().catch((err) => {
+        if (!isCurrent()) return;
         if (err && err.name === "NotAllowedError") {
           centerEl.dataset.autoplayBlocked = "1";
           centerEl.style.display = "flex";
@@ -192,12 +194,12 @@ export function createLiveStream({
         }
       });
 
-      if (centerEl.dataset.autoplayBlocked !== "1") {
+      if (isCurrent() && centerEl.dataset.autoplayBlocked !== "1") {
         updateTileAudioOnlyVisual(rid);
       }
 
     } catch (err) {
-      if (!activeInstances.has(rid) || instRecord.loadSeq !== loadSeq) return;
+      if (!isCurrent()) return;
       instRecord.statusText = "线路不可用";
       // 本次加载已失败，先释放同一线路的请求标记，避免挡住重试。
       instRecord.isLoadingStream = false;
