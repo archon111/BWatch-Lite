@@ -2038,7 +2038,7 @@
     openSocket = (url) => new WebSocket(url)
   }) {
     const decoder = new TextDecoder();
-    const activeRoomWsMap = /* @__PURE__ */ new Map();
+    const owners = /* @__PURE__ */ new Map();
     function disconnectRoomDanmaku(inst) {
       inst.wsDestroyed = true;
       inst.wsSeq = (inst.wsSeq || 0) + 1;
@@ -2046,7 +2046,7 @@
       for (const key of ["heartbeat", "wsDelay", "wsRetry"]) inst.timers.cancel(key);
       const ws = inst.ws;
       if (!ws) return;
-      if (activeRoomWsMap.get(inst.wsRealId) === ws) activeRoomWsMap.delete(inst.wsRealId);
+      if (owners.get(inst.wsRealId) === inst) owners.delete(inst.wsRealId);
       inst.ws = null;
       closeSocket(ws);
     }
@@ -2078,11 +2078,8 @@
         if (isStale()) return;
         const json = await fetchDanmuInfo(qs);
         if (isStale()) return;
-        const prevGlobalWs = activeRoomWsMap.get(realId);
-        if (prevGlobalWs) {
-          closeSocket(prevGlobalWs);
-          activeRoomWsMap.delete(realId);
-        }
+        const previous = owners.get(realId);
+        if (previous && previous !== inst) disconnectRoomDanmaku(previous);
         const token = json.data?.token || "";
         const hostInfo = json.data?.host_list?.[0] || {
           host: "broadcastlv.chat.bilibili.com",
@@ -2095,9 +2092,10 @@
         inst.ws = ws;
         inst.wsRealId = realId;
         inst.wsConnecting = false;
-        activeRoomWsMap.set(realId, ws);
+        owners.set(realId, inst);
+        const isCurrent = () => !isStale() && inst.ws === ws && owners.get(realId) === inst;
         ws.onopen = () => {
-          if (isStale() || inst.ws !== ws || activeRoomWsMap.get(realId) !== ws) {
+          if (!isCurrent()) {
             ws.close();
             return;
           }
@@ -2119,17 +2117,14 @@
           });
         };
         ws.onmessage = (ev) => {
-          if (isStale() || inst.ws !== ws || activeRoomWsMap.get(realId) !== ws)
-            return;
-          if (ev.data instanceof ArrayBuffer) {
-            parseWsBuffer(ev.data, (packet) => handleDanmuCmd(packet, rid), decoder);
-          }
+          if (!isCurrent() || !(ev.data instanceof ArrayBuffer)) return;
+          return parseWsBuffer(ev.data, (packet) => {
+            if (isCurrent()) handleDanmuCmd(packet, rid);
+          }, decoder);
         };
         ws.onclose = () => {
-          if (activeRoomWsMap.get(realId) === ws) {
-            activeRoomWsMap.delete(realId);
-          }
           if (inst.ws === ws) {
+            if (owners.get(realId) === inst) owners.delete(realId);
             inst.timers.cancel("heartbeat");
             inst.ws = null;
             if (!isStale()) {
@@ -2331,7 +2326,9 @@
     }
     async function sendLiveDanmaku(roomId, msg, options = {}) {
       const realId = await resolveRealRoomId(roomId);
-      if (!canSendTo(roomId)) throw new Error("原直播间不可用，已暂停发送");
+      if (!canSendTo(roomId) || roomId !== getDmSendRoomId()) {
+        throw new Error("原直播间不可用或发送目标已切换，已暂停发送");
+      }
       return postDanmaku(realId, msg, options);
     }
     return { draft, canSendTo, getDmSendRoomId, updateDraft, sendLiveDanmaku };

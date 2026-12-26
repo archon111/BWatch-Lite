@@ -26,7 +26,9 @@ export function createComposer({ state, interruptions, resolveRealRoomId, postDa
 
   async function sendLiveDanmaku(roomId, msg, options = {}) {
     const realId = await resolveRealRoomId(roomId);
-    if (!canSendTo(roomId)) throw new Error("原直播间不可用，已暂停发送");
+    if (!canSendTo(roomId) || roomId !== getDmSendRoomId()) {
+      throw new Error("原直播间不可用或发送目标已切换，已暂停发送");
+    }
     return postDanmaku(realId, msg, options);
   }
 

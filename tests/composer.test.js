@@ -41,3 +41,11 @@ test("解析短号期间断流，文字与表情都不得发出", async () => {
   await assert.rejects(b, /暂停/);
   assert.deepEqual(app.sent, []);
 });
+
+test("等待表情房号时跟随目标切换，原房间仍在观看也要取消发送", async () => {
+  const app = setupComposer();
+  const pending = app.sendLiveDanmaku(1, "face", {dmType:1});
+  app.state.focusedRoomId = 2;
+  await assert.rejects(pending, /暂停/);
+  assert.deepEqual(app.sent, []);
+});

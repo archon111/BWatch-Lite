@@ -71,3 +71,28 @@ test("连接发起后移除房间，迟到的接口结果不再创建连接", as
   await pending;
   assert.equal(api.sockets.length, 0);
 });
+
+test("短号和真实号指向同一房间时，旧连接不能留下心跳或影响新连接", async () => {
+  const api = setupSockets();
+  await api.connectRoomDanmakuWs(1);
+  api.sockets[0].onopen();
+  await api.connectRoomDanmakuWs(2);
+  api.sockets[1].onopen();
+  assert.equal(api.clock.count(), 1);
+  assert.equal(api.sockets[0].readyState, 3);
+  api.disconnectRoomDanmaku(api.activeInstances.get(1));
+  api.clock.tick(30000);
+  assert.deepEqual(api.sent, [7,7,2]);
+});
+
+test("解压途中移除房间，旧连接的消息不能进入历史", async () => {
+  const api = setupSockets();
+  await api.connectRoomDanmakuWs(1);
+  const msg = frame(new TextEncoder().encode('{"cmd":"late"}'));
+  const data = frame(deflateSync(msg), 2).buffer;
+  const done = api.sockets[0].onmessage({data});
+  assert.ok(done instanceof Promise, "必须等解压完成后才能判断是否丢弃旧消息");
+  api.disconnectRoomDanmaku(api.activeInstances.get(1));
+  await done;
+  assert.deepEqual(api.received, []);
+});

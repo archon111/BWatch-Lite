@@ -192,6 +192,27 @@ def run(page):
 
     open_rooms(2, 2)
     click('[data-main-tab="danmaku"]')
+    page.wait_for_function("app.activeInstances.get(1).ws && app.activeInstances.get(2).ws")
+    evaluate("""async () => {
+      const meta = [];
+      meta[15] = {extra:{id_str:"same"}};
+      const body = new TextEncoder().encode(JSON.stringify({cmd:"DANMU_MSG",info:[meta,"sample"]}));
+      const bytes = new Uint8Array(body.length + 16);
+      const view = new DataView(bytes.buffer);
+      view.setUint32(0, bytes.length);
+      view.setUint16(4, 16);
+      view.setUint32(8, 5);
+      bytes.set(body, 16);
+      for (const id of [1,1,2]) {
+        await app.activeInstances.get(id).ws.onmessage({data:bytes.buffer});
+      }
+    }""")
+    page.wait_for_selector("#bw-dm-list .bw-dm-text")
+    assert page.locator("#bw-dm-list .bw-dm-text").all_text_contents() == ["sample"]
+    click('[data-dm-scope="all"]')
+    assert page.locator("#bw-dm-list .bw-dm-text").all_text_contents() == ["sample", "sample"]
+    click("#bw-dm-sc-toggle")
+    assert page.locator("#bw-dm-list .bw-dm-text").count() == 0
     page.select_option("#bw-dm-send-room-select", "1")
     page.fill("#bw-dm-input", "offline draft")
     evaluate("void app.handleStreamDisconnectOrError(1, 'offline test')")

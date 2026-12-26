@@ -6,7 +6,7 @@ export function createRoomSockets({
   handleDanmuCmd, getCurrentUserUid, openSocket = url => new WebSocket(url),
 }) {
   const decoder = new TextDecoder();
-  const activeRoomWsMap = new Map(); // realId -> WebSocket
+  const owners = new Map(); // 真实房间号 → 同时持有连接和心跳任务的实例
 
   function disconnectRoomDanmaku(inst) {
     inst.wsDestroyed = true;
@@ -15,7 +15,7 @@ export function createRoomSockets({
     for (const key of ["heartbeat", "wsDelay", "wsRetry"]) inst.timers.cancel(key);
     const ws = inst.ws;
     if (!ws) return;
-    if (activeRoomWsMap.get(inst.wsRealId) === ws) activeRoomWsMap.delete(inst.wsRealId);
+    if (owners.get(inst.wsRealId) === inst) owners.delete(inst.wsRealId);
     inst.ws = null;
     closeSocket(ws);
   }
@@ -55,12 +55,8 @@ export function createRoomSockets({
       const json = await fetchDanmuInfo(qs);
       if (isStale()) return;
 
-      // 全局兜底：同一真实房间号只允许保留 1 条活跃 WS
-      const prevGlobalWs = activeRoomWsMap.get(realId);
-      if (prevGlobalWs) {
-        closeSocket(prevGlobalWs);
-        activeRoomWsMap.delete(realId);
-      }
+      const previous = owners.get(realId);
+      if (previous && previous !== inst) disconnectRoomDanmaku(previous);
 
       const token = json.data?.token || "";
       const hostInfo = json.data?.host_list?.[0] || {
@@ -75,10 +71,11 @@ export function createRoomSockets({
       inst.ws = ws;
       inst.wsRealId = realId;
       inst.wsConnecting = false;
-      activeRoomWsMap.set(realId, ws);
+      owners.set(realId, inst);
+      const isCurrent = () => !isStale() && inst.ws === ws && owners.get(realId) === inst;
 
       ws.onopen = () => {
-        if (isStale() || inst.ws !== ws || activeRoomWsMap.get(realId) !== ws) {
+        if (!isCurrent()) {
           ws.close();
           return;
         }
@@ -101,18 +98,16 @@ export function createRoomSockets({
       };
 
       ws.onmessage = (ev) => {
-        if (isStale() || inst.ws !== ws || activeRoomWsMap.get(realId) !== ws)
-          return;
-        if (ev.data instanceof ArrayBuffer) {
-          parseWsBuffer(ev.data, packet => handleDanmuCmd(packet, rid), decoder);
-        }
+        if (!isCurrent() || !(ev.data instanceof ArrayBuffer)) return;
+        return parseWsBuffer(ev.data, packet => {
+          // 解压会异步等待，收到帧时的连接可能已被关闭或替换。
+          if (isCurrent()) handleDanmuCmd(packet, rid);
+        }, decoder);
       };
 
       ws.onclose = () => {
-        if (activeRoomWsMap.get(realId) === ws) {
-          activeRoomWsMap.delete(realId);
-        }
         if (inst.ws === ws) {
+          if (owners.get(realId) === inst) owners.delete(realId);
           inst.timers.cancel("heartbeat");
           inst.ws = null;
           if (!isStale()) {
