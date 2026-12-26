@@ -8,6 +8,7 @@
 2. 在 [createFollowingPager](../src/rooms/following.js) 查看 `page`、`loading` 和 `hasMore`。[fetchFollowingPage](../src/api/rooms.js) 每次请求 10 条。接口明确返回 `has_more` 时优先用它，否则再看总页数。原始页为空就停止。
 3. 第一页返回 A，第二页返回 A、B，只有 B 会追加。失败时保留页码，点重试仍取第二页。整页没有新增时停止自动翻页，如果还有后续页，仍可手动继续。退出后旧请求的结果会被丢弃。
 4. 在 [分页测试](../tests/following.test.js) 修改模拟返回顺序，用 `node --test tests/following.test.js` 看断言。浏览器里的自动触发由 [离线回归](../tests/director_browser.py) 单独检查。
+5. 若点击一次“关注开播”却发起两次首页请求，先看[子页入口](../src/ui/rooms/tabs.js)的 `bindRoomSubEvents`。顶部按钮由此处统一绑定，关注页保留卡片并更新顶部内容时无需再次绑定。
 
 后台的“全部关注”提醒沿用原来的抽样范围，每轮只读关注第一页。收藏与正在观看的房间另走批量状态查询。要排查漏提醒，先区分这两条路径。
 
