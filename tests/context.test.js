@@ -10,6 +10,21 @@ const read = path => readFileSync(path, "utf8");
 const make = (options = {}) => snapshot("layout", { ...state, read, ...options });
 const edit = transform => path => path === "src/main.js" ? transform(read(path)) : read(path);
 
+test("第二阶段资料按职责隔离，不读取本地数据", () => {
+  for (const [name, fn, check] of [
+    ["config", "createState", "pairDirection"],
+    ["storage", "createSettingsStore", "store.flush()"],
+    ["vod-storage", "createVodStorage", "loadVodProgressSec"],
+    ["timers", "createTimers", "restartMonitor"],
+  ]) {
+    const text = snapshot(name, { ...state, read });
+    assert.ok(text.includes("export function " + fn), name);
+    assert.ok(text.includes(check) && text.includes("assert."), name);
+    assert.ok(!text.includes("function packSlots") && !text.includes("function updateMixer"));
+    assert.ok(Array.from(text).length <= 12000);
+  }
+});
+
 test("只读布局白名单，标出状态、代码与未验证范围", () => {
   const paths = new Set();
   const md = make({read: path => { paths.add(path); return read(path); }});

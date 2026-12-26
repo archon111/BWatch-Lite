@@ -31,7 +31,8 @@ B站多路直播导播台（入口：https://live.bilibili.com/bwatch），支�
 
 - [维护导航](AGENTS.md) 按问题定位源码和测试，适合开发者及能读取仓库的助手。
 - [手动维护教程](docs/maintenance.md) 用三屏布局演示打断点、修改、验证和把油猴里的临时修复带回源码。
-- 纯聊天模型可用 `npm run context -- layout` 生成本地布局资料，分享前自行检查。当前只支持布局，不会自动上传。
+- [设置与定时器排错](docs/state-and-timers.md) 介绍旧配置、主站续播、延迟写入以及如何检查定时器重复运行。
+- 纯聊天模型可用 `npm run context -- layout` 生成本地布局资料，或将 `layout` 换成 `config`、`storage`、`vod-storage`、`timers`。分享前自行检查，工具不会自动上传。
 
 ## 离线回归测试
 
