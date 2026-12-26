@@ -4,7 +4,7 @@
 
 ## 练习一　滚动后列表为什么没有变长
 
-1. 从 [renderFollowingTab](../src/main.js) 的 `loadMore` 打断点。按钮和滚动观察器共用它。观察器的参照物是侧栏滚动容器，距底部 160 像素就能触发。
+1. 从 [renderFollowingTab](../src/ui/rooms/following.js) 的 `loadMore` 打断点。按钮和滚动观察器共用它。观察器的参照物是侧栏滚动容器，距底部 160 像素就能触发。
 2. 在 [createFollowingPager](../src/rooms/following.js) 查看 `page`、`loading` 和 `hasMore`。[fetchFollowingPage](../src/api/rooms.js) 每次请求 10 条。接口明确返回 `has_more` 时优先用它，否则再看总页数。原始页为空就停止。
 3. 第一页返回 A，第二页返回 A、B，只有 B 会追加。失败时保留页码，点重试仍取第二页。整页没有新增时停止自动翻页，如果还有后续页，仍可手动继续。退出后旧请求的结果会被丢弃。
 4. 在 [分页测试](../tests/following.test.js) 修改模拟返回顺序，用 `node --test tests/following.test.js` 看断言。浏览器里的自动触发由 [离线回归](../tests/director_browser.py) 单独检查。

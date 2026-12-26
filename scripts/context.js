@@ -34,8 +34,10 @@ function excerpt({lines, code}, { file, block, symbols = [] }) {
   for (const marker of markers) {
     if (code.split(marker).length !== 2) throw Error(file + " 缺失或重复：" + marker);
   }
-  // 打包器可能给重名函数加后缀，因此原文也要忽略缩进再检查一次。
-  const match = block ? lines.flatMap((line, i) => line.trimStart().startsWith(block.trim()) ? [i] : []) : [0];
+  // 打包器可能给重名函数加后缀。原文中嵌套的同名函数也算歧义。
+  const prefix = block?.trim().replace(/^export /, "");
+  const match = block ? lines.flatMap((line, i) =>
+    line.trimStart().replace(/^export /, "").startsWith(prefix) ? [i] : []) : [0];
   if (match.length !== 1) throw Error(file + " 缺失或重复：" + block);
   const start = match[0];
   let end = lines.length;

@@ -21,6 +21,26 @@ MOCK = """
   };
   window.app = {state, director, activeInstances, interruptions, markInterrupted,
     restartChecks, showInAppLiveBanner, saveState, syncMixTimer, startHlsPlayback,
+    checkBalance() {
+      // The mixer samples even when its panel is closed. Never play any sound.
+      const ctx = new OfflineAudioContext(2, 2048, 44100);
+      const source = {gainNode:ctx.createGain(), autoGain:ctx.createGain(), video:{readyState:3}};
+      const previous = activeInstances.get(1), oldCtx = audioCtx, auto = state.autoLevel;
+      try {
+        audioCtx = {state:"running", currentTime:0};
+        activeInstances.set(1, source);
+        state.autoLevel = true;
+        updateMixer();
+        if (source.mixTap?.readDb() !== -Infinity) return false;
+        source.video.paused = true;
+        updateMixer();
+        return source.mixTap === null;
+      } finally {
+        activeInstances.set(1, previous);
+        audioCtx = oldCtx;
+        state.autoLevel = auto;
+      }
+    },
     mockVideoTile() {
       const original = startVodDashPlayback;
       startVodDashPlayback = () => {};
@@ -29,7 +49,7 @@ MOCK = """
     },
     clearInterruption, addWatchingRoom, removeWatchingRoom, syncGridSlots,
     handleStreamDisconnectOrError, handleWatchedRoomOffline, checkLiveStatusChanges,
-    renderSidebarContent, directorBoxes};
+    renderSidebarContent, directorBoxes: getStageBoxes};
 """
 SOURCE = RELEASE.replace(MOUNT, MOCK)
 URL = "https://bwatch.invalid/bwatch"
@@ -238,6 +258,7 @@ def run(page):
     }""")
     open_rooms(1, 1, evaluate("window.saved"))
     assert evaluate("app.state.sidebarWidth === 422 && app.director.layoutByCount[2].mode === 'vertical'")
+    assert evaluate("app.checkBalance()")
     assert evaluate("""() => {
       for (let i=0; i<6; i++) {
         app.state.notifyIntervalSec = i%2 ? 20 : 60;
@@ -408,6 +429,66 @@ def run(page):
                 Math.abs(boxes.reduce((sum,r) => sum+r[2]*r[3],0)-10000)<0.01;
             }""")
         poll({n: 0})
+    # Grid edits seed the first canvas. Later changes belong to one mode only.
+    open_rooms(2, 2)
+    click('[data-arrange="horizontal"]')
+    click('[data-do="grid"]')
+    assert evaluate("app.director.mode") == "grid"
+    original = evaluate("app.directorBoxes()")
+    def resize_tile(dx, dy):
+        grip = page.locator('[data-stage-slot="1"] .bw-size').bounding_box()
+        x, y = grip["x"] + 8, grip["y"] + 8
+        page.mouse.move(x, y)
+        page.mouse.down()
+        page.mouse.move(x + dx, y + dy, steps=4)
+        page.mouse.up()
+
+    # The grip may be on the outermost edge. Keep the release inside both browsers.
+    resize_tile(-60, -50)
+    grid = evaluate("app.directorBoxes()")
+    assert grid != original
+    click('[data-do="canvas"]')
+    assert evaluate("app.director.mode") == "canvas"
+    assert evaluate("app.directorBoxes()") == grid
+    resize_tile(-80, -60)
+    canvas = evaluate("app.directorBoxes()")
+    assert canvas != grid and canvas["2"] == grid["2"]
+    click('[data-do="multi"]')
+    check([1, 2], 2)
+    click('[data-do="grid"]')
+    assert evaluate("app.directorBoxes()") == grid
+    click('[data-do="canvas"]')
+    assert evaluate("app.directorBoxes()") == canvas
+    evaluate("window.dispatchEvent(new Event('pagehide'))")
+    open_rooms(0, 0, evaluate("window.saved"))
+    assert evaluate("app.directorBoxes()") == canvas
+    click('[data-do="grid"]')
+    assert evaluate("app.directorBoxes()") == grid
+    click('[data-do="multi"]')
+    check([1, 2], 2)
+    assert evaluate("getComputedStyle(document.querySelector('[data-stage-slot]')).position") == "absolute"
+    click('[data-preset-id="auto"]')
+    assert evaluate("getComputedStyle(document.querySelector('#bw-grid')).display") == "grid"
+    click('[data-do="multi"]')
+    check([1, 2], 2)
+
+    for dock in ["right", "top", "bottom", "left"]:
+        click(f'[data-set-dock="{dock}"]')
+        assert page.get_attribute("#bw-app", "data-dock") == dock
+    click("#bw-btn-collapse")
+    assert page.get_attribute("#bw-app", "data-collapsed") == "1"
+    click('[data-main-tab="rooms"]')
+    assert page.get_attribute("#bw-app", "data-collapsed") == "0"
+    for tab, selector in [("add", "#bw-add-room-input"), ("alerts", "#bw-alert-clear"),
+                          ("quick", "[data-quick-sub=vod]"), ("saved", "#bw-room-filter")]:
+        click(f'[data-room-sub="{tab}"]')
+        page.wait_for_selector(selector)
+    click('[data-room-sub="quick"]')
+    click('[data-quick-sub="vod"]')
+    page.wait_for_selector("#bw-vod-search-input")
+    click('[data-quick-sub="rooms"]')
+    assert page.locator("[data-qk-close]").count() == 2
+
     # Scene tests operate through the same controls as a user. All sources are synthetic.
     def scene(action):
         click(f'[data-scene="{action}"]')

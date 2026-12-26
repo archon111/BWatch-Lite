@@ -2,7 +2,7 @@
 
 ## 先认识文件
 
-油猴安装和更新的文件是 [BWatch.js](../BWatch.js)。[入口](../src/main.js)在普通直播页挂一个按钮，仅在导播页初始化界面和监控。[布局模块](../src/layout/arrange.js)只接收数字、画面标识和偏好，不操作 DOM。设置、保存和任务清理见[第二阶段教程](state-and-timers.md)。请求、直播间和弹幕见[第三阶段教程](rooms-and-danmaku.md)。其余业务按[导航](../AGENTS.md)搜函数名。
+油猴安装和更新的文件是 [BWatch.js](../BWatch.js)。[入口](../src/main.js)在普通直播页挂一个按钮，仅在导播页初始化界面和监控。[布局模块](../src/layout/arrange.js)只接收数字、画面标识和偏好，不操作 DOM。按需阅读[配置与计时](state-and-timers.md)、[接口与弹幕](rooms-and-danmaku.md)、[导播、场景与面板](director-and-scenes.md)，其余业务按[导航](../AGENTS.md)搜函数名。
 
 在有 Git 的检出目录使用 Node.js 20 或以上版本。首次执行 `npm ci` 安装锁定的开发依赖。Windows 如遇 PowerShell 限制，可用 `npm.cmd` 替代 `npm`。使用 `npm run check:build` 只读比较源码与成品。当它报不一致时，先通过 `git status --short` 和 `git diff -- src BWatch.js` 分清哪边有临时修改，备份后再构建。
 
@@ -10,9 +10,9 @@
 
 假设三路主屏排两列，点击“等大居中”却依然靠左。打开浏览器开发工具，在调试器中搜索 `packSlots`。多个地方会请求布局，包括缩略图。看调用栈，优先检查由 `directorBoxes` 发起、含三路主屏的那次调用。
 
-1. 在 `setMainLayout` 观察 `lastRow` 是否为 `center`，以及保存偏好的键是否等于当前主屏数。如果选项本身没出现，先检查 `updateLayoutPicker` 中的余数条件。排满的最后一行没有对齐按钮。
+1. 在[导播面板](../src/ui/director.js)的 `setMainLayout` 观察 `lastRow` 是否为 `center`，以及保存偏好的键是否等于当前主屏数。如果选项本身没出现，先检查 `updateLayoutPicker` 中的余数条件。排满的最后一行没有对齐按钮。
 2. 在 `packSlots` 里给计算 offset 的语句下断点，检查最后一块的 `columns = 2`、`cells = 1` 和 `width = 50`。剩余空间为 50%，左右各分 25%。整个舞台都是主屏区时，第三块坐标应为 `[25, 50, 50, 50]`。
-3. 在 `placeSlot` 查看最终坐标。此处用 CSS 为每边留出 3 像素间隙。逻辑值正确而外观异常时，再检查渲染和样式。
+3. 在[舞台](../src/layout/stage.js)的 `placeSlot` 查看最终坐标。此处用 CSS 为每边留出 3 像素间隙。逻辑值正确而外观异常时，再检查渲染和样式。
 
 不打开直播也能验证算法。在仓库根目录运行：
 

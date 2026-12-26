@@ -8,7 +8,24 @@ import { snapshot, verifySnapshot } from "../scripts/context.js";
 const state = { revision: "abcdef0", changed: true };
 const read = path => readFileSync(path, "utf8");
 const make = (options = {}) => snapshot("layout", { ...state, read, ...options });
-const edit = transform => path => path === "src/main.js" ? transform(read(path)) : read(path);
+const layoutFiles = ["src/layout/arrange.js", "src/layout/geometry.js", "src/layout/stage.js",
+  "src/ui/director.js", "tests/layout.test.js"];
+const edit = transform => path => ["src/ui/director.js", "src/layout/stage.js"].includes(path)
+  ? transform(read(path)) : read(path);
+
+test("第四阶段资料区分导播、场景数据、历史与侧栏，不需要入口和播放器", () => {
+  for (const [name, symbols] of [
+    ["director", ["syncDirector", "resizeGrid", "canvasBox"]],
+    ["scenes", ["captureScene", "scenePlan", "restoreSceneLayout"]],
+    ["scene-history", ["switchScene", "confirmScene", "session.previous"]],
+    ["sidebar", ["resizeSidebar", "applyShellDockClasses", "disposeFollowing"]],
+  ]) {
+    const text = snapshot(name, { ...state, read });
+    for (const symbol of [...symbols, "assert."]) assert.ok(text.includes(symbol), name + " " + symbol);
+    assert.ok(!/src\/main\.js|function startHlsPlayback|document\.cookie|function updateMixer/.test(text));
+    assert.ok(Array.from(text).length <= 12000);
+  }
+});
 
 test("第三阶段资料按问题取材，排除账号与请求正文", () => {
   for (const [name, symbol] of [
@@ -42,7 +59,7 @@ test("第二阶段资料按职责隔离，不读取本地数据", () => {
 test("只读布局白名单，标出状态、代码与未验证范围", () => {
   const paths = new Set();
   const md = make({read: path => { paths.add(path); return read(path); }});
-  assert.deepEqual([...paths].sort(), ["src/layout/arrange.js", "src/main.js", "tests/layout.test.js"]);
+  assert.deepEqual([...paths].sort(), layoutFiles);
   for (const key of ["abcdef0", "有本地修改", "packSlots", "layoutColumns", "data-align",
     "dataset.align", "setMainLayout", "placeSlot", "assert.deepEqual", "未运行"]) {
     assert.ok(md.includes(key), key);
@@ -63,8 +80,8 @@ test("按完整片段收缩，预算不足时拒绝导出", () => {
 
 test("必要函数缺失或重名时不猜测", () => {
   assert.throws(() => make({read: edit(s => s.replace("function setMainLayout", "function changed"))}), /setMainLayout/);
-  assert.throws(() => make({read: edit(s => s + "\n  function placeSlot() {\n  }")}), /placeSlot/);
-  assert.throws(() => make({read: edit(s => s + "\nfunction placeSlot() {}")}), /placeSlot/);
+  assert.throws(() => make({read: edit(s => s + "\nfunction other() {\n  function placeSlot() {}\n}")}), /placeSlot/);
+  assert.throws(() => make({read: edit(s => s + "\nfunction other() {\nfunction placeSlot() {}\n}")}), /placeSlot/);
   assert.throws(() => make({read: edit(s => s.replace("data-align=", "data-missing="))}), /data-align/);
 });
 
@@ -93,8 +110,8 @@ test("只在隔离副本生成资料，检查过期、超限、私密信息和�
   mkdirSync(".local", { recursive: true });
   const dir = mkdtempSync(".local/context-test-");
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  for (const sub of ["scripts", "src/layout", "tests", ".local"]) mkdirSync(join(dir, sub), {recursive: true});
-  for (const file of ["scripts/context.js", "scripts/modules.js", "src/layout/arrange.js", "src/main.js", "tests/layout.test.js"]) {
+  for (const sub of ["scripts", "src/layout", "src/ui", "tests", ".local"]) mkdirSync(join(dir, sub), {recursive: true});
+  for (const file of ["scripts/context.js", "scripts/modules.js", ...layoutFiles]) {
     copyFileSync(file, join(dir, file));
   }
   const run = (...args) => spawnSync(process.execPath, ["scripts/context.js", ...args], {cwd: dir, encoding: "utf8"});

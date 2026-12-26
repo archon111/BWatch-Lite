@@ -18,6 +18,7 @@ export async function buildScript() {
     bundle: true,
     format: "iife",
     platform: "browser",
+    loader: { ".css": "text" },
     minify: false,
     charset: "utf8",
     legalComments: "inline",

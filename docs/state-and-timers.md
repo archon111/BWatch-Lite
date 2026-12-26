@@ -43,7 +43,7 @@ node --input-type=module -e "import {createState} from './src/config.js'; consol
 
 新增延迟任务用 `after`，重复任务用 `every`。需要等待后再继续的操作用 `wait`，取消时它会返回 false，调用方必须退出。清理计时器不能撤回已发出的请求，异步返回后仍要检查房间实例和加载序号。
 
-[离线浏览器测试](../tests/director_browser.py) 会记录仍在运行的任务和可见性监听器，循环切换混音与布局，并模拟移除房间。运行 `python tests/director_browser.py` 或 `python tests/director_browser.py --browser firefox`。它们不覆盖真实直播线路与网络重连。
+[侧栏](../src/ui/sidebar.js)切页时会停止[电平表](../src/ui/meters.js)，后台自动均衡由入口中的 `syncMixTimer` 负责。[离线浏览器测试](../tests/director_browser.py) 会记录仍在运行的任务和可见性监听器，循环切换混音与布局，并模拟移除房间。运行 `python tests/director_browser.py` 或 `python tests/director_browser.py --browser firefox`。它们不覆盖真实直播线路与网络重连。
 
 ## 换模型
 

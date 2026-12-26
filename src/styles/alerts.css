@@ -1,0 +1,37 @@
+#bw-alert-stack {
+  position: fixed; top: 14px; right: 14px; z-index: 99998;
+  display: flex; flex-direction: column; gap: 8px; width: 320px; pointer-events: none;
+}
+#bw-alert-stack.dock-left-side { right: auto; left: 14px; }
+.bw-live-alert-card {
+  pointer-events: auto;
+  display: flex; gap: 10px; align-items: flex-start;
+  background: #141b2d; border: 1px solid #3b82f6; border-left: 4px solid #ef4444;
+  border-radius: 10px; padding: 10px;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.65);
+  animation: bwSlideIn 0.22s ease;
+}
+.bw-live-alert-card.hiding { opacity: 0; transform: translateY(-6px); transition: all 0.18s ease; }
+@keyframes bwSlideIn {
+  from { opacity: 0; transform: translateY(-10px); }
+  to   { opacity: 1; transform: translateY(0); }
+}
+.bw-alert-avatar { width: 40px; height: 40px; border-radius: 50%; object-fit: cover; flex-shrink: 0; background: #0f172a; }
+.bw-alert-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.bw-alert-top { display: flex; align-items: center; gap: 5px; }
+.bw-alert-name { font-weight: 700; color: #fff; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.bw-alert-time { font-size: 10px; color: #94a3b8; margin-left: auto; flex-shrink: 0; }
+.bw-alert-title { font-size: 11px; color: #cbd5e1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.bw-alert-btns { display: flex; gap: 4px; margin-top: 4px; padding-top: 6px; border-top: 1px solid rgba(59, 130, 246, 0.22); }
+.bw-alert-btns .bw-mini-btn:nth-child(1),
+.bw-alert-btns .bw-mini-btn:nth-child(2) { flex: 1; text-align: center; }
+.bw-alert-btns .bw-mini-btn:nth-child(3) { flex: 0 0 auto; padding: 4px 9px; }
+
+.bw-toast {
+  position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%) translateY(16px);
+  background: #1e293b; border: 1px solid #3b82f6; color: #f8fafc;
+  padding: 8px 16px; border-radius: 8px; font-size: 12px; z-index: 99999;
+  opacity: 0; pointer-events: none; transition: all 0.2s ease;
+}
+.bw-toast.error { border-color: #ef4444; background: #450a0a; }
+.bw-toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }

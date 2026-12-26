@@ -1,0 +1,170 @@
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body {
+  width: 100%; height: 100%; overflow: hidden;
+  background: #0b0e14; color: #e5e7eb;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+  font-size: 13px;
+}
+
+.bw-app {
+  --sb-w: 376px;
+  --sb-h: 248px;
+  display: flex;
+  width: 100vw;
+  height: 100vh;
+  overflow: hidden;
+  background: #0b0e14;
+}
+.bw-app[data-dock="left"]   { flex-direction: row; }
+.bw-app[data-dock="right"]  { flex-direction: row-reverse; }
+.bw-app[data-dock="top"]    { flex-direction: column; }
+.bw-app[data-dock="bottom"] { flex-direction: column-reverse; }
+
+.bw-sidebar {
+  display: flex;
+  flex-direction: column;
+  background: #131722;
+  border-color: #232a3b;
+  border-style: solid;
+  border-width: 0;
+  flex-shrink: 0;
+  position: relative;
+  z-index: 20;
+  transition: width 0.16s ease, height 0.16s ease;
+}
+.bw-app[data-dock="left"] .bw-sidebar   { width: var(--sb-w); height: 100%; border-right-width: 1px; }
+.bw-app[data-dock="right"] .bw-sidebar  { width: var(--sb-w); height: 100%; border-left-width: 1px; }
+.bw-app[data-dock="top"] .bw-sidebar    { width: 100%; height: var(--sb-h); border-bottom-width: 1px; }
+.bw-app[data-dock="bottom"] .bw-sidebar { width: 100%; height: var(--sb-h); border-top-width: 1px; }
+
+.bw-app[data-dock="left"][data-collapsed="1"] .bw-sidebar,
+.bw-app[data-dock="right"][data-collapsed="1"] .bw-sidebar { width: 48px; }
+.bw-app[data-dock="top"][data-collapsed="1"] .bw-sidebar,
+.bw-app[data-dock="bottom"][data-collapsed="1"] .bw-sidebar { height: 46px; }
+.bw-app[data-collapsed="1"] .bw-sb-content { display: none !important; }
+.bw-app[data-dock="left"][data-collapsed="1"] .bw-sb-header,
+.bw-app[data-dock="right"][data-collapsed="1"] .bw-sb-header {
+  flex-direction: column; height: 100%; padding: 8px 4px; justify-content: flex-start; gap: 10px;
+}
+.bw-app[data-dock="left"][data-collapsed="1"] .bw-nav-tabs,
+.bw-app[data-dock="right"][data-collapsed="1"] .bw-nav-tabs { flex-direction: column; }
+.bw-app[data-dock="left"][data-collapsed="1"] .bw-nav-label,
+.bw-app[data-dock="right"][data-collapsed="1"] .bw-nav-label,
+.bw-app[data-dock="left"][data-collapsed="1"] .bw-nav-label,
+.bw-app[data-dock="right"][data-collapsed="1"] .bw-nav-label { display: none; }
+
+.bw-resizer { position: absolute; z-index: 30; background: transparent; }
+.bw-resizer:hover, .bw-resizer.dragging { background: #3b82f6; }
+.bw-app[data-dock="left"] .bw-resizer   { top: 0; right: -3px; width: 6px; height: 100%; cursor: ew-resize; }
+.bw-app[data-dock="right"] .bw-resizer  { top: 0; left: -3px; width: 6px; height: 100%; cursor: ew-resize; }
+.bw-app[data-dock="top"] .bw-resizer    { left: 0; bottom: -3px; width: 100%; height: 6px; cursor: ns-resize; }
+.bw-app[data-dock="bottom"] .bw-resizer { left: 0; top: -3px; width: 100%; height: 6px; cursor: ns-resize; }
+.bw-app[data-collapsed="1"] .bw-resizer { display: none; }
+
+.bw-sb-header {
+  display: flex; align-items: center; justify-content: space-between;
+  height: 46px; padding: 0 8px;
+  background: #10141e; border-bottom: 1px solid #232a3b;
+  flex-shrink: 0; gap: 4px;
+}
+
+/* 左右停靠时改为上下两行：第一行停靠/收起栏，第二行导航标签铺满 */
+.bw-app[data-dock="left"] .bw-sb-header,
+.bw-app[data-dock="right"] .bw-sb-header {
+  height: auto !important;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  padding: 6px 8px;
+}
+
+.bw-app[data-dock="left"] .bw-header-right,
+.bw-app[data-dock="right"] .bw-header-right {
+  width: 100%;
+  justify-content: flex-end;
+}
+
+.bw-app[data-dock="left"] .bw-nav-tabs,
+.bw-app[data-dock="right"] .bw-nav-tabs {
+  width: 100%;
+  justify-content: space-between;
+}
+
+.bw-app[data-dock="left"] .bw-nav-btn,
+.bw-app[data-dock="right"] .bw-nav-btn {
+  flex: 1;
+  white-space: nowrap;
+}
+
+/* 侧边栏收起时，顶部展开按钮居中对齐下方竖排图标 */
+.bw-app[data-dock="left"][data-collapsed="1"] .bw-header-right,
+.bw-app[data-dock="right"][data-collapsed="1"] .bw-header-right {
+  justify-content: center;
+}
+
+.bw-nav-tabs { display: flex; align-items: center; gap: 2px; flex: 1; min-width: 0; }
+.bw-nav-btn {
+  position: relative;
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 2px; padding: 4px 6px;
+  border: 1px solid transparent; border-radius: 7px;
+  background: transparent; color: #9ca3af; cursor: pointer; font-size: 11px;
+  flex: 1; max-width: 66px;
+}
+.bw-nav-btn:hover { background: #1c2233; color: #f3f4f6; }
+.bw-nav-btn.active { background: #1e2638; border-color: #2e3a54; color: #60a5fa; font-weight: 600; }
+.bw-nav-ico { font-size: 13px; line-height: 1; }
+.bw-nav-badge {
+  position: absolute; top: 2px; right: 4px;
+  background: #ef4444; color: #fff; font-size: 9px; font-weight: 700;
+  padding: 0 4px; border-radius: 8px; line-height: 14px;
+}
+
+.bw-header-right { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
+.bw-dock-switcher {
+  display: flex; align-items: center;
+  background: #181e2c; border: 1px solid #262f45; border-radius: 6px; padding: 2px; gap: 1px;
+}
+.bw-dock-btn {
+  width: 20px; height: 20px; border: none; border-radius: 4px;
+  background: transparent; color: #9ca3af; cursor: pointer; font-size: 11px;
+  display: flex; align-items: center; justify-content: center;
+}
+.bw-dock-btn:hover { color: #fff; background: #263047; }
+.bw-dock-btn.active { background: #2563eb; color: #fff; }
+
+.bw-collapse-btn {
+  width: 24px; height: 26px; border: 1px solid #262f45; border-radius: 6px;
+  background: #181e2c; color: #cbd5e1; cursor: pointer; font-size: 14px; font-weight: 700;
+  display: flex; align-items: center; justify-content: center;
+}
+.bw-collapse-btn:hover { background: #263047; color: #fff; }
+
+.bw-sb-content {
+  flex: 1; min-height: 0; min-width: 0; padding: 10px;
+  overflow-y: auto; display: flex; flex-direction: column; gap: 10px;
+}
+
+.bw-app[data-dock="top"] .bw-sb-content.tab-danmaku,
+.bw-app[data-dock="bottom"] .bw-sb-content.tab-danmaku {
+  flex-direction: row; overflow: hidden; gap: 12px;
+}
+.bw-app[data-dock="top"] .bw-dm-composer-pane,
+.bw-app[data-dock="bottom"] .bw-dm-composer-pane {
+  width: 340px; flex-shrink: 0; justify-content: flex-end;
+  border-top: none; border-left: 1px solid #232a3b; padding-top: 0; padding-left: 12px;
+}
+.bw-app[data-dock="top"] .bw-room-grid,
+.bw-app[data-dock="bottom"] .bw-room-grid,
+.bw-app[data-dock="top"] .bw-vod-list,
+.bw-app[data-dock="bottom"] .bw-vod-list,
+.bw-app[data-dock="top"] .bw-mixer-grid,
+.bw-app[data-dock="bottom"] .bw-mixer-grid,
+.bw-app[data-dock="top"] .bw-settings-grid,
+.bw-app[data-dock="bottom"] .bw-settings-grid {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 8px;
+}
+.bw-app[data-dock="top"] .bw-layout-grid,
+.bw-app[data-dock="bottom"] .bw-layout-grid {
+  grid-template-columns: repeat(auto-fill, minmax(120px, 1fr));
+}
