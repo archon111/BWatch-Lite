@@ -20,6 +20,7 @@ export function configureVod({ state, runtime, streamData, showToast, saveState,
   const qnSel = vodTile.querySelector(".bw-vod-qn");
   const speedSel = vodTile.querySelector(".bw-vod-speed");
   const ccSel = vodTile.querySelector(".bw-vod-cc");
+  runtime.ccSel = ccSel;
   if (qnSel) {
     qnSel.innerHTML = streamData.acceptQuality
       .map(
@@ -77,8 +78,11 @@ export function configureVod({ state, runtime, streamData, showToast, saveState,
           if (track) {
             state.vodSubtitleLan = track.lan || "";
             try {
-              runtime.cues = await fetchSubtitleCueBody(track.url);
+              const cues = await fetchSubtitleCueBody(track.url);
+              if (runtime.aborted) return;
+              runtime.cues = cues;
             } catch (_) {
+              if (runtime.aborted) return;
               showToast("字幕加载失败", true);
             }
           }

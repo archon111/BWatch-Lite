@@ -169,7 +169,13 @@ def check_players(page):
     assert page.locator(".bw-vod-iframe").count() == 1
     assert page.locator('[data-mix-vol="vod"]').count() == 0
     assert page.evaluate("playback.resets === 2 && playback.revoked.length === 2 && playback.revoked[1] === playback.manifests[1]")
+    # Closing while a fallback is pending must not start DASH on a detached tile.
+    page.evaluate("playback.missingIndex = true; document.querySelector('.bw-btn-vod-mode').click()")
+    page.wait_for_function("!!playback.finishFallback")
     page.evaluate("document.querySelector('.bw-btn-vod-close').click()")
+    page.evaluate("playback.finishFallback()")
+    page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => resolve(true)))")
+    assert page.evaluate("playback.manifests.length") == 2, page.evaluate("playback.manifests.length")
     page.evaluate("document.querySelector('.bw-btn-close').click()")
     assert page.evaluate("playback.closed === 3 && !tasksAt(100) && !tasksAt(2000)")
     assert page.locator("#bw-grid .bw-tile").count() == 0

@@ -4897,6 +4897,7 @@
     const qnSel = vodTile.querySelector(".bw-vod-qn");
     const speedSel = vodTile.querySelector(".bw-vod-speed");
     const ccSel = vodTile.querySelector(".bw-vod-cc");
+    runtime.ccSel = ccSel;
     if (qnSel) {
       qnSel.innerHTML = streamData.acceptQuality.map(
         (q) => `<option value="${q}" ${Number(q) === streamData.currentQn ? "selected" : ""}>${VOD_QN_LABELS[q] || `${q}P`}</option>`
@@ -4941,8 +4942,11 @@
             if (track) {
               state.vodSubtitleLan = track.lan || "";
               try {
-                runtime.cues = await fetchSubtitleCueBody(track.url);
+                const cues = await fetchSubtitleCueBody(track.url);
+                if (runtime.aborted) return;
+                runtime.cues = cues;
               } catch (_) {
+                if (runtime.aborted) return;
                 showToast("字幕加载失败", true);
               }
             }
@@ -4991,6 +4995,7 @@
       }
       applyRoomAudioState(VOD_SLOT_ID);
       videoEl.play().catch((err) => {
+        if (runtime.aborted) return;
         if (err?.name === "NotAllowedError" && tipEl && subTipEl) {
           tipEl.style.display = "flex";
           subTipEl.textContent = "点击页面任意处恢复播放";
@@ -5112,9 +5117,11 @@
         bindTimeline();
         if (vSeg && !vSeg.indexRange) {
           vSeg.indexRange = await scanTailSidxRange(vSeg.url || vSeg.baseUrl || "");
+          if (runtime.aborted) return;
         }
         if (aSeg && !aSeg.indexRange) {
           aSeg.indexRange = await scanTailSidxRange(aSeg.url || aSeg.baseUrl || "");
+          if (runtime.aborted) return;
         }
         if (!vSeg?.indexRange || aSeg && !aSeg.indexRange) {
           const mp4Urls = await fetchVodMp4FallbackUrls(
@@ -5123,7 +5130,8 @@
             streamData.cid,
             streamData.currentQn
           );
-          if (mp4Urls.length > 0 && !runtime.aborted) {
+          if (runtime.aborted) return;
+          if (mp4Urls.length > 0) {
             return playMp4({
               state,
               runtime,
@@ -5212,6 +5220,14 @@
       }
     }
     runtime.aborted = true;
+    if (runtime.video) {
+      runtime.video.onerror = null;
+      runtime.video.onloadedmetadata = null;
+      runtime.video.ontimeupdate = null;
+      runtime.video.onplay = null;
+      runtime.video.onpause = null;
+    }
+    if (runtime.ccSel) runtime.ccSel.onchange = null;
     resetRoomMix(runtime);
     const oldVideo = runtime.video;
     if (oldVideo !== reuseVideo) disconnectAudioChain(oldVideo);
@@ -5237,8 +5253,6 @@
     }
     if (runtime.video) {
       try {
-        runtime.video.onerror = null;
-        runtime.video.onloadedmetadata = null;
         runtime.video.pause();
         runtime.video.removeAttribute("src");
         runtime.video.load();

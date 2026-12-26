@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { createSegments } from "../src/player/vod/segments.js";
 import { buildManifest } from "../src/player/vod/manifest.js";
 import { releaseRuntime } from "../src/player/vod/runtime.js";
+import { prepareTimeline } from "../src/player/vod/timeline.js";
 
 test("主地址失败时使用备用分片，并保留预设初始化和索引范围", async () => {
   const {probeMp4SegmentBaseWithFallback} = createSegments(async url=>{
@@ -46,4 +47,23 @@ test("换画质保留同一个音频链，关闭则断开，两个路径均保�
     assert.deepEqual(events, reuse ? ["flush","tap","reset","pause"] :
       ["flush","tap","disconnect","reset","pause"]);
   }
+});
+
+test("换画质后旧时间轴不会继续写入复用元素的播放位置", () => {
+  const saved = [];
+  const video = {currentTime:14, duration:60, pause(){}, removeAttribute(){}, load(){}};
+  const runtime = {video, ccSel:{onchange(){}}};
+  const storage = {
+    loadVodProgressSec:()=>10, upsertVodHistory(){},
+    saveVodProgressSec:(_vod, _stream, value)=>saved.push(value),
+  };
+  const timeline = prepareTimeline({runtime, storage, streamData:{duration:60}, resumeTimeSec:14});
+  assert.equal(timeline.effectiveResumeSec,14);
+  timeline.bindTimeline();
+  releaseRuntime(runtime,video);
+  video.currentTime = 26;
+  video.onpause?.();
+  video.ontimeupdate?.();
+  assert.deepEqual(saved,[14]);
+  assert.equal(runtime.ccSel.onchange,null);
 });

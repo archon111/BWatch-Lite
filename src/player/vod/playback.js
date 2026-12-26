@@ -110,9 +110,11 @@ export function createVodPlayback({
       // 文件头缺索引时补扫尾部，仍无结果则尝试原生 MP4。
       if (vSeg && !vSeg.indexRange) {
         vSeg.indexRange = await scanTailSidxRange(vSeg.url || vSeg.baseUrl || "");
+        if (runtime.aborted) return;
       }
       if (aSeg && !aSeg.indexRange) {
         aSeg.indexRange = await scanTailSidxRange(aSeg.url || aSeg.baseUrl || "");
+        if (runtime.aborted) return;
       }
 
       if (!vSeg?.indexRange || (aSeg && !aSeg.indexRange)) {
@@ -122,7 +124,9 @@ export function createVodPlayback({
           streamData.cid,
           streamData.currentQn,
         );
-        if (mp4Urls.length > 0 && !runtime.aborted) {
+        // 等待降级地址时可能已切换画质或关闭。旧实例不能重新登记地址和创建播放器。
+        if (runtime.aborted) return;
+        if (mp4Urls.length > 0) {
           return playMp4({
             state, runtime, vodTile, tipEl, subTipEl, mp4Urls, effectiveResumeSec,
             applyRoomAudioState, updateVodTileVisual, showPlaybackError,

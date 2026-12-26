@@ -30,6 +30,7 @@ export function playMp4({
     }
     applyRoomAudioState(VOD_SLOT_ID);
     videoEl.play().catch((err) => {
+      if (runtime.aborted) return;
       if (err?.name === "NotAllowedError" && tipEl && subTipEl) {
         tipEl.style.display = "flex";
         subTipEl.textContent = "点击页面任意处恢复播放";

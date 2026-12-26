@@ -10,6 +10,15 @@ export function releaseRuntime(runtime, reuseVideo = null) {
     } catch (_) { }
   }
   runtime.aborted = true;
+  // reset 和 pause 都可能触发媒体事件。先移除旧实例的处理函数，保留卡片本身的监听器。
+  if (runtime.video) {
+    runtime.video.onerror = null;
+    runtime.video.onloadedmetadata = null;
+    runtime.video.ontimeupdate = null;
+    runtime.video.onplay = null;
+    runtime.video.onpause = null;
+  }
+  if (runtime.ccSel) runtime.ccSel.onchange = null;
   resetRoomMix(runtime);
   const oldVideo = runtime.video;
   // 切换画质复用同一个媒体元素，不能再次创建 MediaElementSource。
@@ -36,8 +45,6 @@ export function releaseRuntime(runtime, reuseVideo = null) {
   }
   if (runtime.video) {
     try {
-      runtime.video.onerror = null;
-      runtime.video.onloadedmetadata = null;
       runtime.video.pause();
       runtime.video.removeAttribute("src");
       runtime.video.load();

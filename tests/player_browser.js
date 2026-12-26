@@ -23,9 +23,16 @@
       }]}],
     }]}}});
     if (path.endsWith("/view")) return reply({aid:2, cid:3});
-    if (path.endsWith("/playurl")) return reply({dash:{duration:60, video:[{
-      id:80, baseUrl:"https://media.invalid/track", SegmentBase:{Initialization:"0-15",indexRange:"16-47"},
-    }]}});
+    if (path.endsWith("/playurl")) {
+      if (new URL(url).searchParams.get("fnval") === "1") {
+        await new Promise(resolve => { log.finishFallback = resolve; });
+        return reply({durl:[{url:"https://media.invalid/demo.mp4"}]});
+      }
+      const segment = log.missingIndex ? {} : {Initialization:"0-15",indexRange:"16-47"};
+      return reply({dash:{duration:60, video:[{
+        id:80, baseUrl:"https://media.invalid/track", SegmentBase:segment,
+      }]}});
+    }
     return reply({});
   };
   HTMLMediaElement.prototype.play = () => Promise.resolve();
