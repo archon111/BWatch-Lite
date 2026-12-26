@@ -4,7 +4,8 @@
 
 ## 查哪个文件
 
-- 排列问题先读[布局算法](src/layout/arrange.js)和[坐标测试](tests/layout.test.js)。界面在入口的 `updateLayoutPicker` → `setMainLayout` → `directorBoxes` → `placeSlot`。
+- 排列问题先读[布局算法](src/layout/arrange.js)和[坐标测试](tests/layout.test.js)。
+- 界面调用顺序见[入口](src/main.js)的 `updateLayoutPicker()` → `setMainLayout()` → `directorBoxes()` → `placeSlot()`。
 - 练习见[设置与计时](docs/state-and-timers.md)、[接口、直播间与弹幕](docs/rooms-and-danmaku.md)。每个命令生成一份本地资料，复查时追加 `--check`。不要向真实直播间发测试弹幕。
 
 | 问题 | 最小阅读范围 | 纯聊天导出 |
