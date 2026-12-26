@@ -36,3 +36,5 @@ B站多路直播导播台（入口：https://live.bilibili.com/bwatch），支�
 ## 离线回归测试
 
 先运行 `npm test` 检查构建、布局与资料导出。安装 Python、Playwright 和 Chrome 后，在仓库根目录运行 `python tests/director_browser.py`。测试使用独立的无头浏览器和模拟数据，覆盖两种页面启动、布局、下播处理、场景保存和切换。无需登录 B 站。
+
+如需复测 Firefox，首次运行 `python -m playwright install firefox`，再运行 `python tests/director_browser.py --browser firefox`。该测试使用 Playwright 的隔离浏览器，不访问日常使用的油猴配置。

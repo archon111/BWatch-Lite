@@ -1,4 +1,5 @@
-"""Offline browser regression tests. Run with Python, Playwright and installed Chrome."""
+"""Offline regression tests. Use installed Chrome or Playwright Firefox."""
+import argparse
 from pathlib import Path
 
 from playwright.sync_api import sync_playwright
@@ -33,13 +34,23 @@ def offline(route):
         route.abort()
 
 
+def open_fixture(page, url=URL):
+    # Firefox rejects navigation in offline mode even for an intercepted URL.
+    # Allow only the in-memory document, then disconnect before script execution.
+    page.context.set_offline(False)
+    try:
+        page.goto(url)
+    finally:
+        page.context.set_offline(True)
+
+
 def check_release(page):
     """Run both real entry paths without patching the generated script."""
-    page.goto(URL + "-other")
+    open_fixture(page, URL + "-other")
     page.evaluate(RELEASE)
     assert page.locator("#bwatch-launcher").count() == 1
     assert page.locator("#bw-grid").count() == 0
-    page.goto(URL)
+    open_fixture(page)
     page.evaluate("""() => {
       window.GM_getValue = () => ({activeTab:"layout", watchingIds:[], savedRooms:[],
                                    notifyAllFollowing:false});
@@ -62,7 +73,7 @@ def run(page):
     click = page.click
 
     def open_rooms(n, mains, saved=None):
-        page.goto(URL)
+        open_fixture(page)
         evaluate("""config => {
           window.GM_getValue = () => config;
           window.GM_setValue = (_, value) => window.saved = structuredClone(value);
@@ -378,8 +389,16 @@ def run(page):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--browser", choices=["chrome", "firefox"], default="chrome")
+    args = parser.parse_args()
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(channel="chrome", headless=True)
-        run(browser.new_page(viewport={"width": 1440, "height": 810}))
-        browser.close()
-        print("Director regression checks passed")
+        if args.browser == "firefox":
+            browser = playwright.firefox.launch(headless=True)
+        else:
+            browser = playwright.chromium.launch(channel="chrome", headless=True)
+        try:
+            run(browser.new_page(viewport={"width": 1440, "height": 810}, offline=True))
+        finally:
+            browser.close()
+        print(f"Director regression checks passed ({args.browser})")

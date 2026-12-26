@@ -2,14 +2,16 @@ import { execFileSync } from "node:child_process";
 import { lstatSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { transformSync } from "esbuild";
 import { modules } from "./modules.js";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const sensitive = [
-  /\b(SESSDATA|bili_jct|DedeUserID|buvid\w*|authorization|cookie|access[_-]?key|(?:access[_-]?)?token|password|secret|api[_-]?key)\b["']?\s*[:=]/i,
+  /\b(SESSDATA|bili_jct|DedeUserID|buvid\w*|authorization|cookie|access[_-]?key|(?:\w+[_-]?)?token|password|secret|api[_-]?key)\b["']?\s*[:=：]/i,
   /(?:[a-z]:[\\/]|\/(?:home|Users|mnt|private|var|tmp)\/|\\\\[^\\\s]+\\)/i,
   /[\w.+-]+@[\w.-]+\.[a-z]{2,}/i,
-  /(?:live\.bilibili\.com\/\d+|\b(?:room_?id|uname|uid|mid|room_?name|主播|房间号)["']?\s*[:=：]\s*["'`\d]|\d{7,})/i,
+  /live\.bilibili\.com\/\d+|\d{7,}/i,
+  /(?:\b(?:room_?id|uname|uid|mid|room_?name)\b|主播(?:名|昵称)?|房间号|直播间号)["']?\s*[:=：]\s*\S/i,
 ];
 
 function entry(name) {
@@ -17,27 +19,37 @@ function entry(name) {
   return modules[name];
 }
 
-// 只截取索引指定的整块。缺失、重名或找不到同级结束括号都要求维护者检查。
-function excerpt(lines, { file, block, symbols = [] }) {
-  const match = block ? lines.flatMap((line, i) => line.startsWith(block) ? [i] : []) : [0];
+// 用已有的构建器检查语法并去掉注释，防止把注释里的旧实现误作证据。只导出原文。
+function inspectSource(file, source) {
+  try {
+    const { code } = transformSync(source, { legalComments: "none", charset: "utf8", logLevel: "silent" });
+    return { lines: source.replaceAll("\r\n", "\n").split("\n"), code };
+  } catch {
+    throw Error(file + " 语法检查失败，请先在本地修复");
+  }
+}
+
+function excerpt({lines, code}, { file, block, symbols = [] }) {
+  const markers = block ? [block.trim(), ...symbols] : symbols;
+  for (const marker of markers) {
+    if (code.split(marker).length !== 2) throw Error(file + " 缺失或重复：" + marker);
+  }
+  // 打包器可能给重名函数加后缀，因此原文也要忽略缩进再检查一次。
+  const match = block ? lines.flatMap((line, i) => line.trimStart().startsWith(block.trim()) ? [i] : []) : [0];
   if (match.length !== 1) throw Error(file + " 缺失或重复：" + block);
   const start = match[0];
   let end = lines.length;
   if (block) {
-    const indent = block.length - block.trimStart().length;
+    const indent = lines[start].search(/\S/);
     end = lines.findIndex((line, i) => i > start && line === " ".repeat(indent) + "}") + 1;
     if (!end || lines.slice(start + 1, end - 1).some(line => line.trim() && line.search(/\S/) <= indent)) {
       throw Error(file + " 片段边界不明确：" + block);
     }
   }
-  const code = lines.slice(start, end).join("\n").trimEnd();
-  for (const symbol of symbols) {
-    const marker = file.startsWith("src/") ? "export function " + symbol + "(" : symbol;
-    if (code.split(marker).length !== 2) throw Error(file + " 缺失或重复：" + marker);
-  }
-  const unsafeLine = code.split("\n").findIndex(line => sensitive.some(pattern => pattern.test(line)));
+  const fragment = lines.slice(start, end).join("\n").trimEnd();
+  const unsafeLine = fragment.split("\n").findIndex(line => sensitive.some(pattern => pattern.test(line)));
   if (unsafeLine >= 0) throw Error("疑似敏感信息，请检查 " + file + ":" + (start + unsafeLine + 1));
-  return "## " + file + ":" + (start + 1) + "\n\n~~~~js\n" + code + "\n~~~~\n";
+  return "## " + file + ":" + (start + 1) + "\n\n~~~~js\n" + fragment + "\n~~~~\n";
 }
 
 export function snapshot(name, { revision, changed, read, limit = 12000 }) {
@@ -45,7 +57,7 @@ export function snapshot(name, { revision, changed, read, limit = 12000 }) {
   if (!Number.isSafeInteger(limit) || limit < 1) throw Error("字符上限必须是正整数");
   const files = new Map();
   const parts = item.parts.map(part => {
-    if (!files.has(part.file)) files.set(part.file, read(part.file).replaceAll("\r\n", "\n").split("\n"));
+    if (!files.has(part.file)) files.set(part.file, inspectSource(part.file, read(part.file)));
     return { ...part, fragment: excerpt(files.get(part.file), part) };
   });
   const header = [

@@ -6,10 +6,10 @@ export const modules = {
     guide: "data-align → setMainLayout → mainLayout → packSlots → placeSlot。坐标以整个舞台的百分比表示。",
     tests: "node --test tests/layout.test.js",
     parts: [
-      { file: "src/layout/arrange.js", symbols: ["layoutColumns", "packSlots"] },
+      { file: "src/layout/arrange.js", symbols: ["export function layoutColumns(", "export function packSlots("] },
       { file: "src/main.js", block: "  function mainLayout(" },
       { file: "src/main.js", block: "  function stageSize(" },
-      { file: "src/main.js", block: "  function updateLayoutPicker(" },
+      { file: "src/main.js", block: "  function updateLayoutPicker(", symbols: ["data-align="] },
       { file: "src/main.js", block: "      if (e.target.dataset.align) {" },
       { file: "src/main.js", block: "  function setMainLayout(" },
       { file: "src/main.js", block: "  function placeSlot(" },

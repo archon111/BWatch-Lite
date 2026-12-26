@@ -7,6 +7,7 @@ const stage = { width: 1280, height: 720 };
 test("自动选择最大 16:9 画面，同分优先更多列", () => {
   assert.equal(layoutColumns(2, stage), 2);
   assert.equal(layoutColumns(2, { width: 480, height: 900 }), 1);
+  assert.equal(layoutColumns(3, { width: 1, height: 720 }), 1);
   assert.equal(layoutColumns(3, stage), 2);
   assert.equal(layoutColumns(3, stage, 25), 3);
   assert.equal(layoutColumns(0, stage), 0);

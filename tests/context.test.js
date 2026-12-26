@@ -35,12 +35,23 @@ test("按完整片段收缩，预算不足时拒绝导出", () => {
 test("必要函数缺失或重名时不猜测", () => {
   assert.throws(() => make({read: edit(s => s.replace("function setMainLayout", "function changed"))}), /setMainLayout/);
   assert.throws(() => make({read: edit(s => s + "\n  function placeSlot() {\n  }")}), /placeSlot/);
+  assert.throws(() => make({read: edit(s => s + "\nfunction placeSlot() {}")}), /placeSlot/);
+  assert.throws(() => make({read: edit(s => s.replace("data-align=", "data-missing="))}), /data-align/);
+});
+
+test("被注释掉的代码不能作为实现或断言证据", () => {
+  const mask = fn => path => fn(read(path), path);
+  assert.throws(() => make({read: mask((s,p) => p.startsWith("tests/") ?
+    s.replace("assert.deepEqual(boxes.vod", "// assert.deepEqual(boxes.vod") : s)}), /boxes.vod/);
+  assert.throws(() => make({read: mask((s,p) => p.endsWith("arrange.js") ?
+    "/*\n" + s.replaceAll("*/", "  ") + "\n*/" : s)}), /layoutColumns/);
 });
 
 test("隐私检查不回显原值，忽略未选中的注释", () => {
   const examples = ["SESSDATA=sample-only", "token: 'sample-only'", "Cookie: sample-only",
     "C:\\Users\\sample-only\\notes", "/home/sample-only/file", "room_id: 12345678", "uname: 'sample-only'",
-    "https://live.bilibili.com/12345678", "example@sample.invalid"];
+    "https://live.bilibili.com/12345678", "example@sample.invalid", "房间号: 12345", "主播: 'test-only'",
+    "主播：测试用户", "api_token: sample-only", "room_id=12", "uname: test-only"];
   for (const value of examples) {
     const inject = s => s.replace("el.style.left =", "// " + value + "\n    el.style.left =");
     assert.throws(() => make({read: edit(inject)}), error =>
