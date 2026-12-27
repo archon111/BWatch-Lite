@@ -9442,6 +9442,8 @@
       currentBus,
       currentTime
     } = audio;
+    const syncGridSlots = () => updateGrid();
+    const renderSidebarContent = () => renderPanel();
     const lastLiveStatusMap = /* @__PURE__ */ new Map();
     const liveAlertLogs = [];
     const {
@@ -9884,12 +9886,6 @@
         settings: renderSettingsTab
       }
     });
-    function renderSidebarContent() {
-      renderPanel();
-    }
-    function syncGridSlots() {
-      updateGrid();
-    }
     function saveState() {
       settings.schedule(state);
     }

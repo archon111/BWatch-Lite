@@ -144,6 +144,9 @@ import { styles } from "./styles/index.js";
     unlockAllMedia, ensureAudioContext, currentBus, currentTime,
   } = audio;
 
+  // 先传递回调，等舞台和侧栏都组装完毕后再调用。
+  const syncGridSlots = () => updateGrid();
+  const renderSidebarContent = () => renderPanel();
   const lastLiveStatusMap = new Map();
   const liveAlertLogs = [];
   const {
@@ -352,14 +355,6 @@ import { styles } from "./styles/index.js";
       mixer: renderMixerTab, settings: renderSettingsTab,
     },
   });
-
-  function renderSidebarContent() {
-    renderPanel();
-  }
-
-  function syncGridSlots() {
-    updateGrid();
-  }
 
   function saveState() {
     settings.schedule(state);

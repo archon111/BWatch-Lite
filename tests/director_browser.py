@@ -1,51 +1,14 @@
 """Offline regression tests. Use installed Chrome or Playwright Firefox."""
 import argparse
+import subprocess
 from pathlib import Path
 
 from playwright.sync_api import sync_playwright
 
 
-# Only the test page substitutes the player/network boundaries. Use the production
-# layout, buttons, status parser, polling, removal and persistence paths.
-RELEASE = (Path(__file__).resolve().parents[1] / "BWatch.js").read_text(encoding="utf-8")
-MOUNT = "//! src/main.js | mount BWatch"
-assert RELEASE.count(MOUNT) == 1, "Missing or ambiguous mount marker in BWatch.js"
-MOCK = """
-  const restartChecks = startLiveMonitorLoop;
-  startLiveMonitorLoop = () => {};
-  live.loadStreamIntoInstance = id => {
-    const item = activeInstances.get(id);
-    item.loadedAudioOnly = isRoomAudioOnly(id);
-    item.loads = (item.loads || 0) + 1;
-    Object.defineProperty(item.video, "readyState", { value: 3, configurable: true });
-  };
-  window.app = {state, director, activeInstances, interruptions, markInterrupted,
-    restartChecks, showInAppLiveBanner, saveState, syncMixTimer, startHlsPlayback: live.startHlsPlayback,
-    checkBalance() {
-      // The mixer samples even when its panel is closed. Never play any sound.
-      const ctx = new OfflineAudioContext(2, 2048, 44100);
-      const source = {gainNode:ctx.createGain(), autoGain:ctx.createGain(), video:{readyState:3}};
-      const previous = activeInstances.get(1), clock = ensureAudioContext(), auto = state.autoLevel;
-      try {
-        Object.defineProperty(clock, "state", {value:"running", configurable:true});
-        activeInstances.set(1, source);
-        state.autoLevel = true;
-        updateMixer();
-        if (source.mixTap?.readDb() !== -Infinity) return false;
-        source.video.paused = true;
-        updateMixer();
-        return source.mixTap === null;
-      } finally {
-        activeInstances.set(1, previous);
-        delete clock.state;
-        state.autoLevel = auto;
-      }
-    },
-    clearInterruption, addWatchingRoom, removeWatchingRoom, syncGridSlots,
-    handleStreamDisconnectOrError: live.handleStreamDisconnectOrError, handleWatchedRoomOffline, checkLiveStatusChanges,
-    renderSidebarContent, directorBoxes: getStageBoxes};
-"""
-SOURCE = RELEASE.replace(MOUNT, MOCK)
+# Smoke, player and audio checks run the unmodified release with offline inputs.
+ROOT = Path(__file__).resolve().parents[1]
+RELEASE = (ROOT / "BWatch.js").read_text(encoding="utf-8")
 URL = "https://bwatch.invalid/bwatch"
 
 
@@ -246,6 +209,8 @@ def run(page):
     check_release(page)
     check_players(page)
     check_audio(page)
+    # Only director scenarios expose internal controls, via a separate in-memory bundle.
+    fixture = subprocess.check_output(["node", "tests/build-director.js"], cwd=ROOT, encoding="utf-8")
     evaluate = page.evaluate
     click = page.click
 
@@ -292,8 +257,10 @@ def run(page):
             "director": {"mode": "multi", "mains": list(range(1, mains + 1)),
                          "pairDirection": "vertical"},
         })
-        evaluate(SOURCE)
+        evaluate(fixture)
         assert evaluate("!!window.app && !!app.directorBoxes")
+        assert evaluate("app.activeInstances.size") == (len(saved["watchingIds"]) if saved else n)
+        assert evaluate("[...app.activeInstances.values()].every(i => i.loads === 1)")
 
     def poll(statuses):
         evaluate("""statuses => {

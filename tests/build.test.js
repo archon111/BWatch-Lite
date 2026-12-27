@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { readFile, readdir } from "node:fs/promises";
+import { sep } from "node:path";
 import { buildScript, checkOutput } from "../scripts/build.js";
 
 test("发布文件可重复构建，保留版本头、模块标记和中文注释", async () => {
@@ -12,11 +13,6 @@ test("发布文件可重复构建，保留版本头、模块标记和中文注�
   for (const key of ["updateURL", "downloadURL"]) {
     assert.ok(header.split("\n").some(line => line.includes("@" + key) && line.endsWith("/main/BWatch.js")));
   }
-  assert.ok(text.includes("src/layout/arrange.js"));
-  for (const source of ["src/layout/stage.js", "src/scenes/session.js", "src/ui/shell.js",
-    "src/ui/rooms/add.js", "src/styles/stage.css"]) {
-    assert.ok(text.includes(source), source);
-  }
   assert.ok(text.includes(".bw-grid.bw-directed"));
   assert.ok(text.includes("播放器实例管理"));
   assert.ok(!text.includes("断流重连 3 次"));
@@ -27,4 +23,35 @@ test("发布文件可重复构建，保留版本头、模块标记和中文注�
   const current = (await readFile("BWatch.js", "utf8")).replaceAll("\r\n","\n");
   checkOutput(current, text);
   assert.throws(() => checkOutput(current + "// 临时修改", text), /不一致/);
+});
+
+test("成品中每个源码模块都有可搜索的相对路径，排错入口只有一个定义", async () => {
+  const text = await readFile("BWatch.js", "utf8");
+  const paths = Array.from(text.matchAll(/^\s*\/\/(!?) (src\/[\w./-]+\.(?:js|css))\b/gm),
+    ([, bang, file]) => bang + file);
+  for (const file of await readdir("src", { recursive: true })) {
+    if (!/\.(?:js|css)$/.test(file)) continue;
+    const path = "src/" + file.split(sep).join("/");
+    assert.equal(paths.filter(p => p === path).length, 1, path);
+    if (file.endsWith(".js")) assert.ok(paths.includes("!" + path), "缺少 //! " + path);
+  }
+
+  const guide = await readFile("AGENTS.md", "utf8");
+  const names = new Set(["layoutColumns", "packSlots", "placeSlot", "renderSidebarContent"]);
+  for (const [, name] of guide.matchAll(/`(\w+)\(\)`/g)) names.add(name);
+  const ambiguous = [...names].filter(name => text.split("function " + name + "(").length !== 2);
+  assert.deepEqual(ambiguous, [], "成品中的函数缺失或重名");
+});
+
+test("导播测试入口仅在内存中构建，挂载点缺失或重复时停止", async () => {
+  const { buildDirectorFixture } = await import("./build-director.js");
+  const marker = "//! src/main.js | mount BWatch";
+  await assert.rejects(buildDirectorFixture(""), /挂载点/);
+  await assert.rejects(buildDirectorFixture(marker + "\n" + marker), /挂载点/);
+  const fixture = await buildDirectorFixture();
+  const release = await readFile("BWatch.js", "utf8");
+  for (const token of ["window.app =", "restartChecks", "checkBalance("]) {
+    assert.ok(fixture.includes(token), token);
+    assert.ok(!release.includes(token), token);
+  }
 });
