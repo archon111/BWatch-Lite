@@ -2,7 +2,7 @@
 
 ## 先认识文件
 
-油猴安装和更新的文件是 [BWatch.js](../BWatch.js)。[入口](../src/main.js)在普通直播页挂一个按钮，仅在导播页初始化界面和监控。[布局模块](../src/layout/arrange.js)只接收数字、画面标识和偏好，不操作 DOM。按需阅读[配置与计时](state-and-timers.md)、[接口与弹幕](rooms-and-danmaku.md)、[导播、场景与面板](director-and-scenes.md)，其余业务按[导航](../AGENTS.md)搜函数名。
+油猴安装和更新的文件是 [BWatch.js](../BWatch.js)。[入口](../src/main.js)在普通直播页挂一个按钮，仅在导播页初始化界面和监控。[布局模块](../src/layout/arrange.js)只接收数字、画面标识和偏好，不操作 DOM。按需阅读[配置与计时](state-and-timers.md)、[接口与弹幕](rooms-and-danmaku.md)、[导播、场景与面板](director-and-scenes.md)、[播放与混音](player-and-audio.md)。其他问题按[导航](../AGENTS.md)搜函数名。
 
 在有 Git 的检出目录使用 Node.js 20 或以上版本。首次执行 `npm ci` 安装锁定的开发依赖。Windows 如遇 PowerShell 限制，可用 `npm.cmd` 替代 `npm`。使用 `npm run check:build` 只读比较源码与成品。当它报不一致时，先通过 `git status --short` 和 `git diff -- src BWatch.js` 分清哪边有临时修改，备份后再构建。
 
@@ -25,15 +25,17 @@ node --test tests/layout.test.js
 
 1. 在独立的测试配置中保留同版本副本，避免两个脚本同时运行。若已直接修改油猴，先将完整临时版与版本号保存在仓库外，更新可能覆盖它。
 2. 将临时版与同版本的原始成品比较。通过 `//! src/layout/arrange.js` 这样的标记及函数名找到对应源码。成品的排版可能变化，只移入实际修改。为原来的异常增加一个会失败的测试。
-3. 修改源码后先运行相关测试，再用 `npm run build` 生成根目录成品。运行 `npm run check:build` 和 `npm test`。构建不会替换油猴里已安装的内容，也不会自动发布。
+3. 修改源码后先运行相关测试，再用 `npm run build` 生成根目录成品。运行 `npm run verify` 检查成品和全部 Node 用例。构建不会替换油猴里已安装的内容，也不会自动发布。
 4. 安装 Python 的 Playwright 包（`python -m pip install playwright`）和 Chrome，运行 `python tests/director_browser.py`。浏览器用模拟数据验证布局及场景，正式脚本的两种入口也会直接加载。真实拉流、重连音频和更新仍需另外实测。
-5. 在干净的油猴测试配置中载入新成品，重做最初的操作并比较结果。演练时撤回自己加的示例修改后重新构建，保留其他人的更改。
+5. 在干净的油猴测试配置中载入新成品，重做最初的操作并比较结果。演练时撤回自己加的示例修改后重新构建，保留其他人的更改。详见[整体验收与回退](verification.md)。
 
 新功能练习：如果想支持“等大靠右”，可先在[布局测试](../tests/layout.test.js)加入右对齐的预期 `[50, 50, 50, 50]`，再改 `packSlots` 的等宽判断和偏移、`updateLayoutPicker` 的选项、[浏览器断言](../tests/director_browser.py)和说明。当前尚未提供该选项。
 
 ## 换模型或在对话压缩后继续
 
-能访问仓库的助手从 [AGENTS.md](../AGENTS.md) 开始。可用[本地交接模板](handoff.md)记录当前任务。用 `git diff`、`git diff --cached` 和文件本身核对改动。遇到“已完成”之类的旧记录，先看它对应哪个提交和哪种测试。
+能访问仓库的助手从 [AGENTS.md](../AGENTS.md) 开始。可用[本地交接模板](handoff.md)记录当前任务。先用 `git status --short` 找出未跟踪文件，再用 `git diff` 和 `git diff --cached` 分别核对未暂存、已暂存的改动。遇到“已完成”之类的旧记录，先看它对应哪个提交和哪种测试。
+
+例如旧摘要说“断流重连三次，浏览器验证过真实线路”，先查[重连分支](../src/player/live/reconnect.js)的 `MAX_RECONNECT_ATTEMPTS` 和[浏览器模拟](../tests/director-setup.js)。目前上限为五次，导播用例替换了拉流函数。代码能证明重试上限，真实线路仍需另测。
 
 纯聊天时运行以下命令，第一条会覆盖上次生成的同名文件，第二条只做比较。
 

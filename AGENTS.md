@@ -48,6 +48,6 @@
 ## 修改与验证
 
 1. 新功能先找已有相近行为和断言。维持普通页只挂入口、导播页才启动。不要把真实账号、房间、凭据或个人配置写入提交和示例。
-2. 初次用 `npm ci`。先用 `npm run check:build` 查差异，避免覆盖手改成品。修改源码后运行 `npm run build`、`npm test` 和 `python tests/director_browser.py`。离线测试不证明真实拉流或油猴更新。
+2. 初次用 `npm ci`。用 `npm run check:build` 查差异，避免覆盖手改成品。修改源码后运行 `npm run build`、`npm run verify` 和 `python tests/director_browser.py`。双浏览器、独立油猴和回退见[整体验收](docs/verification.md)。离线测试不证明真实拉流或油猴更新。
 3. 关键步骤后记录进度、未验证项和下一步。换会话后重新查证。只有实测结果才能写通过。不要自行推送。
 4. 布局资料使用 `npm run context -- layout`。所有导出都先按[维护教程](docs/maintenance.md)人工复核。新增模块时同步更新索引、导航与验证用例。

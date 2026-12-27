@@ -9,10 +9,17 @@ test("发布文件可重复构建，保留版本头、模块标记和中文注�
   const header = (await readFile("src/metadata.txt", "utf8")).trim().replaceAll("\r\n","\n");
   assert.ok(text.startsWith(header + "\n"));
   assert.equal(text.match(/==UserScript==/g).length, 1);
-  assert.match(header, /@run-at\s+document-start/);
-  for (const key of ["updateURL", "downloadURL"]) {
-    assert.ok(header.split("\n").some(line => line.includes("@" + key) && line.endsWith("/main/BWatch.js")));
-  }
+  const fields = Array.from(header.matchAll(/^\/\/ @([\w-]+)[ \t]+(.+)$/gm));
+  const values = key => fields.filter(m => m[1] === key).map(m => m[2]);
+  const url = "https://raw.githubusercontent.com/archon111/BWatch-Lite/main/BWatch.js";
+  assert.equal(values("version").length, 1);
+  assert.deepEqual(values("run-at"), ["document-start"]);
+  assert.deepEqual(values("match"), ["https://live.bilibili.com/*"]);
+  assert.deepEqual(values("updateURL"), [url]);
+  assert.deepEqual(values("downloadURL"), [url]);
+  assert.deepEqual(values("grant").sort(), [
+    "GM_getValue", "GM_notification", "GM_setValue", "GM_xmlhttpRequest", "unsafeWindow",
+  ]);
   assert.ok(text.includes(".bw-grid.bw-directed"));
   assert.ok(text.includes("播放器实例管理"));
   assert.ok(!text.includes("断流重连 3 次"));
