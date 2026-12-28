@@ -1,0 +1,18 @@
+{
+  "name": "bwatch-lite",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "node scripts/build.js",
+    "check:build": "node scripts/build.js --check",
+    "verify": "npm run check:build && node --check BWatch.js && npm test",
+    "test": "node --test",
+    "context": "node scripts/context.js"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}

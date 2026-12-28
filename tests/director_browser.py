@@ -1,46 +1,255 @@
-"""Offline browser regression tests. Run with Python, Playwright and installed Chrome."""
+"""Offline regression tests. Use installed Chrome or Playwright Firefox."""
+import argparse
+import subprocess
 from pathlib import Path
-import re
 
 from playwright.sync_api import sync_playwright
 
 
-# Only the test page substitutes the player/network boundaries. Use the production
-# layout, buttons, status parser, polling, removal and persistence paths.
-SOURCE = (Path(__file__).resolve().parents[1] / "BWatch.js").read_text(encoding="utf-8")
-SOURCE = re.sub(r'<link rel="preconnect".*?>', '', SOURCE)
-MOCK = """
-  startLiveMonitorLoop = connectRoomDanmakuWs = () => {};
-  safeFetchJson = async () => ({code: 0, data: {by_room_ids: window.statuses}});
-  loadStreamIntoInstance = id => {
-    const item = activeInstances.get(id);
-    item.loadedAudioOnly = isRoomAudioOnly(id);
-    item.loads = (item.loads || 0) + 1;
-    Object.defineProperty(item.video, "readyState", { value: 3, configurable: true });
-  };
-  window.app = {state, director, activeInstances, interruptions, markInterrupted,
-    clearInterruption, addWatchingRoom, removeWatchingRoom, syncGridSlots,
-    handleWatchedRoomOffline, runLiveStatusCheck, renderSidebarContent, directorBoxes};
-  injectStylesAndMountShell();
-"""
-SOURCE = SOURCE.replace("  injectStylesAndMountShell();", MOCK)
-SOURCE = SOURCE.replace("window.stop();", "").replace("test(location.pathname)", 'test("/bwatch")')
+# Smoke, player and audio checks run the unmodified release with offline inputs.
+ROOT = Path(__file__).resolve().parents[1]
+RELEASE = (ROOT / "BWatch.js").read_text(encoding="utf-8")
+URL = "https://bwatch.invalid/bwatch"
+
+
+def offline(route):
+    if route.request.url in (URL, URL + "-other"):
+        route.fulfill(content_type="text/html", body="<body>Offline test</body>")
+    else:
+        route.abort()
+
+
+def open_fixture(page, url=URL):
+    # Firefox rejects navigation in offline mode even for an intercepted URL.
+    # Allow only the in-memory document, then disconnect before script execution.
+    page.context.set_offline(False)
+    try:
+        page.goto(url)
+    finally:
+        page.context.set_offline(True)
+
+
+def check_release(page):
+    """Run both real entry paths without patching the generated script."""
+    open_fixture(page, URL + "-other")
+    page.evaluate(RELEASE)
+    assert page.locator("#bwatch-launcher").count() == 1
+    assert page.locator("#bw-grid").count() == 0
+    open_fixture(page)
+    page.evaluate("""() => {
+      window.GM_getValue = () => ({activeTab:"layout", watchingIds:[], savedRooms:[],
+                                   notifyAllFollowing:false});
+      window.GM_setValue = () => {};
+      window.GM_xmlhttpRequest = () => { throw Error("unexpected request"); };
+    }""")
+    page.evaluate(RELEASE)
+    assert page.locator("#bw-grid").count() == 1
+    assert page.locator("#bwatch-launcher").count() == 0
+    assert page.evaluate("typeof window.app === 'undefined'")
+
+
+def track_tasks(page):
+    # Count live registrations, not just how often setup ran.
+    page.evaluate("""() => {
+      const pending = new Map();
+      for (const kind of ["Timeout", "Interval"]) {
+        const start = window["set"+kind].bind(window);
+        const clear = window["clear"+kind].bind(window);
+        window["set"+kind] = (fn, ms, ...args) => {
+          const id = start(() => {
+            if (kind === "Timeout") pending.delete(id);
+            fn(...args);
+          }, ms);
+          pending.set(id,ms);
+          return id;
+        };
+        window["clear"+kind] = id => {pending.delete(id); clear(id);};
+      }
+      window.tasksAt = ms => [...pending.values()].filter(value => value === ms).length;
+      const listeners = new Set();
+      for (const action of ["add","remove"]) {
+        const original = document[action+"EventListener"].bind(document);
+        document[action+"EventListener"] = (type, fn, opts) => {
+          if (type === "visibilitychange") {
+            if (action === "add") listeners.add(fn);
+            else listeners.delete(fn);
+          }
+          return original(type,fn,opts);
+        };
+      }
+      window.visibilityListeners = () => listeners.size;
+    }""")
+
+
+def check_players(page):
+    open_fixture(page)
+    track_tasks(page)
+    page.evaluate(Path(__file__).with_name("player_browser.js").read_text(encoding="utf-8"))
+    page.evaluate(RELEASE)
+    page.wait_for_function("playback.video.length && playback.manifests.length")
+    assert page.evaluate("playback.video") == [True]
+    # Fake decoders have no blob source. Trigger the mix timer through the actual panel.
+    page.evaluate("document.querySelector('[data-bus=autoLevel]').dispatchEvent(new Event('change'))")
+    assert page.evaluate("tasksAt(100)") == 1
+    page.evaluate("document.querySelector('[data-mix-ao=\"1\"]').click()")
+    page.wait_for_function("playback.video.length === 2")
+    assert page.evaluate("playback.video") == [True, False]
+    assert page.locator("#bw-audio-pool [data-room-id]").count() == 1
+    page.evaluate("document.querySelector('[data-mix-ao=\"1\"]').click()")
+    page.wait_for_function("playback.video.length === 3")
+    assert page.evaluate("playback.video") == [True, False, True]
+    assert page.evaluate("playback.closed") == 2
+    assert page.evaluate("""() => {
+      const slider = document.querySelector(".bw-vod-seek");
+      const add = window.addEventListener, remove = window.removeEventListener;
+      const events = {pointercancel: new Set(), pointerup: new Set()};
+      window.addEventListener = function(type, fn, opts) {
+        events[type]?.add(fn);
+        return add.call(window, type, fn, opts);
+      };
+      window.removeEventListener = function(type, fn, opts) {
+        events[type]?.delete(fn);
+        return remove.call(window, type, fn, opts);
+      };
+      try {
+        for (const event of ["pointerup","pointerup","pointercancel"]) {
+          slider.dispatchEvent(new PointerEvent("pointerdown"));
+          window.dispatchEvent(new PointerEvent(event));
+          if (events.pointerup.size || events.pointercancel.size) return false;
+        }
+        return true;
+      } finally {
+        window.addEventListener = add;
+        window.removeEventListener = remove;
+      }
+    }""")
+    page.keyboard.press("ArrowRight")
+    assert page.evaluate("playback.seek") == [5]
+    page.evaluate("document.querySelector('.bw-vod-qn').dispatchEvent(new Event('change'))")
+    page.wait_for_function("playback.manifests.length === 2")
+    assert page.evaluate("playback.resets === 1 && playback.revoked.length === 1 && playback.revoked[0] === playback.manifests[0]"), page.evaluate("playback.revoked.length")
+    page.evaluate("document.querySelector('.bw-btn-vod-mode').click()")
+    assert page.locator(".bw-vod-iframe").count() == 1
+    assert page.locator('[data-mix-vol="vod"]').count() == 0
+    assert page.evaluate("playback.resets === 2 && playback.revoked.length === 2 && playback.revoked[1] === playback.manifests[1]")
+    # Closing while a fallback is pending must not start DASH on a detached tile.
+    page.evaluate("playback.missingIndex = true; document.querySelector('.bw-btn-vod-mode').click()")
+    page.wait_for_function("!!playback.finishFallback")
+    page.evaluate("document.querySelector('.bw-btn-vod-close').click()")
+    page.evaluate("playback.finishFallback()")
+    page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => resolve(true)))")
+    assert page.evaluate("playback.manifests.length") == 2, page.evaluate("playback.manifests.length")
+    page.evaluate("document.querySelector('.bw-btn-close').click()")
+    assert page.evaluate("playback.closed === 3 && !tasksAt(100) && !tasksAt(2000)")
+    assert page.locator("#bw-grid .bw-tile").count() == 0
+
+
+def check_audio(page):
+    # Render four channels in memory. Channels 0/1 measure the final bus, channel 2
+    # taps the manual gain before processing. No signal goes to system audio.
+    open_fixture(page)
+    page.evaluate(Path(__file__).with_name("player_browser.js").read_text(encoding="utf-8"))
+    page.evaluate("""() => {
+      window.GM_getValue = () => ({
+        activeTab:"mixer", watchingIds:[1], savedRooms:[], busLimit:false,
+        autoLevel:false, priorityRoom:"", notifyAllFollowing:false,
+        audioPrefs:{1:{volume:1,pan:0,muted:false,voiceDb:0}},
+      });
+      const ctx = window.offlineMix = new OfflineAudioContext(4,8192,44100);
+      ctx.destination.channelInterpretation = "discrete";
+      ctx.createMediaElementSource = () => {
+        const input = ctx.createConstantSource();
+        input.offset.value = 0.0625;
+        input.start();
+        return input;
+      };
+      // Simulate a running media context, but use real offline nodes for the complete graph.
+      window.AudioContext = function() {
+        return new Proxy(ctx, { get(target, name) {
+          if (name === "state") return "running";
+          const value = target[name];
+          return typeof value === "function" ? value.bind(target) : value;
+        }});
+      };
+    }""")
+    page.evaluate(RELEASE)
+    page.wait_for_function("playback.video.length === 1")
+    result = page.evaluate("""async () => {
+      const video = document.querySelector("#bw-grid video");
+      Object.defineProperty(video,"currentSrc",{value:"blob:offline"});
+      video.dispatchEvent(new Event("loadedmetadata"));
+      const chain = video._bwAudioChain;
+      const volume = document.querySelector("[data-mix-vol]");
+      volume.value = 300;
+      volume.dispatchEvent(new Event("input"));
+      const limiter = document.querySelector("[data-bus=busLimit]");
+      limiter.checked = true;
+      limiter.dispatchEvent(new Event("change"));
+      const tap = offlineMix.createChannelMerger(4);
+      chain.gainNode.connect(tap,0,2);
+      tap.connect(offlineMix.destination);
+      // Supply a loud signal after the per-source compressor to exercise the final limiter.
+      const extra = offlineMix.createConstantSource();
+      extra.offset.value = 4;
+      extra.connect(chain.pannerNode);
+      extra.start();
+      const output = await offlineMix.startRendering();
+      const peak = index => Math.max(...output.getChannelData(index).map(Math.abs));
+      return {manual:peak(2), bus:peak(0), same:video._bwAudioChain === chain};
+    }""")
+    assert result["same"] and abs(result["manual"] - 0.1875) < 0.0001, result
+    assert 0.5 < result["bus"] <= 0.89126, result
 
 
 def run(page):
     errors = []
     page.on("pageerror", lambda error: errors.append(str(error)))
     page.set_default_timeout(3000)
-    page.route("**/*", lambda route: route.abort())
+    page.route("**/*", offline)
+    check_release(page)
+    check_players(page)
+    check_audio(page)
+    # Only director scenarios expose internal controls, via a separate in-memory bundle.
+    fixture = subprocess.check_output(["node", "tests/build-director.js"], cwd=ROOT, encoding="utf-8")
     evaluate = page.evaluate
     click = page.click
 
     def open_rooms(n, mains, saved=None):
-        page.goto("about:blank")
+        open_fixture(page)
+        track_tasks(page)
         evaluate("""config => {
           window.GM_getValue = () => config;
-          window.GM_setValue = (_, value) => window.saved = structuredClone(value);
+          window.GM_setValue = (key, value) => {
+            if (key !== "bwatch_monitor_ui_v3") throw Error("storage key changed");
+            window.saved = structuredClone(value);
+          };
           window.GM_xmlhttpRequest = () => { throw Error("unexpected network request"); };
+          window.pages = [];
+          window.posts = 0;
+          window.WebSocket = class {
+            close() {}
+            send() { throw Error("unexpected socket send"); }
+          };
+          window.fetch = async (url, options) => {
+            const {pathname, searchParams} = new URL(url);
+            if (options?.method === "POST") {
+              window.posts++;
+              throw Error("POST blocked in offline fixture");
+            }
+            const reply = data => new Response(JSON.stringify({code:0, data}));
+            if (pathname.endsWith("/following")) {
+              const n = Number(searchParams.get("page"));
+              pages.push(n);
+              if (n === 2 && pages.length === 2) throw Error("offline retry");
+              const ids = n === 1 ? [1] : n === 2 ? [1,2] : [];
+              return reply({list: ids.map(roomid => ({roomid, live_status:1})), has_more:n < 2});
+            }
+            if (pathname.endsWith("/getRoomBaseInfo")) return reply({by_room_ids: window.statuses});
+            if (pathname.endsWith("/getInfoByRoom")) return reply({room_info:{live_status:1}});
+            if (pathname.endsWith("/room_init")) return reply({room_id:searchParams.get("id")});
+            if (pathname.endsWith("/nav") || pathname.endsWith("/getDanmuInfo")) return reply({});
+            throw Error("unexpected offline request");
+          };
         }""", saved or {
             "activeTab": "layout", "watchingIds": list(range(1, n + 1)),
             "savedRooms": [{"room_id": i, "uname": f"模拟 {i}"} for i in range(1, 13)],
@@ -48,13 +257,16 @@ def run(page):
             "director": {"mode": "multi", "mains": list(range(1, mains + 1)),
                          "pairDirection": "vertical"},
         })
-        evaluate(SOURCE)
+        evaluate(fixture)
+        assert evaluate("!!window.app && !!app.directorBoxes")
+        assert evaluate("app.activeInstances.size") == (len(saved["watchingIds"]) if saved else n)
+        assert evaluate("[...app.activeInstances.values()].every(i => i.loads === 1)")
 
     def poll(statuses):
         evaluate("""statuses => {
           window.statuses = Object.fromEntries(Object.entries(statuses).map(
             ([id, value]) => [id, {live_status: value}]));
-          return app.runLiveStatusCheck(false);
+          return app.checkLiveStatusChanges(false);
         }""", {str(key): value for key, value in statuses.items()})
 
     def check(ids, columns):
@@ -66,6 +278,127 @@ def run(page):
         else:
             assert page.locator("[data-arrange]:enabled").count() == 0
         assert evaluate("""() => [...app.activeInstances.values()].every(i => i.loads === 1)""")
+
+    open_rooms(0, 0)
+    click('[data-main-tab="rooms"]')
+    click('[data-room-sub="following"]')
+    # The first short page should trigger a real IntersectionObserver without a click.
+    page.wait_for_function("pages.length === 2 && document.querySelector('.bw-follow-footer button').textContent === '重试'")
+    assert page.locator("[data-toggle-follow]").count() == 1
+    click(".bw-follow-footer button")
+    page.wait_for_function("document.querySelector('.bw-follow-footer span').textContent.includes('已到底')")
+    assert evaluate("pages") == [1, 2, 2]
+    assert page.locator("[data-toggle-follow]").count() == 2
+    click('[data-toggle-follow="2"]')
+    assert evaluate("app.state.watchingIds") == [2]
+    assert evaluate("pages") == [1, 2, 2]
+    # Test both a redrawn header and a fresh view. Each click starts exactly one sequence.
+    for refresh_count in (1, 2):
+        click('[data-room-sub="following"]')
+        page.wait_for_function("document.querySelector('.bw-follow-footer span').textContent.includes('已到底')")
+        assert evaluate("pages") == [1, 2, 2] + [1, 2] * refresh_count, evaluate("pages")
+        assert page.locator("[data-toggle-follow]").count() == 2
+
+    open_rooms(2, 2)
+    click('[data-main-tab="danmaku"]')
+    page.wait_for_function("app.activeInstances.get(1).ws && app.activeInstances.get(2).ws")
+    evaluate("""async () => {
+      const meta = [];
+      meta[15] = {extra:{id_str:"same"}};
+      const body = new TextEncoder().encode(JSON.stringify({cmd:"DANMU_MSG",info:[meta,"sample"]}));
+      const bytes = new Uint8Array(body.length + 16);
+      const view = new DataView(bytes.buffer);
+      view.setUint32(0, bytes.length);
+      view.setUint16(4, 16);
+      view.setUint32(8, 5);
+      bytes.set(body, 16);
+      for (const id of [1,1,2]) {
+        await app.activeInstances.get(id).ws.onmessage({data:bytes.buffer});
+      }
+    }""")
+    page.wait_for_selector("#bw-dm-list .bw-dm-text")
+    assert page.locator("#bw-dm-list .bw-dm-text").all_text_contents() == ["sample"]
+    click('[data-dm-scope="all"]')
+    assert page.locator("#bw-dm-list .bw-dm-text").all_text_contents() == ["sample", "sample"]
+    click("#bw-dm-sc-toggle")
+    assert page.locator("#bw-dm-list .bw-dm-text").count() == 0
+    page.select_option("#bw-dm-send-room-select", "1")
+    page.fill("#bw-dm-input", "offline draft")
+    evaluate("void app.handleStreamDisconnectOrError(1, 'offline test')")
+    page.wait_for_function("app.activeInstances.get(1).timers.has('backoff')")
+    assert page.is_disabled("#bw-dm-send")
+    page.press("#bw-dm-input", "Enter")
+    assert evaluate("posts") == 0
+    assert evaluate("app.director.mains") == [1, 2]
+    page.wait_for_function("app.activeInstances.get(1).loads === 2")
+    assert evaluate("app.activeInstances.get(2).loads === 1")
+    assert evaluate("""async () => {
+      const inst = app.activeInstances.get(1);
+      inst.reconnectAttempts = 5;
+      await app.handleStreamDisconnectOrError(1, "test");
+      if (inst.timers.has("backoff") || inst.loads !== 2) return false;
+      inst.subEl.querySelector(".bw-btn-retry-live").click();
+      return inst.loads === 3 && inst.reconnectAttempts === 0;
+    }""")
+    evaluate("app.clearInterruption(1)")
+    assert page.is_enabled("#bw-dm-send")
+    assert page.input_value("#bw-dm-input") == "offline draft"
+
+    open_rooms(1, 1)
+    assert evaluate("""() => {
+      app.state.sidebarWidth = 421;
+      app.saveState();
+      app.state.sidebarWidth = 422;
+      app.saveState();
+      window.dispatchEvent(new Event("pagehide"));
+      return saved.sidebarWidth === 422 && tasksAt(150) === 0;
+    }""")
+    open_rooms(1, 1, evaluate("window.saved"))
+    assert evaluate("app.state.sidebarWidth === 422 && app.director.layoutByCount[2].mode === 'vertical'")
+    assert evaluate("app.checkBalance()")
+    assert evaluate("""() => {
+      for (let i=0; i<6; i++) {
+        app.state.notifyIntervalSec = i%2 ? 20 : 60;
+        app.restartChecks();
+        app.state.activeTab = "mixer";
+        app.renderSidebarContent();
+        if (tasksAt(80) !== 1) return false;
+        app.state.activeTab = "layout";
+        app.renderSidebarContent();
+        if (tasksAt(80)) return false;
+      }
+      return visibilityListeners() === 1 && tasksAt(3500) === 1 &&
+        tasksAt(60000) === 0 && tasksAt(20000) === 1;
+    }""")
+    assert evaluate("""() => {
+      for(let i=0; i<6; i++) app.showInAppLiveBanner({uname:"demo",title:"test"});
+      const cards = document.querySelectorAll(".bw-live-alert-card");
+      if (cards.length !== 4 || tasksAt(12000) !== 4) return false;
+      cards[0].querySelector("[data-alert-dismiss]").click();
+      return tasksAt(12000) === 3;
+    }""")
+    assert evaluate("""async () => {
+      // Simulate a late HLS library load while the room is being switched.
+      const inst = app.activeInstances.get(1);
+      let probed = false;
+      window.Hls = {isSupported() { probed = true; return false; }};
+      const pending = app.startHlsPlayback(inst.video, "", "", inst.tipEl, inst.subEl, inst);
+      inst.loadSeq = (inst.loadSeq || 0) + 1;
+      await pending;
+      delete window.Hls;
+      return !probed;
+    }""")
+    assert evaluate("""async () => {
+      const timers = app.activeInstances.get(1).timers;
+      const waiting = timers.wait("stream", 12500);
+      timers.every("heartbeat", 30000, () => {});
+      app.state.autoLevel = true;
+      app.syncMixTimer();
+      app.syncMixTimer();
+      if (tasksAt(100) !== 1) return false;
+      app.removeWatchingRoom(1);
+      return !tasksAt(30000) && !tasksAt(12500) && !tasksAt(100) && !await waiting;
+    }""")
 
     open_rooms(3, 3)
     click('[data-arrange="horizontal"]')
@@ -169,6 +502,66 @@ def run(page):
                 Math.abs(boxes.reduce((sum,r) => sum+r[2]*r[3],0)-10000)<0.01;
             }""")
         poll({n: 0})
+    # Grid edits seed the first canvas. Later changes belong to one mode only.
+    open_rooms(2, 2)
+    click('[data-arrange="horizontal"]')
+    click('[data-do="grid"]')
+    assert evaluate("app.director.mode") == "grid"
+    original = evaluate("app.directorBoxes()")
+    def resize_tile(dx, dy):
+        grip = page.locator('[data-stage-slot="1"] .bw-size').bounding_box()
+        x, y = grip["x"] + 8, grip["y"] + 8
+        page.mouse.move(x, y)
+        page.mouse.down()
+        page.mouse.move(x + dx, y + dy, steps=4)
+        page.mouse.up()
+
+    # The grip may be on the outermost edge. Keep the release inside both browsers.
+    resize_tile(-60, -50)
+    grid = evaluate("app.directorBoxes()")
+    assert grid != original
+    click('[data-do="canvas"]')
+    assert evaluate("app.director.mode") == "canvas"
+    assert evaluate("app.directorBoxes()") == grid
+    resize_tile(-80, -60)
+    canvas = evaluate("app.directorBoxes()")
+    assert canvas != grid and canvas["2"] == grid["2"]
+    click('[data-do="multi"]')
+    check([1, 2], 2)
+    click('[data-do="grid"]')
+    assert evaluate("app.directorBoxes()") == grid
+    click('[data-do="canvas"]')
+    assert evaluate("app.directorBoxes()") == canvas
+    evaluate("window.dispatchEvent(new Event('pagehide'))")
+    open_rooms(0, 0, evaluate("window.saved"))
+    assert evaluate("app.directorBoxes()") == canvas
+    click('[data-do="grid"]')
+    assert evaluate("app.directorBoxes()") == grid
+    click('[data-do="multi"]')
+    check([1, 2], 2)
+    assert evaluate("getComputedStyle(document.querySelector('[data-stage-slot]')).position") == "absolute"
+    click('[data-preset-id="auto"]')
+    assert evaluate("getComputedStyle(document.querySelector('#bw-grid')).display") == "grid"
+    click('[data-do="multi"]')
+    check([1, 2], 2)
+
+    for dock in ["right", "top", "bottom", "left"]:
+        click(f'[data-set-dock="{dock}"]')
+        assert page.get_attribute("#bw-app", "data-dock") == dock
+    click("#bw-btn-collapse")
+    assert page.get_attribute("#bw-app", "data-collapsed") == "1"
+    click('[data-main-tab="rooms"]')
+    assert page.get_attribute("#bw-app", "data-collapsed") == "0"
+    for tab, selector in [("add", "#bw-add-room-input"), ("alerts", "#bw-alert-clear"),
+                          ("quick", "[data-quick-sub=vod]"), ("saved", "#bw-room-filter")]:
+        click(f'[data-room-sub="{tab}"]')
+        page.wait_for_selector(selector)
+    click('[data-room-sub="quick"]')
+    click('[data-quick-sub="vod"]')
+    page.wait_for_selector("#bw-vod-search-input")
+    click('[data-quick-sub="rooms"]')
+    assert page.locator("[data-qk-close]").count() == 2
+
     # Scene tests operate through the same controls as a user. All sources are synthetic.
     def scene(action):
         click(f'[data-scene="{action}"]')
@@ -351,8 +744,16 @@ def run(page):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--browser", choices=["chrome", "firefox"], default="chrome")
+    args = parser.parse_args()
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(channel="chrome", headless=True)
-        run(browser.new_page(viewport={"width": 1440, "height": 810}))
-        browser.close()
-        print("Director regression checks passed")
+        if args.browser == "firefox":
+            browser = playwright.firefox.launch(headless=True)
+        else:
+            browser = playwright.chromium.launch(channel="chrome", headless=True)
+        try:
+            run(browser.new_page(viewport={"width": 1440, "height": 810}, offline=True))
+        finally:
+            browser.close()
+        print(f"Director regression checks passed ({args.browser})")

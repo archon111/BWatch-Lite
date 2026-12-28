@@ -1,0 +1,227 @@
+// 任务导航与聊天快照共用这份索引。只登记明确允许分享的源码、测试和片段。
+// block 定位固定缩进的代码块，缩进变化时校验会提醒更新位置。
+export const modules = {
+  "live-player": {
+    title: "直播重连、卡顿与卸载",
+    guide: "核实下播和退避等待都会重新检查实例与序号。此处省略请求、播放器库和弹幕连接，确认下播后的补位见 rooms。",
+    tests: "node --test tests/live.test.js",
+    parts: [
+      { file: "src/player/live/reconnect.js", symbols: ["function handleStreamDisconnectOrError("] },
+      { file: "src/player/live/watchdog.js", symbols: ["export function startStreamWatchdog("] },
+      { file: "src/player/live/engine.js", symbols: ["export function destroyMediaEngine("] },
+      { file: "tests/live.test.js", symbols: ["function setupLive("] },
+    ],
+  },
+  "vod-player": {
+    title: "主站进度回调、换画质和关闭",
+    guide: "当前实例保存在 vodSlot.current。换画质可以复用音频链，关闭则释放。这里只含生命周期、时间轴和离线样例。保存格式见 vod-storage。",
+    tests: "node --test tests/vod.test.js",
+    parts: [
+      { file: "src/player/vod/runtime.js", symbols: ["export function releaseRuntime("] },
+      { file: "src/player/vod/timeline.js", symbols: ["export function prepareTimeline("] },
+      { file: "tests/vod.test.js", symbols: ["assert.ok(runtime.aborted)"] },
+    ],
+  },
+  mixer: {
+    title: "自动均衡、优先与免避让",
+    guide: "当前直播和可处理的主站实例由 mixSources 提供。每 100 毫秒计算一次，电平表独立运行。音频节点连接与限幅见 audio。",
+    tests: "node --test tests/audio.test.js",
+    parts: [
+      { file: "src/audio/mixer.js", symbols: ["function updateMixer(", "function priorityIds("] },
+      { file: "src/audio/levels.js", symbols: ["export function setMixDb("] },
+      { file: "tests/audio.test.js", symbols: ["function setupMix("] },
+    ],
+  },
+  audio: {
+    title: "音频链、手动增益与总线限幅",
+    guide: "原生直连音量上限为 1。只有可接入的媒体才通过 Web Audio 增益和总线。省略 UI 和后台调节算法。音频输出还需离线浏览器验证。",
+    tests: "node --test tests/audio.test.js",
+    parts: [
+      { file: "src/audio/index.js", symbols: ["function ensureWebAudioChain(", "function applyRoomAudioState("] },
+      { file: "src/audio/bus.js", symbols: ["function getMixBus("] },
+      { file: "tests/audio.test.js", symbols: ["assert.equal(vod.video.volume, 1)"] },
+    ],
+  },
+  api: {
+    title: "接口响应与直播状态",
+    guide: "只看 JSON 错误分类和状态解析。未包含个人信息、房间详情构造、登录和发送请求。",
+    tests: "node --test tests/api.test.js",
+    parts: [
+      { file: "src/api/http.js", block: "export async function safeFetchJson(" },
+      { file: "src/api/rooms.js", block: "export function liveStatus(" },
+      { file: "src/api/rooms.js", block: "export function isOffline(" },
+      { file: "src/api/rooms.js", block: "function followingPageInfo(" },
+      { file: "tests/api.test.js", block: "async function checkResponses(" },
+    ],
+  },
+  following: {
+    title: "关注瀑布流与手动重试",
+    guide: "fetchFollowingPage 每次请求 10 条。此处只列分页判定、列表状态与加载回调，不含卡片和房间资料。观察器在 renderFollowingTab 中创建。",
+    tests: "node --test tests/following.test.js",
+    parts: [
+      { file: "src/api/rooms.js", block: "function followingPageInfo(" },
+      { file: "src/rooms/following.js", symbols: ["export function createFollowingPager("] },
+      { file: "src/ui/rooms/following.js", block: "    async function loadMore(" },
+      { file: "tests/following.test.js", symbols: ["assert.equal(pager.page, 2)"] },
+    ],
+  },
+  rooms: {
+    title: "上下屏、断流与确认下播补位",
+    guide: "加载器在核实期间调用 markInterrupted，确认下播交给 handleWatchedRoomOffline。isPlayable 由入口提供，排除纯音频和未就绪画面。未含实际拉流。",
+    tests: "node --test tests/rooms.test.js",
+    parts: [
+      { file: "src/rooms/watching.js", symbols: ["export function createWatching("] },
+      { file: "src/rooms/interruptions.js", symbols: ["function handleWatchedRoomOffline("] },
+      { file: "src/api/rooms.js", block: "export function liveStatus(" },
+      { file: "src/api/rooms.js", block: "export function isOffline(" },
+      { file: "tests/rooms.test.js", block: "function setupBreak(" },
+      { file: "tests/rooms.test.js", block: "function checkReplacement(" },
+    ],
+  },
+  monitor: {
+    title: "直播状态轮询、过期检查与自动观看",
+    guide: "createLiveMonitor 持有基线标记、请求队列和本次开播的自动观看记录。省略收藏详情更新和网络层。",
+    tests: "node --test tests/rooms.test.js",
+    parts: [
+      { file: "src/rooms/monitor.js", block: "  function checkLiveStatusChanges(" },
+      { file: "src/rooms/monitor.js", block: "  async function runLiveStatusCheck(" },
+      { file: "tests/rooms.test.js", block: "function monitoring(" },
+      { file: "tests/rooms.test.js", block: "async function checkStalePoll(" },
+    ],
+  },
+  danmaku: {
+    title: "弹幕去重与聚合显示",
+    guide: "handleDanmuCmd 分别用 dm、sc 前缀加房间和消息标识去重，空标识不拦截。省略个人资料、内容映射与 DOM。",
+    tests: "node --test tests/danmaku.test.js",
+    parts: [
+      { file: "src/danmaku/messages.js", block: "function readMessageId(" },
+      { file: "src/danmaku/messages.js", block: "  function isDuplicateDanmaku(" },
+      { file: "src/danmaku/messages.js", block: "  function append(" },
+      { file: "src/danmaku/filter.js", symbols: ["export function createDanmakuFilter("] },
+      { file: "tests/danmaku.test.js", block: "function regular(" },
+      { file: "tests/danmaku.test.js", block: "function checkDuplicates(" },
+    ],
+  },
+  composer: {
+    title: "发送目标与草稿保护",
+    guide: "只模拟发送。文字和表情共用目标校验，postDanmaku 由接口层提供。不要提供真实账号、请求正文或草稿。",
+    tests: "node --test tests/composer.test.js",
+    parts: [
+      { file: "src/danmaku/composer.js", symbols: ["async function sendLiveDanmaku("] },
+      { file: "src/ui/danmaku.js", block: "  function syncComposer(" },
+      { file: "tests/composer.test.js", symbols: ["function setupComposer("] },
+    ],
+  },
+  socket: {
+    title: "弹幕协议、连接与释放",
+    guide: "只含编解码、连接释放与离线测试。连接握手和网络响应未导出。不要提供真实数据包。",
+    tests: "node --test tests/socket.test.js",
+    parts: [
+      { file: "src/danmaku/protocol.js", symbols: ["export async function parseWsBuffer("] },
+      { file: "src/danmaku/socket.js", block: "  function disconnectRoomDanmaku(" },
+      { file: "src/danmaku/socket.js", block: "  function closeSocket(" },
+      { file: "tests/socket.test.js", symbols: ["function setupSockets("] },
+    ],
+  },
+  config: {
+    title: "默认配置和旧版导播迁移",
+    guide: "入口传入保存值和预设。收藏合并由 normalizeSavedRooms 负责，此快照不含收藏处理和房间资料。",
+    tests: "node --test tests/config.test.js",
+    parts: [
+      { file: "src/config.js", block: "function defaults(" },
+      { file: "src/config.js", block: "function isRecord(" },
+      { file: "src/config.js", block: "function migrateLayouts(" },
+      { file: "src/config.js", block: "export function createState(" },
+      { file: "tests/config.test.js", block: "function checkLayoutMigration(" },
+    ],
+  },
+  storage: {
+    title: "脚本配置读写与延迟保存",
+    guide: "入口注入 GM_getValue、GM_setValue 和保存成功回调，pagehide 时调用 flush。仅含源码与模拟测试。",
+    tests: "node --test tests/storage.test.js",
+    parts: [
+      { file: "src/storage.js", symbols: ["export function createSettingsStore("] },
+      { file: "src/main.js", block: "  function saveState(" },
+      { file: "tests/storage.test.js", symbols: ["assert.throws(() => store.flush()"] },
+      { file: "src/timers.js", block: "export function createTimers(" },
+    ],
+  },
+  "vod-storage": {
+    title: "主站进度和最近播放",
+    guide: "localStorage 按分集记进度，按合集记历史。资料只取源码与模拟测试，不查询浏览器。",
+    tests: "node --test tests/vod-storage.test.js",
+    parts: [
+      { file: "src/vod-storage.js", symbols: ["export function createVodStorage("] },
+      { file: "tests/vod-storage.test.js", symbols: ["function library("] },
+    ],
+  },
+  timers: {
+    title: "任务替换、销毁和状态轮询",
+    guide: "页面、直播间、断流记录各有独立任务表。业务层负责在异步操作结束时核对实例是否仍有效。",
+    tests: "node --test tests/timers.test.js",
+    parts: [
+      { file: "src/timers.js", symbols: ["export function createTimers(", "export function restartMonitor("] },
+      { file: "src/main.js", block: "  function startLiveMonitorLoop(" },
+      { file: "src/audio/mixer.js", block: "  function syncMixTimer(" },
+      { file: "tests/timers.test.js", symbols: ["timers.wait(\"ws\""] },
+      { file: "tests/clock.js", symbols: ["export function fakeClock("], optional: true },
+    ],
+  },
+  director: {
+    title: "主屏同步、网格和画布",
+    guide: "syncDirector 接收可见列表和仍在播放的判断函数。拖动在舞台换算为百分比，resizeGrid 返回 null 时不提交。多主屏排列见 layout。",
+    tests: "node --test tests/director.test.js",
+    parts: [
+      { file: "src/layout/director.js", block: "export function syncDirector(" },
+      { file: "src/layout/geometry.js", symbols: ["export function resizeGrid(", "export function canvasBox("] },
+      { file: "tests/director.test.js", symbols: ["assert.deepEqual(d.hiddenMains, []"] },
+    ],
+  },
+  scenes: {
+    title: "场景字段、切换策略与位置还原",
+    guide: "scenePlan 只预览。确认后 applySceneData 更新配置，入口负责同步播放。冲突对话框和历史见 scene-history。",
+    tests: "node --test tests/scenes.test.js",
+    parts: [
+      { file: "src/scenes/model.js", symbols: ["function captureScene(", "function applySceneData("] },
+      { file: "tests/scenes.test.js", symbols: ["assert.deepEqual(plan.ids, ids)"] },
+    ],
+  },
+  "scene-history": {
+    title: "场景冲突、取消、返回与恢复",
+    guide: "入口只保留 origin 和 previous 两份历史。确认前不能执行 apply。字段采集和实际还原见 scenes，不含播放代码。",
+    tests: "node --test tests/scenes.test.js",
+    parts: [
+      { file: "src/scenes/session.js", symbols: ["function switchScene("] },
+      { file: "src/scenes/model.js", block: "  function scenePlan(" },
+      { file: "src/ui/scenes.js", block: "  function confirmScene(" },
+      { file: "tests/scenes.test.js", symbols: ["assert.equal(state.sceneSession, null)"] },
+    ],
+  },
+  sidebar: {
+    title: "侧栏停靠、尺寸和面板清理",
+    guide: "拖动计算尺寸，applyShellDockClasses 写入样式属性。切换面板时先关闭临时资源。省略各面板的具体内容。",
+    tests: "node --test tests/ui.test.js",
+    parts: [
+      { file: "src/ui/sidebar.js", symbols: ["export function resizeSidebar(", "export function createSidebar("] },
+      { file: "src/ui/shell.js", block: "  function applyShellDockClasses(" },
+      { file: "tests/ui.test.js", block: "function checkResize(" },
+      { file: "tests/ui.test.js", block: "function checkDisposal(" },
+    ],
+  },
+  layout: {
+    title: "主屏排列和末行对齐",
+    guide: "data-align → setMainLayout → mainLayout → packSlots → placeSlot。坐标以整个舞台的百分比表示。",
+    tests: "node --test tests/layout.test.js",
+    parts: [
+      { file: "src/layout/arrange.js", symbols: ["export function layoutColumns(", "export function packSlots("] },
+      { file: "src/layout/geometry.js", block: "export function mainLayout(" },
+      { file: "src/layout/stage.js", block: "export function stageSize(" },
+      { file: "src/ui/director.js", block: "  function updateLayoutPicker(", symbols: ["data-align="] },
+      { file: "src/ui/director.js", block: "      if (e.target.dataset.align) {" },
+      { file: "src/ui/director.js", block: "  function setMainLayout(" },
+      { file: "src/layout/stage.js", block: "export function placeSlot(" },
+      { file: "tests/layout.test.js", symbols: ["assert.deepEqual(boxes.vod"] },
+      { file: "src/layout/geometry.js", block: "export function directorBoxes(", optional: true },
+    ],
+  },
+};
