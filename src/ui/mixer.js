@@ -1,6 +1,33 @@
 import { mixKey, VOD_SLOT_ID } from "../layout/slots.js";
 import { escapeHtml } from "./format.js";
 
+// 只改变显示。配置和场景仍保存均衡器使用的绝对电平（dBFS RMS）。
+const LEVEL_TARGETS = [
+  [-30, "轻柔（−6 dB）"], [-27, "偏轻（−3 dB）"], [-24, "标准（0 dB）"],
+  [-21, "偏响（+3 dB）"], [-18, "较响（+6 dB）"],
+];
+
+function renderLevelTarget(target, expanded) {
+  return `
+    <div class="bw-level-settings">
+      <label class="bw-bus-row">
+        <span>目标音量<small>相对标准</small></span>
+        <select class="bw-select sm" data-bus="levelTarget">
+          ${LEVEL_TARGETS.map(([db, label]) =>
+            `<option value="${db}" ${target === db ? "selected" : ""}>${label}</option>`).join("")}
+        </select>
+      </label>
+      <div class="bw-hint">自动调高较轻的声音，调低过响的声音，让各路音量更接近。</div>
+      <details ${expanded ? "open" : ""}>
+        <summary>专业参数</summary>
+        <div>目标电平 <b><span data-level-db>${target}</span> dBFS RMS</b></div>
+        <div>平均时间 <b>约 3 秒</b></div>
+        <div>每路补偿范围 <b>±12 dB</b></div>
+        <p>0 dBFS 是满刻度。平均电平（RMS）低于满刻度，给突然的响声留出空间。目标越接近 0，通常越响。</p>
+      </details>
+    </div>`;
+}
+
 //! src/ui/mixer.js · 混音控制面板，播放节点和混音更新由入口提供。
 export function createMixerPanel({
   state, sources, saveState, toggleVodAudioOnly, routeMixBus, resetLevel, updateMixer, syncMixTimer,
@@ -20,6 +47,7 @@ export function createMixerPanel({
       return;
     }
 
+    const expanded = container.querySelector(".bw-level-settings details")?.open;
     const controls = `
       <div class="bw-card bw-bus-card">
         <div class="bw-mixer-head"><b class="bw-room-name">统一混音</b>
@@ -33,11 +61,7 @@ export function createMixerPanel({
             <input type="checkbox" data-bus="busLimit" ${state.busLimit ? "checked" : ""}>总线限幅
           </label>
         </div>
-        ${state.autoLevel ? `<label class="bw-bus-row">目标电平
-          <select class="bw-select sm" data-bus="levelTarget">
-            ${[-30, -27, -24, -21, -18].map(db =>
-              `<option value="${db}" ${state.levelTarget === db ? "selected" : ""}>${db} dBFS RMS</option>`).join("")}
-          </select></label>` : ""}
+        ${state.autoLevel ? renderLevelTarget(Number(state.levelTarget), expanded) : ""}
         <label class="bw-bus-row" title="按音量检测发声，音乐也可能触发。主屏未指定或静音时不避让。">音源优先
           <select class="bw-select sm" data-bus="priorityRoom">
             <option value="">关闭</option>
@@ -106,7 +130,10 @@ export function createMixerPanel({
                 ${label}<div><i></i></div><output aria-live="off">—</output>
               </div>`).join("")}
             <div class="bw-audio-info"></div>
-            <div class="bw-mix-info"></div>
+            <div class="bw-mix-info" hidden>
+              <span class="bw-gain-badge" aria-live="off"></span>
+              <span class="bw-priority-info"></span>
+            </div>
           </div>
           <div class="bw-room-ops bw-ops-even">
             <button class="bw-mini-btn ${audioOnly ? "active" : ""}" data-mix-ao="${rid}">${audioOnly ? "恢复画面" : "纯音频"}</button>
@@ -151,6 +178,13 @@ export function createMixerPanel({
         const key = control.dataset.bus;
         state[key] = control.type === "checkbox" ? control.checked
           : key === "priorityRoom" ? control.value : Number(control.value);
+        if (key === "levelTarget") {
+          // 下一次均衡采样会读取新目标。原地更新说明，保留焦点和已展开的参数。
+          container.querySelector("[data-level-db]").textContent = state.levelTarget;
+          syncMixTimer();
+          saveState();
+          return;
+        }
         routeMixBus();
         for (const [rid, inst] of mixSources()) {
           if (key === "autoLevel") resetLevel(inst);

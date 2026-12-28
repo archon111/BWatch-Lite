@@ -144,6 +144,124 @@ def check_players(page):
     assert page.locator("#bw-grid .bw-tile").count() == 0
 
 
+def check_mixer(page):
+    """Check the visible presets against the values saved by the release."""
+    open_fixture(page)
+    track_tasks(page)
+    page.evaluate(Path(__file__).with_name("player_browser.js").read_text(encoding="utf-8"))
+    page.evaluate("""() => {
+      const initial = GM_getValue();
+      initial.sidebarWidth = 280;
+      initial.activeVod.title = "demo".repeat(20);
+      initial.levelTarget = -27;
+      window.GM_getValue = () => initial;
+    }""")
+    page.evaluate(RELEASE)
+    page.wait_for_function("playback.video.length && playback.manifests.length")
+    target = page.locator('[data-bus="levelTarget"]')
+    assert target.input_value() == "-27"
+    assert "偏轻" in target.locator("option:checked").inner_text()
+    assert not page.locator(".bw-bus-card details").evaluate("el => el.open")
+    page.locator(".bw-bus-card summary").click()
+    for value, label, delta in [(-30, "轻柔", "−6"), (-27, "偏轻", "−3"),
+                                (-24, "标准", "0"), (-18, "较响", "+6"), (-21, "偏响", "+3")]:
+        target.select_option(str(value))
+        selected = target.locator("option:checked").inner_text()
+        assert label in selected and f"{delta} dB" in selected, selected
+        info = page.locator(".bw-bus-card details").inner_text()
+        assert f"{value} dBFS RMS" in info and "±12 dB" in info and "3 秒" in info, info
+    page.wait_for_function("window.saved?.levelTarget === -21")
+    saved = page.evaluate("window.saved")
+    page.click('[data-main-tab="layout"]')
+    assert page.evaluate("tasksAt(80)") == 0
+    page.click('[data-main-tab="mixer"]')
+    assert target.input_value() == "-21"
+    timers = page.evaluate("[tasksAt(80), tasksAt(100)]")
+    assert timers == [1, 1], timers
+    assert page.locator("#bw-sb-content").evaluate("el => el.scrollWidth <= el.clientWidth")
+    page.uncheck('[data-bus="autoLevel"]')
+    assert not target.count() and not page.locator(".bw-bus-card details").count()
+
+    # Load a fresh document from the actual saved configuration.
+    open_fixture(page)
+    page.evaluate(Path(__file__).with_name("player_browser.js").read_text(encoding="utf-8"))
+    page.evaluate("config => { window.GM_getValue = () => config; }", saved)
+    page.evaluate(RELEASE)
+    assert target.input_value() == "-21" and "+3 dB" in target.locator("option:checked").inner_text()
+
+
+def check_compensation(page):
+    """Exercise live and VOD badges without sending audio to a speaker."""
+    open_fixture(page)
+    track_tasks(page)
+    page.evaluate(Path(__file__).with_name("player_browser.js").read_text(encoding="utf-8"))
+    page.evaluate("""() => {
+      window.AudioContext = function() {
+        const ctx = new OfflineAudioContext(2, 2048, 44100);
+        Object.defineProperty(ctx, "state", {value:"running"});
+        ctx.createMediaElementSource = () => ctx.createGain();
+        return ctx;
+      };
+    }""")
+    page.evaluate(RELEASE)
+    page.wait_for_function("playback.video.length && playback.manifests.length")
+    page.evaluate("""() => {
+      window.liveSample = document.querySelector('[data-room-id="1"] video');
+      window.vodSample = document.querySelector('.bw-vod-video');
+      for (const video of [liveSample, vodSample]) {
+        Object.defineProperties(video, {
+          currentSrc:{value:"blob:offline"}, readyState:{value:3, writable:true},
+          paused:{value:false, writable:true},
+        });
+        video.dispatchEvent(new Event("loadedmetadata"));
+      }
+    }""")
+    page.click('[data-main-tab="mixer"]')
+    live = page.locator('[data-mix-meter="1"]')
+    vod = page.locator('[data-mix-meter="vod"]')
+    page.evaluate("""() => {
+      window.setSampleGain = (video, value) => {
+        const param = video._bwAudioChain.autoGain.gain;
+        param.cancelScheduledValues(0);
+        param.value = value;
+      };
+      setSampleGain(liveSample, 2);
+      liveSample._bwAudioChain.duckGain.gain.value = 0.5;
+    }""")
+    live.get_by_text("避让", exact=False).wait_for()
+    assert "自动调高 +6.0 dB" in live.inner_text(), live.inner_text()
+    assert "优先音源" in vod.inner_text() and not vod.locator(".bw-gain-badge").is_visible()
+    page.check('[data-level-room="vod"]')
+    # Opting in resets the old gain. Supply the new reading only after that reset.
+    page.evaluate("setSampleGain(vodSample, 0.5)")
+    vod.get_by_text("自动调低", exact=False).wait_for()
+    assert "自动调低 −6.0 dB" in vod.inner_text() and "优先音源" in vod.inner_text()
+    for gain, label in [(1.001, "无补偿 0.0"), (0.999, "无补偿 0.0"),
+                        (3.98107, "自动调高 +12.0"), (0.25119, "自动调低 −12.0")]:
+        page.evaluate("gain => setSampleGain(liveSample, gain)", gain)
+        live.get_by_text(label + " dB", exact=True).wait_for()
+    badge = live.locator(".bw-gain-badge")
+    for prop, off, on in [("paused", True, False), ("readyState", 1, 3), ("muted", True, False)]:
+        page.evaluate("([prop, value]) => liveSample[prop] = value", [prop, off])
+        badge.wait_for(state="hidden")
+        page.evaluate("([prop, value]) => liveSample[prop] = value", [prop, on])
+        badge.wait_for(state="visible")
+    page.uncheck('[data-level-room="1"]')
+    badge.wait_for(state="hidden")
+    page.check('[data-level-room="1"]')
+    badge.wait_for(state="visible")
+    page.click('[data-mix-ao="1"]')
+    page.wait_for_function("playback.video.length === 2 && playback.video[1] === false")
+    page.evaluate("setSampleGain(liveSample, 2)")
+    live.get_by_text("自动调高 +6.0 dB", exact=True).wait_for()
+    page.click('[data-mix-mute="1"]')
+    badge.wait_for(state="hidden")
+    page.uncheck('[data-bus="autoLevel"]')
+    assert not page.locator(".bw-gain-badge:visible").count()
+    assert "优先音源" in vod.inner_text()
+    assert page.evaluate("tasksAt(80) === 1 && tasksAt(100) === 1")
+
+
 def check_audio(page):
     # Render four channels in memory. Channels 0/1 measure the final bus, channel 2
     # taps the manual gain before processing. No signal goes to system audio.
@@ -208,6 +326,8 @@ def run(page):
     page.route("**/*", offline)
     check_release(page)
     check_players(page)
+    check_mixer(page)
+    check_compensation(page)
     check_audio(page)
     # Only director scenarios expose internal controls, via a separate in-memory bundle.
     fixture = subprocess.check_output(["node", "tests/build-director.js"], cwd=ROOT, encoding="utf-8")

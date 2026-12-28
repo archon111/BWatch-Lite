@@ -1,6 +1,12 @@
 import { mixKey } from "../layout/slots.js";
 import { createLevelTap, resetLevel, resetRoomMix, setMixDb } from "./levels.js";
 
+// 面板与实际采样共用播放条件，暂停或静音时不展示上一次的补偿量。
+export function isMixPlaying(video, pref) {
+  return !pref.muted && pref.volume > 0 && !video.paused &&
+    !video.ended && !video.seeking && !video.muted && video.readyState >= 2;
+}
+
 //! src/audio/mixer.js · 优先级、自动均衡和避让。每次计算读取当前的播放实例。
 export function createMixer({ state, sources, focus, pageTimers, currentContext }) {
   const { mixSources, activeInstances, vodSlot, getAudioPref, isRoomAudioOnly } = sources;
@@ -35,8 +41,7 @@ export function createMixer({ state, sources, focus, pageTimers, currentContext 
       if (!priority.includes(rid)) inst.holdUntil = 0;
       const pref = getAudioPref(rid);
       const balance = state.autoLevel && !pref.skipLevel;
-      const playing = !pref.muted && pref.volume > 0 && !inst.video.paused &&
-        !inst.video.ended && !inst.video.seeking && !inst.video.muted && inst.video.readyState >= 2;
+      const playing = isMixPlaying(inst.video, pref);
       if (!playing || (!balance && !priority.includes(rid))) {
         if (inst.mixTap) {
           inst.mixTap.close();

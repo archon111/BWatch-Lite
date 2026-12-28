@@ -17,8 +17,8 @@ test("第五阶段资料包含对应行为断言，排除解码库、分片请�
   for (const [name, symbols] of [
     ["live-player", ["handleStreamDisconnectOrError", "startStreamWatchdog", "destroyMediaEngine"]],
     ["vod-player", ["releaseRuntime", "prepareTimeline", "flushProgress"]],
-    ["mixer", ["priorityIds", "updateMixer", "setMixDb"]],
-    ["audio", ["getMixBus", "applyRoomAudioState", "ensureWebAudioChain"]],
+    ["mixer", ["priorityIds", "updateMixer", "setMixDb", "updateGainBadge"]],
+    ["audio", ["getMixBus", "applyRoomAudioState", "ensureWebAudioChain", "checkNativeVolume", "checkMixSources"]],
   ]) {
     const text = snapshot(name, { ...state, read });
     for (const key of [...symbols, "assert."]) assert.ok(text.includes(key), name + " " + key);

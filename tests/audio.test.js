@@ -80,7 +80,23 @@ test("均衡限制在正负 12 dB，主站默认跳过，停用后释放任务�
   assert.equal(quiet.autoGain.gain.value,1);
 });
 
-test("直连媒体保留原生音量上限，主站关闭后不再列入混音", () => {
+test("偏响档对两路分别补偿，暂停或静音时停止采样并复位", () => {
+  const {state, sources, audio, add} = setupMix();
+  Object.assign(state, {autoLevel:true, levelTarget:-21, priorityRoom:""});
+  const quiet = add(1, -30), loud = add(2, -18);
+  audio.updateMixer();
+  assert.ok(Math.abs(quiet.autoGain.gain.value - 2.81838) < 0.00001); // +9 dB
+  assert.ok(Math.abs(loud.autoGain.gain.value - 0.70795) < 0.00001); // −3 dB
+  quiet.video.paused = true;
+  sources.getAudioPref(2).muted = true;
+  audio.updateMixer();
+  for (const source of [quiet, loud]) {
+    assert.equal(source.mixTap, null);
+    assert.equal(source.autoGain.gain.value, 1);
+  }
+});
+
+function checkNativeVolume() {
   const {sources,audio,add} = setupMix();
   const vod = add("vod",-20);
   vod.video.src = "demo.mp4";
@@ -91,9 +107,10 @@ test("直连媒体保留原生音量上限，主站关闭后不再列入混音",
   assert.equal(sources.mixSource("vod"),vod);
   sources.vodSlot.current = null;
   assert.deepEqual([...sources.mixSources()],[]);
-});
+}
+test("直连媒体保留原生音量上限，主站关闭后不再列入混音", checkNativeVolume);
 
-test("嵌入视频只供画面补位，纯音频保留可调音量但不参与补位", () => {
+function checkMixSources() {
   const {state, sources, add} = setupMix();
   state.watchingIds = [1];
   state.activeVod = {aid:1};
@@ -111,4 +128,5 @@ test("嵌入视频只供画面补位，纯音频保留可调音量但不参与�
     assert.equal(sources.isPlayable(id),false);
     assert.ok(sources.canMix(id));
   }
-});
+}
+test("嵌入视频只供画面补位，纯音频保留可调音量但不参与补位", checkMixSources);

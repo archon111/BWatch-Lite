@@ -1,4 +1,26 @@
 import { mixKey } from "../layout/slots.js";
+import { isMixPlaying } from "../audio/mixer.js";
+
+// 读取均衡节点的实际增益。输入与输出的差值还包含手动增益、压缩和避让。
+function updateGainBadge(badge, gain) {
+  let text = "", direction = "";
+  if (Number.isFinite(gain) && gain > 0) {
+    const db = 20 * Math.log10(gain);
+    const amount = Math.abs(db).toFixed(1);
+    if (amount === "0.0") {
+      text = "无补偿 0.0 dB";
+    } else if (db > 0) {
+      text = `自动调高 +${amount} dB`;
+      direction = "up";
+    } else {
+      text = `自动调低 −${amount} dB`;
+      direction = "down";
+    }
+  }
+  if (badge.textContent === text) return;
+  badge.textContent = text;
+  badge.dataset.direction = direction;
+}
 
 //! src/ui/meters.js · 混音面板只读电平，关闭或隐藏面板时释放采样节点。
 export function createMeters({
@@ -17,6 +39,8 @@ export function createMeters({
         rid,
         info: panel.querySelector(".bw-audio-info"),
         mix: panel.querySelector(".bw-mix-info"),
+        badge: panel.querySelector(".bw-gain-badge"),
+        priority: panel.querySelector(".bw-priority-info"),
         rows: Array.from(panel.querySelectorAll(".bw-level"), (row) => ({
           bar: row.querySelector("i"), text: row.querySelector("output"),
         })),
@@ -61,23 +85,23 @@ export function createMeters({
         }
         card.info.classList.toggle("limited", ready && !running);
         if (card.info.textContent !== status) card.info.textContent = status;
-        const details = [];
-        if (running && state.autoLevel && !getAudioPref(card.rid).skipLevel) {
-          const db = 20 * Math.log10(chain.autoGain.gain.value);
-          details.push(`均衡 ${db > 0 ? "+" : ""}${db.toFixed(1)} dB`);
-        }
+        const pref = running && state.autoLevel ? getAudioPref(card.rid) : null;
+        const balancing = pref && !pref.skipLevel && isMixPlaying(video, pref);
+        updateGainBadge(card.badge, balancing ? chain.autoGain.gain.value : null);
+        let priority = "";
         if (running && state.priorityRoom) {
           if (priorityIds().includes(card.rid)) {
-            details.push(inst.holdUntil > currentTime() ? "优先发声中" : "优先音源");
+            priority = inst.holdUntil > currentTime() ? "优先发声中" : "优先音源";
           } else if (isDuckExempt(card.rid)) {
-            details.push("免避让");
+            priority = "免避让";
           } else {
             const db = 20 * Math.log10(chain.duckGain.gain.value);
-            if (db < -0.1) details.push(`避让 ${db.toFixed(1)} dB`);
+            if (db < -0.1) priority = `避让 ${db.toFixed(1)} dB`;
           }
         }
-        const detail = details.join(" · ");
-        if (card.mix.textContent !== detail) card.mix.textContent = detail;
+        if (card.priority.textContent !== priority) card.priority.textContent = priority;
+        const hidden = !priority && !card.badge.textContent;
+        if (card.mix.hidden !== hidden) card.mix.hidden = hidden;
         card.rows.forEach(({ bar, text }, i) => {
           const db = ready && running ? card.taps[i].readDb() : null;
           const pct = db === null ? 0 : Math.max(0, Math.min(100, (db + 60) * 100 / 60));

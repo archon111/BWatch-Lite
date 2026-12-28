@@ -33,6 +33,8 @@
 | 压缩、避让和声像 | 优先来源超过 −36 dB 时触发避让，保持 450 毫秒。纯音频默认免避让，每路仍可单独覆盖 |
 | [总线](../src/audio/bus.js) | 开启限幅后，所有接入的来源汇总后再经过压缩和软限幅。提示音独立播放 |
 
+[混音面板](../src/ui/mixer.js)的标准档（0 dB）对应 −24 dBFS RMS。「偏响（+3 dB）」仍把绝对目标 −21 存入 `levelTarget`。若两路的平均电平稳定在 −30 和 −18 dBFS RMS，均衡会分别调高约 9 dB、调低约 3 dB。[实时标记](../src/ui/meters.js)直接读取 `autoGain`。避让和压缩也会影响输出，因此不能用输入、输出之差推算均衡量。
+
 相同增益会把各自的幅度乘以同一个倍数，原始录音的响度差异仍会存在。运行 `node --test tests/audio.test.js` 核对优先和免避让。再运行 `python tests/director_browser.py --browser chrome` 或 `--browser firefox`，查看[离线渲染用例](../tests/director_browser.py)的 `check_audio`。它从手动增益后取样，验证 0.0625 乘以 3 得到 0.1875，再给总线送入大信号，检查峰值是否受控。样本在内存中渲染，不播放声音。
 
 ## 给纯聊天模型准备材料

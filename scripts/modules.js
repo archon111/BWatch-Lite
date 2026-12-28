@@ -24,11 +24,12 @@ export const modules = {
   },
   mixer: {
     title: "自动均衡、优先与免避让",
-    guide: "当前直播和可处理的主站实例由 mixSources 提供。每 100 毫秒计算一次，电平表独立运行。音频节点连接与限幅见 audio。",
+    guide: "mixSources 提供直播和主站实例。每 100 毫秒计算一次。目标以 −24 dBFS RMS 为标准档，卡片从 autoGain 读取实际补偿。音频节点连接与限幅见 audio。",
     tests: "node --test tests/audio.test.js",
     parts: [
       { file: "src/audio/mixer.js", symbols: ["function updateMixer(", "function priorityIds("] },
       { file: "src/audio/levels.js", symbols: ["export function setMixDb("] },
+      { file: "src/ui/meters.js", block: "function updateGainBadge(" },
       { file: "tests/audio.test.js", symbols: ["function setupMix("] },
     ],
   },
@@ -39,7 +40,9 @@ export const modules = {
     parts: [
       { file: "src/audio/index.js", symbols: ["function ensureWebAudioChain(", "function applyRoomAudioState("] },
       { file: "src/audio/bus.js", symbols: ["function getMixBus("] },
-      { file: "tests/audio.test.js", symbols: ["assert.equal(vod.video.volume, 1)"] },
+      { file: "tests/audio.test.js", block: "function setupMix(" },
+      { file: "tests/audio.test.js", block: "function checkNativeVolume(", symbols: ["assert.equal(vod.video.volume, 1)"] },
+      { file: "tests/audio.test.js", block: "function checkMixSources(" },
     ],
   },
   api: {
