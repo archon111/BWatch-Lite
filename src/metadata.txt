@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BWatch Lite - B站多路直播导播台
 // @namespace    https://live.bilibili.com/
-// @version      3.16.0
+// @version      3.17.0
 // @updateURL    https://raw.githubusercontent.com/archon111/BWatch-Lite/main/BWatch.js
 // @downloadURL  https://raw.githubusercontent.com/archon111/BWatch-Lite/main/BWatch.js
 // @description  B站多路直播导播台（入口：https://live.bilibili.com/bwatch），支持主站视频DASH原生流播放（倍速/CC字幕/画质/主屏/纯音频/合集选集）与多路直播导播
