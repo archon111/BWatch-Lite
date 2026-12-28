@@ -55,6 +55,7 @@ import { styles } from "./styles/index.js";
 (function () {
   "use strict";
 
+  //! BWatch.js 由 GitHub Actions 从源码构建。油猴里的临时修复请按模块路径移回 src/，避免更新时被覆盖。
   const isStandalonePage = /^\/bwatch\/?$/.test(location.pathname);
 
   if (!isStandalonePage) {
