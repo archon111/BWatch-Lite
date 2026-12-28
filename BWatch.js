@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BWatch Lite - B站多路直播导播台
 // @namespace    https://live.bilibili.com/
-// @version      3.17.1
+// @version      3.17.2
 // @updateURL    https://raw.githubusercontent.com/archon111/BWatch-Lite/main/BWatch.js
 // @downloadURL  https://raw.githubusercontent.com/archon111/BWatch-Lite/main/BWatch.js
 // @description  B站多路直播导播台（入口：https://live.bilibili.com/bwatch），支持主站视频DASH原生流播放（倍速/CC字幕/画质/主屏/纯音频/合集选集）与多路直播导播
@@ -5766,6 +5766,9 @@
   }
 
   // src/audio/mixer.js
+  function isMixPlaying(video, pref) {
+    return !pref.muted && pref.volume > 0 && !video.paused && !video.ended && !video.seeking && !video.muted && video.readyState >= 2;
+  }
   //! src/audio/mixer.js · 优先级、自动均衡和避让。每次计算读取当前的播放实例。
   function createMixer({ state, sources, focus, pageTimers, currentContext }) {
     const { mixSources, activeInstances, vodSlot, getAudioPref, isRoomAudioOnly } = sources;
@@ -5796,7 +5799,7 @@
         if (!priority.includes(rid)) inst.holdUntil = 0;
         const pref = getAudioPref(rid);
         const balance = state.autoLevel && !pref.skipLevel;
-        const playing = !pref.muted && pref.volume > 0 && !inst.video.paused && !inst.video.ended && !inst.video.seeking && !inst.video.muted && inst.video.readyState >= 2;
+        const playing = isMixPlaying(inst.video, pref);
         if (!playing || !balance && !priority.includes(rid)) {
           if (inst.mixTap) {
             inst.mixTap.close();
@@ -8600,6 +8603,25 @@
   }
 
   // src/ui/meters.js
+  function updateGainBadge(badge, gain) {
+    let text = "", direction = "";
+    if (Number.isFinite(gain) && gain > 0) {
+      const db = 20 * Math.log10(gain);
+      const amount = Math.abs(db).toFixed(1);
+      if (amount === "0.0") {
+        text = "无补偿 0.0 dB";
+      } else if (db > 0) {
+        text = `自动调高 +${amount} dB`;
+        direction = "up";
+      } else {
+        text = `自动调低 −${amount} dB`;
+        direction = "down";
+      }
+    }
+    if (badge.textContent === text) return;
+    badge.textContent = text;
+    badge.dataset.direction = direction;
+  }
   //! src/ui/meters.js · 混音面板只读电平，关闭或隐藏面板时释放采样节点。
   function createMeters({
     state,
@@ -8624,6 +8646,8 @@
           rid,
           info: panel.querySelector(".bw-audio-info"),
           mix: panel.querySelector(".bw-mix-info"),
+          badge: panel.querySelector(".bw-gain-badge"),
+          priority: panel.querySelector(".bw-priority-info"),
           rows: Array.from(panel.querySelectorAll(".bw-level"), (row) => ({
             bar: row.querySelector("i"),
             text: row.querySelector("output")
@@ -8669,23 +8693,23 @@
           }
           card.info.classList.toggle("limited", ready && !running);
           if (card.info.textContent !== status) card.info.textContent = status;
-          const details = [];
-          if (running && state.autoLevel && !getAudioPref(card.rid).skipLevel) {
-            const db = 20 * Math.log10(chain.autoGain.gain.value);
-            details.push(`均衡 ${db > 0 ? "+" : ""}${db.toFixed(1)} dB`);
-          }
+          const pref = running && state.autoLevel ? getAudioPref(card.rid) : null;
+          const balancing = pref && !pref.skipLevel && isMixPlaying(video, pref);
+          updateGainBadge(card.badge, balancing ? chain.autoGain.gain.value : null);
+          let priority = "";
           if (running && state.priorityRoom) {
             if (priorityIds().includes(card.rid)) {
-              details.push(inst.holdUntil > currentTime() ? "优先发声中" : "优先音源");
+              priority = inst.holdUntil > currentTime() ? "优先发声中" : "优先音源";
             } else if (isDuckExempt(card.rid)) {
-              details.push("免避让");
+              priority = "免避让";
             } else {
               const db = 20 * Math.log10(chain.duckGain.gain.value);
-              if (db < -0.1) details.push(`避让 ${db.toFixed(1)} dB`);
+              if (db < -0.1) priority = `避让 ${db.toFixed(1)} dB`;
             }
           }
-          const detail = details.join(" · ");
-          if (card.mix.textContent !== detail) card.mix.textContent = detail;
+          if (card.priority.textContent !== priority) card.priority.textContent = priority;
+          const hidden = !priority && !card.badge.textContent;
+          if (card.mix.hidden !== hidden) card.mix.hidden = hidden;
           card.rows.forEach(({ bar, text }, i) => {
             const db = ready && running ? card.taps[i].readDb() : null;
             const pct = db === null ? 0 : Math.max(0, Math.min(100, (db + 60) * 100 / 60));
@@ -8708,6 +8732,32 @@
   }
 
   // src/ui/mixer.js
+  var LEVEL_TARGETS = [
+    [-30, "轻柔（−6 dB）"],
+    [-27, "偏轻（−3 dB）"],
+    [-24, "标准（0 dB）"],
+    [-21, "偏响（+3 dB）"],
+    [-18, "较响（+6 dB）"]
+  ];
+  function renderLevelTarget(target, expanded) {
+    return `
+    <div class="bw-level-settings">
+      <label class="bw-bus-row">
+        <span>目标音量<small>相对标准</small></span>
+        <select class="bw-select sm" data-bus="levelTarget">
+          ${LEVEL_TARGETS.map(([db, label]) => `<option value="${db}" ${target === db ? "selected" : ""}>${label}</option>`).join("")}
+        </select>
+      </label>
+      <div class="bw-hint">自动调高较轻的声音，调低过响的声音，让各路音量更接近。</div>
+      <details ${expanded ? "open" : ""}>
+        <summary>专业参数</summary>
+        <div>目标电平 <b><span data-level-db>${target}</span> dBFS RMS</b></div>
+        <div>平均时间 <b>约 3 秒</b></div>
+        <div>每路补偿范围 <b>±12 dB</b></div>
+        <p>0 dBFS 是满刻度。平均电平（RMS）低于满刻度，给突然的响声留出空间。目标越接近 0，通常越响。</p>
+      </details>
+    </div>`;
+  }
   //! src/ui/mixer.js · 混音控制面板，播放节点和混音更新由入口提供。
   function createMixerPanel({
     state,
@@ -8741,6 +8791,7 @@
         container.innerHTML = `<div class="bw-pop-loading">${hasActiveVod() ? "官方嵌入视频请使用播放器自带的音量控制" : "暂无正在播放的音频流"}</div>`;
         return;
       }
+      const expanded = container.querySelector(".bw-level-settings details")?.open;
       const controls = `
       <div class="bw-card bw-bus-card">
         <div class="bw-mixer-head"><b class="bw-room-name">统一混音</b>
@@ -8754,10 +8805,7 @@
             <input type="checkbox" data-bus="busLimit" ${state.busLimit ? "checked" : ""}>总线限幅
           </label>
         </div>
-        ${state.autoLevel ? `<label class="bw-bus-row">目标电平
-          <select class="bw-select sm" data-bus="levelTarget">
-            ${[-30, -27, -24, -21, -18].map((db) => `<option value="${db}" ${state.levelTarget === db ? "selected" : ""}>${db} dBFS RMS</option>`).join("")}
-          </select></label>` : ""}
+        ${state.autoLevel ? renderLevelTarget(Number(state.levelTarget), expanded) : ""}
         <label class="bw-bus-row" title="按音量检测发声，音乐也可能触发。主屏未指定或静音时不避让。">音源优先
           <select class="bw-select sm" data-bus="priorityRoom">
             <option value="">关闭</option>
@@ -8822,7 +8870,10 @@
                 ${label}<div><i></i></div><output aria-live="off">—</output>
               </div>`).join("")}
             <div class="bw-audio-info"></div>
-            <div class="bw-mix-info"></div>
+            <div class="bw-mix-info" hidden>
+              <span class="bw-gain-badge" aria-live="off"></span>
+              <span class="bw-priority-info"></span>
+            </div>
           </div>
           <div class="bw-room-ops bw-ops-even">
             <button class="bw-mini-btn ${audioOnly ? "active" : ""}" data-mix-ao="${rid}">${audioOnly ? "恢复画面" : "纯音频"}</button>
@@ -8862,6 +8913,12 @@
         control.addEventListener("change", () => {
           const key = control.dataset.bus;
           state[key] = control.type === "checkbox" ? control.checked : key === "priorityRoom" ? control.value : Number(control.value);
+          if (key === "levelTarget") {
+            container.querySelector("[data-level-db]").textContent = state.levelTarget;
+            syncMixTimer();
+            saveState();
+            return;
+          }
           routeMixBus();
           for (const [rid, inst] of mixSources()) {
             if (key === "autoLevel") resetLevel2(inst);
@@ -9326,7 +9383,7 @@
   var danmaku_default = '.bw-dm-stream-pane { flex: 1; min-height: 0; min-width: 0; display: flex; flex-direction: column; gap: 6px; }\n .bw-dm-top { display: flex; gap: 6px; align-items: center; flex-shrink: 0; }\n .bw-dm-top .bw-select { flex: 1; min-width: 0; }\n.bw-dm-agg-wrap { position: relative; flex: 1; min-width: 0; }\n.bw-dm-agg-btn {\n  width: 100%; text-align: left; cursor: pointer;\n  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;\n}\n.bw-dm-agg-menu {\n  position: absolute; top: calc(100% + 4px); left: 0; right: 0; min-width: 190px;\n  background: #151a26; border: 1px solid #2e3852; border-radius: 8px;\n  box-shadow: 0 10px 24px rgba(0, 0, 0, 0.55); z-index: 65;\n  flex-direction: column; overflow: hidden;\n}\n.bw-dm-agg-actions {\n  display: flex; gap: 6px; padding: 6px 8px;\n  background: #10141e; border-bottom: 1px solid #232a3b;\n}\n.bw-dm-agg-actions .bw-mini-btn { flex: 1; text-align: center; }\n.bw-dm-agg-list {\n  max-height: 190px; overflow-y: auto; padding: 6px;\n  display: flex; flex-direction: column; gap: 4px;\n}\n.bw-dm-agg-item {\n  display: flex; align-items: center; gap: 6px; padding: 5px 6px;\n  border-radius: 5px; background: #1b2232; font-size: 12px; color: #e5e7eb; cursor: pointer;\n}\n.bw-dm-agg-item:hover { background: #232c42; }\n.bw-dm-agg-item span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }\n.bw-dm-agg-item input[type="checkbox"] { accent-color: #3b82f6; flex-shrink: 0; }\n .bw-dm-pills { display: flex; gap: 4px; flex-shrink: 0; }\n.bw-dm-list {\n  flex: 1; min-height: 0; overflow-y: auto;\n  background: #0f131c; border: 1px solid #232a3b; border-radius: 8px;\n  padding: 8px; display: flex; flex-direction: column; gap: 5px;\n}\n.bw-dm-row { font-size: 12px; line-height: 1.45; word-break: break-all; }\n.bw-dm-row.is-self {\n  padding: 4px 7px;\n  border: 1px solid #3b82f6;\n  border-left: 3px solid #60a5fa;\n  border-radius: 6px;\n  background: rgba(37, 99, 235, 0.16);\n  box-shadow: 0 0 0 1px rgba(96, 165, 250, 0.12) inset;\n}\n.bw-dm-room-tag { color: #60a5fa; font-size: 11px; margin-right: 4px; }\n.bw-dm-medal {\n  display: inline-block; background: #1e3a8a; border: 1px solid #3b82f6;\n  color: #dbeafe; font-size: 10px; padding: 0 4px; border-radius: 3px; margin-right: 4px;\n}\n.bw-dm-user { color: #93c5fd; margin-right: 5px; font-weight: 500; }\n.bw-dm-text { color: #e5e7eb; }\n.bw-dm-sticker { height: 28px; width: auto; vertical-align: middle; }\n.bw-dm-sc { background: #172036; border-left: 3px solid #3b82f6; border-radius: 5px; padding: 6px 8px; }\n.bw-dm-sc-head { display: flex; justify-content: space-between; font-size: 11px; font-weight: 600; color: #93c5fd; }\n.bw-dm-sc-body { font-size: 12px; color: #fff; margin-top: 3px; }\n\n.bw-dm-composer-pane {\n  position: relative; display: flex; flex-direction: column; gap: 6px;\n  padding-top: 6px; border-top: 1px solid #232a3b; flex-shrink: 0;\n}\n.bw-composer-tools { display: flex; gap: 6px; align-items: center; }\n.bw-dm-send-select { flex: 1; min-width: 0; height: 26px; padding: 2px 6px !important; font-size: 11px !important; }\n.bw-tool-btn {\n  background: #181e2c; border: 1px solid #2a3349; color: #e5e7eb;\n  border-radius: 6px; padding: 4px 10px; font-size: 12px; cursor: pointer;\n}\n.bw-tool-btn:hover { background: #232c42; border-color: #3b82f6; }\n.bw-composer-input-row { display: flex; gap: 6px; }\n\n.bw-composer-popup {\n  position: absolute; left: 0; right: 0; height: 260px;\n  background: #151a26; border: 1px solid #2e3852; border-radius: 10px;\n  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55); z-index: 60;\n  flex-direction: column; overflow: hidden;\n}\n.bw-composer-popup.open-up   { bottom: calc(100% + 6px); top: auto; }\n.bw-composer-popup.open-down { top: calc(100% + 6px); bottom: auto; }\n\n.bw-pop-tabs {\n  display: flex; gap: 4px; padding: 6px 8px;\n  background: #10141e; border-bottom: 1px solid #232a3b; overflow-x: auto; flex-shrink: 0;\n}\n.bw-pop-tab {\n  background: transparent; border: none; border-bottom: 2px solid transparent;\n  color: #9ca3af; padding: 4px 8px; font-size: 12px; cursor: pointer; white-space: nowrap;\n}\n.bw-pop-tab.active { color: #60a5fa; border-bottom-color: #3b82f6; font-weight: 600; }\n.bw-pop-body { flex: 1; min-height: 0; overflow-y: auto; padding: 8px; }\n.bw-pop-loading { padding: 24px 12px; text-align: center; color: #9ca3af; font-size: 12px; line-height: 1.5; }\n.bw-pop-error { padding: 24px 12px; text-align: center; color: #f87171; font-size: 12px; }\n\n.bw-emo-grid.is-emoji { display: grid; grid-template-columns: repeat(auto-fill, minmax(36px, 1fr)); gap: 4px; }\n.bw-emo-cell.is-emoji {\n  height: 36px; border: 1px solid transparent; border-radius: 6px;\n  background: #1b2232; font-size: 18px; cursor: pointer;\n  display: flex; align-items: center; justify-content: center;\n}\n.bw-emo-cell.is-emoji:hover { border-color: #3b82f6; background: #242e44; }\n\n.bw-emo-grid.is-sticker { display: grid; grid-template-columns: repeat(auto-fill, minmax(72px, 1fr)); gap: 6px; }\n.bw-emo-cell.is-sticker {\n  border: 1px solid #252e44; border-radius: 7px; background: #1b2232;\n  padding: 6px 4px 4px; cursor: pointer;\n  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; min-height: 62px;\n}\n.bw-emo-cell.is-sticker:hover { border-color: #3b82f6; background: #232d45; }\n.bw-emo-cell.is-sticker.locked { opacity: 0.55; }\n.bw-emo-img { height: 36px; width: auto; max-width: 100%; object-fit: contain; display: block; }\n.bw-emo-fallback-txt { font-size: 12px; color: #e5e7eb; padding: 6px 0; }\n.bw-emo-label { width: 100%; font-size: 10px; color: #9ca3af; text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }\n\n.bw-medal-toolbar { display: flex; gap: 6px; padding: 6px 8px; background: #10141e; border-bottom: 1px solid #232a3b; }\n.bw-medal-worn-bar {\n  display: flex; justify-content: space-between; align-items: center; gap: 6px;\n  padding: 5px 8px; background: #182034; border-bottom: 1px solid #232a3b; font-size: 11px; color: #cbd5e1;\n}\n.bw-medal-worn-bar > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n.bw-medal-worn-bar .bw-mini-btn { flex-shrink: 0; }\n.bw-medal-row {\n  display: flex; justify-content: space-between; align-items: center;\n  padding: 6px 8px; border-radius: 6px; cursor: pointer; margin-bottom: 4px;\n  background: #1b2232; border: 1px solid transparent;\n}\n.bw-medal-row:hover { border-color: #3b82f6; }\n.bw-medal-row.wearing { border-color: #2563eb; background: #172554; }\n.bw-medal-left { display: flex; align-items: center; gap: 6px; min-width: 0; }\n.bw-medal-badge { background: #1e3a8a; border: 1px solid #3b82f6; color: #fff; font-size: 11px; padding: 1px 6px; border-radius: 4px; white-space: nowrap; }\n.bw-medal-anchor { font-size: 12px; color: #d1d5db; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }\n.bw-medal-action { font-size: 11px; color: #60a5fa; flex-shrink: 0; }\n';
 
   // src/styles/panels.css
-  var panels_default = '.bw-layout-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }\n.bw-layout-card {\n  background: #181e2c; border: 1px solid #262f45; border-radius: 8px;\n  padding: 8px; cursor: pointer; display: flex; flex-direction: column; gap: 6px; align-items: center;\n}\n.bw-layout-card.active { border-color: #3b82f6; background: #172554; }\n.bw-layout-preview { position: relative; width: 100%; height: 54px; background: #0d111a; border-radius: 4px; overflow: hidden; }\n.bw-prev-box { position: absolute; border: 1px solid #334155; background: #1e293b; }\n.bw-prev-box.main { background: #1d4ed8; border-color: #60a5fa; }\n.bw-layout-name { font-size: 11px; color: #e5e7eb; }\n\n.bw-mixer-head { display: flex; justify-content: space-between; align-items: center; gap: 6px; }\n.bw-bus-card { background: #141e30; border-color: #304665; }\n.bw-bus-row, .bw-mix-switches, .bw-mix-switches label, .bw-room-level {\n  display: flex; align-items: center; gap: 5px; font-size: 11px; color: #cbd5e1;\n}\n.bw-mix-switches { flex-wrap: wrap; justify-content: space-between; }\n.bw-bus-row .bw-select { width: 62%; margin-left: auto; min-width: 0; }\n.bw-room-level { white-space: nowrap; }\n.bw-duck-row { display: flex; gap: 6px; }\n.bw-duck-row .bw-select { min-width: 0; flex: 1; }\n.bw-duck-row .bw-mini-btn { min-width: 76px; }\n.bw-mixer-grid input[type="checkbox"] { accent-color: #2dd4bf; margin: 0; }\n.bw-mix-info { color: #5eead4; }\n.bw-mix-info:empty { display: none; }\n.bw-slider-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 11px; color: #cbd5e1; }\n.bw-slider-row input[type="range"] { flex: 1; min-width: 0; accent-color: #3b82f6; }\n.bw-slider-row > span { flex: 0 0 94px; font-variant-numeric: tabular-nums; }\n.bw-slider-row input[data-mix-voice] { accent-color: #2dd4bf; }\n.bw-audio-panel {\n  display: grid; gap: 5px; padding: 8px; background: #101522; border-radius: 6px;\n  font-size: 11px; color: #b5c2d6; font-variant-numeric: tabular-nums;\n}\n.bw-level { display: grid; grid-template-columns: auto 1fr 60px; align-items: center; gap: 7px; }\n.bw-level > div { height: 6px; background: #27334a; border-radius: 3px; overflow: hidden; }\n.bw-level i { display: block; height: 100%; width: 0; background: #60a5fa; transition: width 80ms linear; }\n.bw-level + .bw-level i { background: #2dd4bf; }\n.bw-level output { text-align: right; }\n.bw-audio-info { color: #9dacbf; font-size: 10.5px; margin-top: 2px; }\n.bw-audio-info.limited { color: #fbbf24; }\n\n.bw-check-row {\n  display: flex; justify-content: space-between; align-items: center; gap: 8px;\n  font-size: 12px; color: #d1d5db; cursor: pointer;\n}\n.bw-seg-group { display: grid; grid-template-columns: repeat(2, 1fr); gap: 6px; }\n';
+  var panels_default = '.bw-layout-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }\n.bw-layout-card {\n  background: #181e2c; border: 1px solid #262f45; border-radius: 8px;\n  padding: 8px; cursor: pointer; display: flex; flex-direction: column; gap: 6px; align-items: center;\n}\n.bw-layout-card.active { border-color: #3b82f6; background: #172554; }\n.bw-layout-preview { position: relative; width: 100%; height: 54px; background: #0d111a; border-radius: 4px; overflow: hidden; }\n.bw-prev-box { position: absolute; border: 1px solid #334155; background: #1e293b; }\n.bw-prev-box.main { background: #1d4ed8; border-color: #60a5fa; }\n.bw-layout-name { font-size: 11px; color: #e5e7eb; }\n\n.bw-mixer-head { display: flex; justify-content: space-between; align-items: center; gap: 6px; }\n.bw-mixer-head .bw-room-name { min-width: 0; overflow-wrap: anywhere; }\n.bw-bus-card { background: #141e30; border-color: #304665; }\n.bw-bus-row, .bw-mix-switches, .bw-mix-switches label, .bw-room-level {\n  display: flex; align-items: center; gap: 5px; font-size: 11px; color: #cbd5e1;\n}\n.bw-mix-switches { flex-wrap: wrap; justify-content: space-between; }\n.bw-bus-row .bw-select { width: 62%; margin-left: auto; min-width: 0; }\n.bw-level-settings { display: grid; gap: 4px; font-size: 11px; line-height: 1.5; color: #b5c2d6; }\n.bw-level-settings small { display: block; font-size: 10px; color: #9dacbf; }\n.bw-level-settings summary { color: #93c5fd; cursor: pointer; }\n.bw-level-settings details > div { display: flex; justify-content: space-between; margin-top: 4px; }\n.bw-level-settings b { color: #e5e7eb; font-weight: 500; font-variant-numeric: tabular-nums; }\n.bw-level-settings p { margin-top: 5px; }\n.bw-room-level { white-space: nowrap; }\n.bw-duck-row { display: flex; gap: 6px; }\n.bw-duck-row .bw-select { min-width: 0; flex: 1; }\n.bw-duck-row .bw-mini-btn { min-width: 76px; }\n.bw-mixer-grid input[type="checkbox"] { accent-color: #2dd4bf; margin: 0; }\n.bw-mix-info:not([hidden]) {\n  display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; color: #5eead4;\n}\n.bw-mix-info span:empty { display: none; }\n.bw-gain-badge {\n  padding: 2px 6px; border-radius: 5px; white-space: nowrap;\n  background: #27334a; color: #cbd5e1; font-weight: 600;\n}\n.bw-gain-badge[data-direction="up"] { color: #93c5fd; background: #172f51; }\n.bw-gain-badge[data-direction="down"] { color: #d8b4fe; background: #34254e; }\n.bw-slider-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 11px; color: #cbd5e1; }\n.bw-slider-row input[type="range"] { flex: 1; min-width: 0; accent-color: #3b82f6; }\n.bw-slider-row > span { flex: 0 0 94px; font-variant-numeric: tabular-nums; }\n.bw-slider-row input[data-mix-voice] { accent-color: #2dd4bf; }\n.bw-audio-panel {\n  display: grid; gap: 5px; padding: 8px; background: #101522; border-radius: 6px;\n  font-size: 11px; color: #b5c2d6; font-variant-numeric: tabular-nums;\n}\n.bw-level { display: grid; grid-template-columns: auto 1fr 60px; align-items: center; gap: 7px; }\n.bw-level > div { height: 6px; background: #27334a; border-radius: 3px; overflow: hidden; }\n.bw-level i { display: block; height: 100%; width: 0; background: #60a5fa; transition: width 80ms linear; }\n.bw-level + .bw-level i { background: #2dd4bf; }\n.bw-level output { text-align: right; }\n.bw-audio-info { color: #9dacbf; font-size: 10.5px; margin-top: 2px; }\n.bw-audio-info.limited { color: #fbbf24; }\n\n.bw-check-row {\n  display: flex; justify-content: space-between; align-items: center; gap: 8px;\n  font-size: 12px; color: #d1d5db; cursor: pointer;\n}\n.bw-seg-group { display: grid; grid-template-columns: repeat(2, 1fr); gap: 6px; }\n';
 
   // src/styles/stage.css
   var stage_default = '.bw-stage { flex: 1; min-width: 0; min-height: 0; position: relative; background: #07090d; }\n.bw-grid { width: 100%; height: 100%; display: grid; gap: 4px; padding: 4px; }\n/* 导播坐标相对整个舞台计算，避免旧网格区域成为绝对定位的包含块。 */\n.bw-grid.bw-directed { display:block; position:relative; overflow:hidden; }\n.bw-directed > [data-stage-slot] { position:absolute; }\n.bw-directed [hidden] { display:none!important; }\n.bw-directed .bw-tile-top { cursor:grab; touch-action:none; }\n.bw-divider { position:absolute; z-index:6; width:100%; height:10px; transform:translateY(-50%); cursor:ns-resize; touch-action:none; }\n.bw-divider:after { content:""; display:block; margin:3px auto; width:56px; height:4px; border-radius:3px; background:#64748b; }\n.bw-divider:hover:after { background:#60a5fa; }\n.bw-strip { position:absolute; bottom:0; height:16px; left:0; right:0; overflow-x:auto; overflow-y:hidden; }\n.bw-strip > div { height:1px; }\n.bw-size { position:absolute; right:0; bottom:0; width:18px; height:18px; z-index:20; cursor:nwse-resize; touch-action:none; background:linear-gradient(135deg,transparent 55%,#60a5fa 56%); }\n.bw-director { display:grid; flex:none; grid-template-columns:minmax(0,1fr); gap:9px; margin-bottom:16px; padding-bottom:14px; border-bottom:1px solid #334155; }\n.bw-d-row { display:flex; align-items:center; gap:5px; flex-wrap:wrap; }\n.bw-d-row b,.bw-d-row input[type=range] { flex:1; min-width:65px; }\n.bw-d-row .bw-select { width:auto; min-width:52px; max-width:56%; }\n#bw-layout-picker { display:grid; gap:8px; padding:10px; background:#141c2c; border:1px solid #293750; border-radius:8px; }\n#bw-layout-picker .bw-d-row span { font-size:11px; color:#a9bad5; margin-left:auto; }\n.bw-arrangements { display:grid; grid-template-columns:repeat(auto-fit,minmax(54px,1fr)); gap:5px; }\n.bw-arrangements button { padding:6px 4px 4px; background:#1b263a; color:#cbd5e1; border:1px solid #35455f; border-radius:6px; font-size:11px; cursor:pointer; }\n.bw-arrangements button:hover { border-color:#60a5fa; }\n.bw-arrangements button[aria-pressed=true] { background:#1d4ed8; color:white; border-color:#60a5fa; }\n.bw-arrangements button:disabled { opacity:.55; cursor:default; }\n.bw-arrangements span { display:block; position:relative; margin:0 auto 4px; width:100%; max-width:64px; height:32px; }\n.bw-arrangements i { position:absolute; background:currentColor; background-clip:content-box; padding:0.65px; opacity:.85; border-radius:2px; }\n.bw-d-room { display:grid; gap:6px; min-width:0; padding:8px; border-radius:7px; background:#171e2d; }\n.bw-d-room span { white-space:nowrap; text-overflow:ellipsis; overflow:hidden; }\n.bw-d-room .bw-select { max-width:80px; }\n.bw-map { position:relative; aspect-ratio:1.8; background:#080e18; border-radius:8px; }\n.bw-map:empty { display:none; }\n.bw-map button { position:absolute; border:1px solid #425776; border-radius:5px; background:#1e304e; color:#dbeafe; font-size:12px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; touch-action:none; cursor:grab; }\n.bw-map .major { border-color:#e2a13c; color:#fcd78a; background:#3a2d22; }\n.bw-map .picked,.bw-map button:hover { outline:2px solid #60a5fa; z-index:5; }\n.bw-empty-stage {\n  display: flex; flex-direction: column; align-items: center; justify-content: center;\n  gap: 8px; color: #64748b; text-align: center; padding: 20px;\n}\n.bw-empty-icon { font-size: 40px; }\n.bw-empty-title { font-size: 15px; color: #cbd5e1; font-weight: 600; }\n.bw-empty-sub { font-size: 12px; }\n';
