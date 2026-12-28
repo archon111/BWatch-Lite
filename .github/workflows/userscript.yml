@@ -1,0 +1,55 @@
+name: Build BWatch userscript
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    concurrency:
+      group: bwatch-publish-main
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: Compare with the userscript before this push
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+        run: node scripts/release.js
+
+      - run: npm run build
+      - run: npm run verify
+
+      - name: Publish only the verified userscript and metadata
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git add -- src/metadata.txt BWatch.js
+          if git diff --cached --quiet -- src/metadata.txt BWatch.js; then
+            echo 'No userscript changes to publish.'
+            exit 0
+          fi
+          version=$(awk '$2 == "@version" {print $3; exit}' src/metadata.txt)
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m "build: 发布 BWatch Lite $version" -- src/metadata.txt BWatch.js
+          gh auth setup-git
+          git push origin HEAD:refs/heads/main

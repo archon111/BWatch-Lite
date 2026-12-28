@@ -80,6 +80,16 @@
 
 油猴仍然使用根目录的 `BWatch.js`。开发时修改 `src/` 下的源码，在仓库根目录用 Node.js 20 或更高版本运行 `npm ci`，再用 `npm run build` 生成单文件。构建会覆盖根目录成品，先备份临时修改。
 
+### 通过 GitHub Actions 发布
+
+1. 把源码改动推送或合并到 `main`。可以只提交 `src/`，本地预览时仍可手动构建。分支上的改动和本地保存不会发布。
+2. 在仓库的 **Actions → Build BWatch userscript** 查看进度。[工作流](.github/workflows/userscript.yml)会将新成品与本次推送前的 `BWatch.js` 比较。内容变化且版本相同时，[版本脚本](scripts/release.js)自动递增补丁号，例如 `3.17.0 → 3.17.1`。只改说明或未影响成品的注释不会升版。要指定功能版本，可先把 [脚本头](src/metadata.txt) 的 `@version` 调到更高版本。
+3. 构建和 `npm run verify` 通过后，机器人只回写有变化的 `src/metadata.txt` 和 `BWatch.js`。自动提交后，本地工作区干净时执行 `git pull --ff-only` 同步版本。油猴会在下次检查时读取更新，也可按上方步骤手动检查。
+
+工作流使用仓库自带的 `GITHUB_TOKEN`，无需填写个人令牌。若仓库规则禁止机器人直接写入 `main`，请查看[自动发布排查](docs/verification.md)。
+
+### 维护资料
+
 - [维护导航](AGENTS.md) 按问题定位源码和测试，适合开发者及能读取仓库的助手。
 - [手动维护教程](docs/maintenance.md) 用三屏布局演示打断点、修改、验证和把油猴里的临时修复带回源码。
 - [设置与定时器排错](docs/state-and-timers.md) 介绍旧配置、主站续播、延迟写入以及如何检查定时器重复运行。

@@ -33,6 +33,7 @@
 
 - [入口](src/main.js)负责组装和启动。[来源](src/player/sources.js)统一判断补位和混音能力，主站槽位为字符串 `vod`，直播槽位为数字。
 - [油猴头](src/metadata.txt)由[构建脚本](scripts/build.js)放在首行。根目录 BWatch.js 是生成文件。先看 `git diff -- src scripts tests docs`，仅在核对成品时读相应片段。
+- [自动发布](.github/workflows/userscript.yml)在 main 上构建并验证，按[版本规则](scripts/release.js)自动升补丁号。排查先看[测试](tests/release.test.js)和[验收手册](docs/verification.md)。推送前核对远端机器人提交，仍须用户授权。
 
 | 症状 | 从这里开始 |
 | --- | --- |
