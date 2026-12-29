@@ -58,6 +58,7 @@ python tests/director_browser.py --browser firefox
 | 两种入口 | [正式成品](../BWatch.js)挂入口或启动导播台，检查没有测试对象 | 空白页面和油猴存储接口 |
 | 导播、场景、关注和下播 | [测试入口](../tests/build-director.js)从源码在内存打包，检查按钮、坐标、实例数与加载次数 | [测试替身](../tests/director-setup.js)接管拉流和自动轮询，网络响应由[用例](../tests/director_browser.py)提供 |
 | 播放器和混音 | 正式成品切换播放方式、清理资源，浏览器音频节点离线渲染 | [模拟媒体和解码器](../tests/player_browser.js)，不验证线上播放或听感 |
+| 直播卡顿恢复 | 正式成品在视频和纯音频下遇到短暂播放、自然恢复、再次停滞和核查超时，检查对应房间的重载次数 | [离线用例](../tests/director_browser.py)用虚拟时钟推进时间，模拟媒体进度和接口响应 |
 
 只改了源码但没重建时，两类用例可能运行不同版本。先让 `npm run verify` 通过。导播用例若提示找不到挂载点，检查[入口](../src/main.js)末尾的 `//! src/main.js | mount BWatch` 是否唯一。
 

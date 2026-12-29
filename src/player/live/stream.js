@@ -47,6 +47,7 @@ export function createLiveStream({
     instRecord.isHandlingDisconnect = false;
 
     // 切流只撤销媒体任务，弹幕连接随房间而非画质变化。
+    instRecord.timers.cancel("roomCheck");
     instRecord.timers.cancel("backoff");
     instRecord.timers.cancel("stream");
     instRecord.timers.cancel("watchdog");
@@ -178,13 +179,15 @@ export function createLiveStream({
       }
 
       if (!isCurrent()) return;
+      // 引擎已挂载。play() 可能一直等不到首帧，不能让它占用同线路加载锁。
+      instRecord.isLoadingStream = false;
       startStreamWatchdog({
         activeInstances, rid, instRecord, loadSeq, getAudioPref, activeLineLabel,
         format: () => currentFormatTag, handleStreamDisconnectOrError,
       });
 
       await videoEl.play().catch((err) => {
-        if (!isCurrent()) return;
+        if (!isCurrent() || instRecord.isHandlingDisconnect) return;
         if (err && err.name === "NotAllowedError") {
           centerEl.dataset.autoplayBlocked = "1";
           centerEl.style.display = "flex";

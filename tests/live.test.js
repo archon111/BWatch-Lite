@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { setImmediate as flush } from "node:timers/promises";
 import { fakeClock } from "./clock.js";
 import { createTimers } from "../src/timers.js";
 import { createReconnect } from "../src/player/live/reconnect.js";
@@ -26,12 +27,13 @@ test("相同断流只排一次，轮换线路并退避五次，第六次交给�
   for (const [i,ms] of [1200,2400,3600,6000,7500].entries()) {
     const pending = disconnect(1,"test");
     await disconnect(1,"duplicate");
+    await flush();
     assert.equal(clock.count(),1);
-    assert.equal(pref.lineIdx,(i+1)%2);
     clock.tick(ms-1);
     assert.equal(events.length,i);
     clock.tick(1);
     await pending;
+    assert.equal(pref.lineIdx,(i+1)%2);
     assert.equal(events.length,i+1);
   }
   await disconnect(1,"test");
@@ -44,7 +46,7 @@ test("退避期间换流或同房重开，旧操作不得拉起新画面", async
   for (const remove of [false,true]) {
     const {clock,inst,activeInstances,events,disconnect} = setupLive();
     const pending = disconnect(1,"test");
-    await Promise.resolve();
+    await flush();
     assert.equal(clock.count(),1);
     if (remove) activeInstances.set(1,{...inst});
     else inst.loadSeq++;
@@ -94,5 +96,5 @@ test("卡顿监视只在播放时计数，正常播放六秒清除重试次数",
   assert.deepEqual(events,[]);
   clock.tick(1);
   assert.deepEqual(events,[1]);
-  assert.equal(clock.count(),0);
+  assert.ok(inst.timers.has("watchdog"));
 });

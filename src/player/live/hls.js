@@ -56,6 +56,7 @@ export function createHls({ activeInstances, loadExternalLib, isRoomAudioOnly, h
 
       const onPlaying = () => {
         clearStallTimer();
+        if (instRecord.isHandlingDisconnect || !instRecord.timers.has("watchdog")) return;
         if (centerEl && centerEl.dataset.autoplayBlocked !== "1") {
           centerEl.style.display = isRoomAudioOnly(instRecord.roomId)
             ? "flex"

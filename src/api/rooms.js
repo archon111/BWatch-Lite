@@ -38,9 +38,10 @@ export function createRoomApi(safeFetchJson) {
     }
   }
 
-  async function fetchRoomInfo(roomId) {
+  async function fetchRoomInfo(roomId, { signal } = {}) {
     const json = await safeFetchJson(
       `https://api.live.bilibili.com/xlive/web-room/v1/index/getInfoByRoom?room_id=${roomId}`,
+      { signal },
     );
     if (json.code !== 0 || !json.data)
       throw new Error(json.message || "获取直播间信息失败");

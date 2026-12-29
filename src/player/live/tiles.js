@@ -59,12 +59,9 @@ export function createLiveTiles({
     });
     video.addEventListener("playing", () => {
       const inst = activeInstances.get(rid);
-      if (inst?.video === video) {
-        clearInterruption(rid);
-        updateTileAudioOnlyVisual(rid);
-        inst.reconnectAttempts = 0;
-        inst.isHandlingDisconnect = false;
-      }
+      // 重连中要核实进度。停监控后，旧事件不能覆盖下播或手动重试提示。
+      if (inst?.video !== video || inst.isHandlingDisconnect || !inst.timers.has("watchdog")) return;
+      showPlayingTile(rid);
     });
 
     wrapper.addEventListener("click", () => {
@@ -174,6 +171,11 @@ export function createLiveTiles({
     };
   }
 
+  function showPlayingTile(rid) {
+    clearInterruption(rid);
+    updateTileAudioOnlyVisual(rid);
+  }
+
   function updateTileAudioOnlyVisual(rid) {
     const inst = activeInstances.get(Number(rid));
     if (!inst) return;
@@ -197,6 +199,9 @@ export function createLiveTiles({
   function showOfflineTile(rid) {
     const inst = activeInstances.get(rid);
     if (inst) {
+      inst.timers.cancel("roomCheck");
+      inst.timers.cancel("backoff");
+      inst.timers.cancel("watchdog");
       inst.reconnectAttempts = 0;
       inst.isHandlingDisconnect = false;
       if (inst.tipEl && inst.subEl) {
@@ -206,5 +211,5 @@ export function createLiveTiles({
     }
   }
 
-  return { createTileWrapper, updateTileAudioOnlyVisual, showOfflineTile };
+  return { createTileWrapper, updateTileAudioOnlyVisual, showOfflineTile, showPlayingTile };
 }

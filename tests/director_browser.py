@@ -319,6 +319,54 @@ def check_audio(page):
     assert 0.5 < result["bus"] <= 0.89126, result
 
 
+def check_live_recovery(page):
+    """Use the bundled player and its real playing listener with an offline decoder."""
+    open_fixture(page)
+    page.clock.install(time=1700000000)
+    page.clock.pause_at(1700000001)
+    for audio_only in (False, True):
+        open_fixture(page)
+        page.evaluate(Path(__file__).with_name("player_browser.js").read_text(encoding="utf-8"))
+        page.evaluate("""audioOnly => {
+          const config = GM_getValue(), request = fetch;
+          window.GM_getValue = () => ({...config, activeVod:null, audioOnly});
+          window.fetch = async (url, options) => {
+            if (!new URL(url).pathname.endsWith("/getInfoByRoom")) return request(url, options);
+            await new Promise(resolve => { playback.reply = resolve; });
+            return new Response(JSON.stringify({code:0,data:{room_info:{live_status:1}}}));
+          };
+        }""", audio_only)
+        page.evaluate(RELEASE)
+        page.wait_for_function("playback.video.length === 1", polling=50)
+        page.evaluate("""() => {
+          window.sample = document.querySelector('[data-room-id="1"] video');
+          Object.defineProperties(sample, {
+            paused: {value:false}, currentTime: {value:2, writable:true},
+          });
+          sample.dispatchEvent(new Event("playing"));
+        }""")
+        page.clock.run_for(8000)
+        assert page.evaluate("typeof playback.reply === 'function'")
+        # A single playing event without progress must not disable further retries.
+        page.evaluate("sample.dispatchEvent(new Event('playing')); playback.reply()")
+        page.clock.run_for(2000)
+        assert page.evaluate("playback.video") == [not audio_only] * 2
+
+        # A real recovery during the retry delay should keep the same decoder.
+        page.evaluate("sample.currentTime = 4; playback.reply = null")
+        page.clock.run_for(8000)
+        assert page.evaluate("typeof playback.reply === 'function'")
+        page.evaluate("playback.reply()")
+        page.evaluate("sample.dispatchEvent(new Event('playing')); sample.currentTime = 5")
+        for _ in range(4):
+            page.evaluate("sample.currentTime += 2")
+            page.clock.run_for(2000)
+        assert page.evaluate("playback.video.length") == 2
+        # No room-status response on the next stall. The same room must still retry.
+        page.clock.run_for(12000)
+        assert page.evaluate("playback.video") == [not audio_only] * 3
+
+
 def run(page):
     errors = []
     page.on("pageerror", lambda error: errors.append(str(error)))
@@ -457,6 +505,9 @@ def run(page):
       inst.reconnectAttempts = 5;
       await app.handleStreamDisconnectOrError(1, "test");
       if (inst.timers.has("backoff") || inst.loads !== 2) return false;
+      // A late event from the failed decoder must not hide the manual retry.
+      inst.video.dispatchEvent(new Event("playing"));
+      if (inst.tipEl.style.display === "none") return false;
       inst.subEl.querySelector(".bw-btn-retry-live").click();
       return inst.loads === 3 && inst.reconnectAttempts === 0;
     }""")
@@ -860,6 +911,7 @@ def run(page):
     scene("origin")
     click("dialog[open] [data-confirm]")
     assert evaluate("app.state.activeVod.page === 2")
+    check_live_recovery(page)
     assert not errors, errors
 
 

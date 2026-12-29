@@ -18,17 +18,18 @@ export function createLivePlayer({
   const { applyRoomAudioState, syncMixTimer } = audio;
   // 重试、卡片换线、上下屏都通过同一个加载入口。
   const loadStreamIntoInstance = (...args) => live.loadStreamIntoInstance(...args);
-  const handleStreamDisconnectOrError = createReconnect({
-    activeInstances, interruptions, markInterrupted, scheduleReplacement, handleWatchedRoomOffline,
-    fetchRoomInfo, getStreamPref, saveState, loadStreamIntoInstance,
-  });
-  const startHlsPlayback = createHls({
-    activeInstances, loadExternalLib, isRoomAudioOnly, handleStreamDisconnectOrError,
-  });
-  const { createTileWrapper, updateTileAudioOnlyVisual, showOfflineTile } = createLiveTiles({
+  const { createTileWrapper, updateTileAudioOnlyVisual, showOfflineTile, showPlayingTile } = createLiveTiles({
     state, sources, focus, interruptions, clearInterruption, fetchRoomInfo, showToast, saveState,
     applyRoomAudioState, renderSidebarContent, renderDanmakuHeaderOnly, setMainRoom,
     loadStreamIntoInstance, syncGridSlots, removeWatchingRoom,
+  });
+  const handleStreamDisconnectOrError = createReconnect({
+    activeInstances, interruptions, markInterrupted, scheduleReplacement, handleWatchedRoomOffline,
+    fetchRoomInfo, getStreamPref, saveState, loadStreamIntoInstance,
+    onRecovered: showPlayingTile,
+  });
+  const startHlsPlayback = createHls({
+    activeInstances, loadExternalLib, isRoomAudioOnly, handleStreamDisconnectOrError,
   });
   const live = {
     syncRoomPlayers, showOfflineTile, handleStreamDisconnectOrError, startHlsPlayback,

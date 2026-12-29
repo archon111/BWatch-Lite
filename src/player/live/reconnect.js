@@ -4,32 +4,54 @@ import { escapeHtml } from "../../ui/format.js";
 //! src/player/live/reconnect.js · 区分短暂断流和确认下播。异步返回后检查房间实例和本次加载序号。
 export function createReconnect({
   activeInstances, interruptions, markInterrupted, scheduleReplacement, handleWatchedRoomOffline,
-  fetchRoomInfo, getStreamPref, saveState, loadStreamIntoInstance,
+  fetchRoomInfo, getStreamPref, saveState, loadStreamIntoInstance, onRecovered,
 }) {
   return async function handleStreamDisconnectOrError(roomId, reasonText) {
     const rid = Number(roomId);
-    const instRecord = activeInstances.get(rid);
-    if (!instRecord || instRecord.isHandlingDisconnect) return;
-    instRecord.isHandlingDisconnect = true;
+    const curInst = activeInstances.get(rid);
+    if (!curInst || curInst.isHandlingDisconnect) return;
+    curInst.isHandlingDisconnect = true;
+    const { timers, video, loadSeq } = curInst;
+    const startTime = Number(video?.currentTime) || 0;
+    const isCurrent = () => activeInstances.get(rid) === curInst &&
+      curInst.loadSeq === loadSeq && curInst.isHandlingDisconnect;
+
+    function resumed() {
+      if (!video || video.paused || video.seeking || !(video.currentTime > startTime + 0.05)) return false;
+      curInst.isHandlingDisconnect = false;
+      onRecovered(rid);
+      return true;
+    }
+
     // 先核对是否下播，避免立即补位定时器抢先执行。
     markInterrupted(rid, false, true);
-    const startSeq = instRecord.loadSeq || 0;
-
-    instRecord.timers.cancel("watchdog");
+    if (curInst.tipEl && curInst.subEl) {
+      curInst.tipEl.style.display = "flex";
+      curInst.subEl.textContent = `${reasonText}，正在检查直播状态…`;
+    }
 
     try {
+      // 超时和切流都要结束等待并撤销请求。只有明确的下播结果才能关闭房间。
+      const controller = new AbortController();
+      let info;
       try {
-        const info = await fetchRoomInfo(rid);
-        if (activeInstances.get(rid) !== instRecord || (instRecord.loadSeq || 0) !== startSeq ||
-            !instRecord.isHandlingDisconnect) return;
-        if (isOffline(info)) {
-          handleWatchedRoomOffline(rid, info);
-          return;
-        }
-      } catch (_) { }
-
-      const curInst = activeInstances.get(rid);
-      if (curInst !== instRecord || (curInst.loadSeq || 0) !== startSeq || !curInst.isHandlingDisconnect) return;
+        info = await Promise.race([
+          fetchRoomInfo(rid, { signal: controller.signal }),
+          timers.wait("roomCheck", 4000).then(() => undefined),
+        ]);
+      } catch (_) {
+        // 请求失败时沿用断流重试。
+      } finally {
+        controller.abort();
+        if (isCurrent()) timers.cancel("roomCheck");
+      }
+      if (!isCurrent()) return;
+      if (isOffline(info)) {
+        timers.cancel("watchdog");
+        handleWatchedRoomOffline(rid, info);
+        return;
+      }
+      if (resumed()) return;
       const pending = interruptions.get(rid);
       if (pending) scheduleReplacement(rid, pending);
 
@@ -38,6 +60,7 @@ export function createReconnect({
 
       const MAX_RECONNECT_ATTEMPTS = 5;
       if (attempt > MAX_RECONNECT_ATTEMPTS) {
+        timers.cancel("watchdog");
         curInst.isHandlingDisconnect = false;
         curInst.statusText = "重连失败";
         if (curInst.tipEl && curInst.subEl) {
@@ -60,13 +83,12 @@ export function createReconnect({
 
       const lines = curInst.streamInfo?.lines || [];
       let switchHint = "正在刷新重连";
+      let nextIdx;
       if (lines.length > 1) {
         const sPref = getStreamPref(rid);
         const rawIdx = Number(sPref.lineIdx);
         const curIdx = Number.isFinite(rawIdx) && rawIdx >= 0 ? rawIdx : 0;
-        const nextIdx = (curIdx + 1) % lines.length;
-        sPref.lineIdx = nextIdx;
-        saveState();
+        nextIdx = (curIdx + 1) % lines.length;
         const nextLabel = lines[nextIdx]?.label || `线路 ${nextIdx + 1}`;
         switchHint = `正在自动切换至 [${nextLabel}] 并刷新`;
       }
@@ -78,19 +100,15 @@ export function createReconnect({
 
       const backoffMs =
         attempt <= 3 ? 1200 * attempt : Math.min(8000, 1500 * attempt);
-      if (!await curInst.timers.wait("backoff", backoffMs)) return;
-
-      const afterSleepInst = activeInstances.get(rid);
-      if (afterSleepInst !== instRecord || (afterSleepInst.loadSeq || 0) !== startSeq ||
-          !afterSleepInst.isHandlingDisconnect) return;
-
-      afterSleepInst.isHandlingDisconnect = false;
+      if (!await timers.wait("backoff", backoffMs) || !isCurrent() || resumed()) return;
+      if (nextIdx !== undefined) {
+        getStreamPref(rid).lineIdx = nextIdx;
+        saveState();
+      }
+      curInst.isHandlingDisconnect = false;
       await loadStreamIntoInstance(rid, true, 0);
     } catch (_) {
-      const errInst = activeInstances.get(rid);
-      if (errInst && (errInst.loadSeq || 0) === startSeq) {
-        errInst.isHandlingDisconnect = false;
-      }
+      if (isCurrent()) curInst.isHandlingDisconnect = false;
     }
   };
 }

@@ -18,17 +18,19 @@ export function startStreamWatchdog({
       instRecord.timers.cancel("watchdog");
       return;
     }
-    if (curInst.isHandlingDisconnect || curInst.isLoadingStream) return;
+    const curTime = Number(videoEl.currentTime) || 0;
     if (
+      curInst.isHandlingDisconnect ||
       centerEl.dataset.autoplayBlocked === "1" ||
       videoEl.paused ||
       (hidden() && getAudioPref(rid).muted)
     ) {
+      lastTime = curTime;
+      healthySec = 0;
       stalledSec = 0;
       return;
     }
 
-    const curTime = Number(videoEl.currentTime) || 0;
     if (curTime > lastTime + 0.05) {
       lastTime = curTime;
       stalledSec = 0;
@@ -43,7 +45,8 @@ export function startStreamWatchdog({
     stalledSec += 2;
     const timeoutSec = curTime <= 0 ? 12 : 6;
     if (stalledSec >= timeoutSec) {
-      curInst.timers.cancel("watchdog");
+      // 核查或退避期间可能自行恢复，原播放器仍需监控下一次停滞。
+      stalledSec = 0;
       curInst.statusText = "画面卡顿";
       await handleStreamDisconnectOrError(
         rid,

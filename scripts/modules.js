@@ -3,8 +3,8 @@
 export const modules = {
   "live-player": {
     title: "直播重连、卡顿与卸载",
-    guide: "核实下播和退避等待都会重新检查实例与序号。此处省略请求、播放器库和弹幕连接，确认下播后的补位见 rooms。",
-    tests: "node --test tests/live.test.js",
+    guide: "核查与退避结束时检查实例、序号和播放进度。起播等待见 stream.js，playing 事件见 tiles.js，确认下播后的补位见 rooms。此处省略请求、播放器库和弹幕连接。",
+    tests: "node --test tests/live.test.js tests/stream.test.js",
     parts: [
       { file: "src/player/live/reconnect.js", symbols: ["function handleStreamDisconnectOrError("] },
       { file: "src/player/live/watchdog.js", symbols: ["export function startStreamWatchdog("] },
