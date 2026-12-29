@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BWatch Lite - B站多路直播导播台
 // @namespace    https://live.bilibili.com/
-// @version      3.17.2
+// @version      3.17.3
 // @updateURL    https://raw.githubusercontent.com/archon111/BWatch-Lite/main/BWatch.js
 // @downloadURL  https://raw.githubusercontent.com/archon111/BWatch-Lite/main/BWatch.js
 // @description  B站多路直播导播台（入口：https://live.bilibili.com/bwatch），支持主站视频DASH原生流播放（倍速/CC字幕/画质/主屏/纯音频/合集选集）与多路直播导播
@@ -755,9 +755,10 @@
         return rid;
       }
     }
-    async function fetchRoomInfo(roomId) {
+    async function fetchRoomInfo(roomId, { signal } = {}) {
       const json = await safeFetchJson2(
-        `https://api.live.bilibili.com/xlive/web-room/v1/index/getInfoByRoom?room_id=${roomId}`
+        `https://api.live.bilibili.com/xlive/web-room/v1/index/getInfoByRoom?room_id=${roomId}`,
+        { signal }
       );
       if (json.code !== 0 || !json.data)
         throw new Error(json.message || "获取直播间信息失败");
@@ -3675,12 +3676,8 @@
       });
       video.addEventListener("playing", () => {
         const inst = activeInstances.get(rid);
-        if (inst?.video === video) {
-          clearInterruption(rid);
-          updateTileAudioOnlyVisual(rid);
-          inst.reconnectAttempts = 0;
-          inst.isHandlingDisconnect = false;
-        }
+        if (inst?.video !== video || inst.isHandlingDisconnect || !inst.timers.has("watchdog")) return;
+        showPlayingTile(rid);
       });
       wrapper.addEventListener("click", () => {
         const changed = Number(state.focusedRoomId) !== rid;
@@ -3771,6 +3768,10 @@
         btnMute
       };
     }
+    function showPlayingTile(rid) {
+      clearInterruption(rid);
+      updateTileAudioOnlyVisual(rid);
+    }
     function updateTileAudioOnlyVisual(rid) {
       const inst = activeInstances.get(Number(rid));
       if (!inst) return;
@@ -3791,6 +3792,9 @@
     function showOfflineTile(rid) {
       const inst = activeInstances.get(rid);
       if (inst) {
+        inst.timers.cancel("roomCheck");
+        inst.timers.cancel("backoff");
+        inst.timers.cancel("watchdog");
         inst.reconnectAttempts = 0;
         inst.isHandlingDisconnect = false;
         if (inst.tipEl && inst.subEl) {
@@ -3799,7 +3803,7 @@
         }
       }
     }
-    return { createTileWrapper, updateTileAudioOnlyVisual, showOfflineTile };
+    return { createTileWrapper, updateTileAudioOnlyVisual, showOfflineTile, showPlayingTile };
   }
 
   // src/player/live/reconnect.js
@@ -3813,34 +3817,55 @@
     fetchRoomInfo,
     getStreamPref,
     saveState,
-    loadStreamIntoInstance
+    loadStreamIntoInstance,
+    onRecovered
   }) {
     return async function handleStreamDisconnectOrError(roomId, reasonText) {
       const rid = Number(roomId);
-      const instRecord = activeInstances.get(rid);
-      if (!instRecord || instRecord.isHandlingDisconnect) return;
-      instRecord.isHandlingDisconnect = true;
+      const curInst = activeInstances.get(rid);
+      if (!curInst || curInst.isHandlingDisconnect) return;
+      curInst.isHandlingDisconnect = true;
+      const { timers, video, loadSeq } = curInst;
+      const startTime = Number(video?.currentTime) || 0;
+      const isCurrent = () => activeInstances.get(rid) === curInst && curInst.loadSeq === loadSeq && curInst.isHandlingDisconnect;
+      function resumed() {
+        if (!video || video.paused || video.seeking || !(video.currentTime > startTime + 0.05)) return false;
+        curInst.isHandlingDisconnect = false;
+        onRecovered(rid);
+        return true;
+      }
       markInterrupted(rid, false, true);
-      const startSeq = instRecord.loadSeq || 0;
-      instRecord.timers.cancel("watchdog");
+      if (curInst.tipEl && curInst.subEl) {
+        curInst.tipEl.style.display = "flex";
+        curInst.subEl.textContent = `${reasonText}，正在检查直播状态…`;
+      }
       try {
+        const controller = new AbortController();
+        let info;
         try {
-          const info = await fetchRoomInfo(rid);
-          if (activeInstances.get(rid) !== instRecord || (instRecord.loadSeq || 0) !== startSeq || !instRecord.isHandlingDisconnect) return;
-          if (isOffline(info)) {
-            handleWatchedRoomOffline(rid, info);
-            return;
-          }
+          info = await Promise.race([
+            fetchRoomInfo(rid, { signal: controller.signal }),
+            timers.wait("roomCheck", 4e3).then(() => void 0)
+          ]);
         } catch (_) {
+        } finally {
+          controller.abort();
+          if (isCurrent()) timers.cancel("roomCheck");
         }
-        const curInst = activeInstances.get(rid);
-        if (curInst !== instRecord || (curInst.loadSeq || 0) !== startSeq || !curInst.isHandlingDisconnect) return;
+        if (!isCurrent()) return;
+        if (isOffline(info)) {
+          timers.cancel("watchdog");
+          handleWatchedRoomOffline(rid, info);
+          return;
+        }
+        if (resumed()) return;
         const pending = interruptions.get(rid);
         if (pending) scheduleReplacement(rid, pending);
         curInst.reconnectAttempts = Number(curInst.reconnectAttempts || 0) + 1;
         const attempt = curInst.reconnectAttempts;
         const MAX_RECONNECT_ATTEMPTS = 5;
         if (attempt > MAX_RECONNECT_ATTEMPTS) {
+          timers.cancel("watchdog");
           curInst.isHandlingDisconnect = false;
           curInst.statusText = "重连失败";
           if (curInst.tipEl && curInst.subEl) {
@@ -3862,13 +3887,12 @@
         }
         const lines = curInst.streamInfo?.lines || [];
         let switchHint = "正在刷新重连";
+        let nextIdx;
         if (lines.length > 1) {
           const sPref = getStreamPref(rid);
           const rawIdx = Number(sPref.lineIdx);
           const curIdx = Number.isFinite(rawIdx) && rawIdx >= 0 ? rawIdx : 0;
-          const nextIdx = (curIdx + 1) % lines.length;
-          sPref.lineIdx = nextIdx;
-          saveState();
+          nextIdx = (curIdx + 1) % lines.length;
           const nextLabel = lines[nextIdx]?.label || `线路 ${nextIdx + 1}`;
           switchHint = `正在自动切换至 [${nextLabel}] 并刷新`;
         }
@@ -3877,16 +3901,15 @@
           curInst.subEl.textContent = `${reasonText}，${switchHint} (第 ${attempt} 次)…`;
         }
         const backoffMs = attempt <= 3 ? 1200 * attempt : Math.min(8e3, 1500 * attempt);
-        if (!await curInst.timers.wait("backoff", backoffMs)) return;
-        const afterSleepInst = activeInstances.get(rid);
-        if (afterSleepInst !== instRecord || (afterSleepInst.loadSeq || 0) !== startSeq || !afterSleepInst.isHandlingDisconnect) return;
-        afterSleepInst.isHandlingDisconnect = false;
+        if (!await timers.wait("backoff", backoffMs) || !isCurrent() || resumed()) return;
+        if (nextIdx !== void 0) {
+          getStreamPref(rid).lineIdx = nextIdx;
+          saveState();
+        }
+        curInst.isHandlingDisconnect = false;
         await loadStreamIntoInstance(rid, true, 0);
       } catch (_) {
-        const errInst = activeInstances.get(rid);
-        if (errInst && (errInst.loadSeq || 0) === startSeq) {
-          errInst.isHandlingDisconnect = false;
-        }
+        if (isCurrent()) curInst.isHandlingDisconnect = false;
       }
     };
   }
@@ -3937,6 +3960,7 @@
         };
         const onPlaying = () => {
           clearStallTimer();
+          if (instRecord.isHandlingDisconnect || !instRecord.timers.has("watchdog")) return;
           if (centerEl && centerEl.dataset.autoplayBlocked !== "1") {
             centerEl.style.display = isRoomAudioOnly(instRecord.roomId) ? "flex" : "none";
           }
@@ -4017,12 +4041,13 @@
         instRecord.timers.cancel("watchdog");
         return;
       }
-      if (curInst.isHandlingDisconnect || curInst.isLoadingStream) return;
-      if (centerEl.dataset.autoplayBlocked === "1" || videoEl.paused || hidden() && getAudioPref(rid).muted) {
+      const curTime = Number(videoEl.currentTime) || 0;
+      if (curInst.isHandlingDisconnect || centerEl.dataset.autoplayBlocked === "1" || videoEl.paused || hidden() && getAudioPref(rid).muted) {
+        lastTime = curTime;
+        healthySec = 0;
         stalledSec = 0;
         return;
       }
-      const curTime = Number(videoEl.currentTime) || 0;
       if (curTime > lastTime + 0.05) {
         lastTime = curTime;
         stalledSec = 0;
@@ -4036,7 +4061,7 @@
       stalledSec += 2;
       const timeoutSec = curTime <= 0 ? 12 : 6;
       if (stalledSec >= timeoutSec) {
-        curInst.timers.cancel("watchdog");
+        stalledSec = 0;
         curInst.statusText = "画面卡顿";
         await handleStreamDisconnectOrError(
           rid,
@@ -4083,6 +4108,7 @@
       instRecord.loadedQn = null;
       instRecord.loadedAudioOnly = null;
       instRecord.isHandlingDisconnect = false;
+      instRecord.timers.cancel("roomCheck");
       instRecord.timers.cancel("backoff");
       instRecord.timers.cancel("stream");
       instRecord.timers.cancel("watchdog");
@@ -4184,6 +4210,7 @@
           );
         }
         if (!isCurrent()) return;
+        instRecord.isLoadingStream = false;
         startStreamWatchdog({
           activeInstances,
           rid,
@@ -4195,7 +4222,7 @@
           handleStreamDisconnectOrError
         });
         await videoEl.play().catch((err) => {
-          if (!isCurrent()) return;
+          if (!isCurrent() || instRecord.isHandlingDisconnect) return;
           if (err && err.name === "NotAllowedError") {
             centerEl.dataset.autoplayBlocked = "1";
             centerEl.style.display = "flex";
@@ -4249,24 +4276,7 @@
     const { activeInstances, getStreamPref, isRoomAudioOnly } = sources;
     const { applyRoomAudioState, syncMixTimer } = audio;
     const loadStreamIntoInstance = (...args) => live.loadStreamIntoInstance(...args);
-    const handleStreamDisconnectOrError = createReconnect({
-      activeInstances,
-      interruptions,
-      markInterrupted,
-      scheduleReplacement,
-      handleWatchedRoomOffline,
-      fetchRoomInfo,
-      getStreamPref,
-      saveState,
-      loadStreamIntoInstance
-    });
-    const startHlsPlayback = createHls({
-      activeInstances,
-      loadExternalLib,
-      isRoomAudioOnly,
-      handleStreamDisconnectOrError
-    });
-    const { createTileWrapper, updateTileAudioOnlyVisual, showOfflineTile } = createLiveTiles({
+    const { createTileWrapper, updateTileAudioOnlyVisual, showOfflineTile, showPlayingTile } = createLiveTiles({
       state,
       sources,
       focus,
@@ -4282,6 +4292,24 @@
       loadStreamIntoInstance,
       syncGridSlots,
       removeWatchingRoom
+    });
+    const handleStreamDisconnectOrError = createReconnect({
+      activeInstances,
+      interruptions,
+      markInterrupted,
+      scheduleReplacement,
+      handleWatchedRoomOffline,
+      fetchRoomInfo,
+      getStreamPref,
+      saveState,
+      loadStreamIntoInstance,
+      onRecovered: showPlayingTile
+    });
+    const startHlsPlayback = createHls({
+      activeInstances,
+      loadExternalLib,
+      isRoomAudioOnly,
+      handleStreamDisconnectOrError
     });
     const live = {
       syncRoomPlayers,
