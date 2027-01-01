@@ -23,6 +23,7 @@ function defaults() {
     dmType: "normal",
     focusedRoomId: null,
     dmAggregateIds: null,
+    dmFollow: true,
     dmSendRoomId: null,
     notifyEnabled: true,
     notifyDesktop: true,

@@ -1,6 +1,20 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createComposer } from "../src/danmaku/composer.js";
+import { createState } from "../src/config.js";
+
+test("新配置和旧版自动记录的房间默认跟随聚焦，明确固定的目标保持不变", () => {
+  assert.equal(createState().dmFollow, true);
+  const saved = {watchingIds:[1,2], focusedRoomId:2, dmSendRoomId:3};
+  const state = createState(saved);
+  const app = createComposer({state, interruptions:new Map()});
+  assert.equal(app.getDmSendRoomId(), 2);
+  state.focusedRoomId = 1;
+  assert.equal(app.getDmSendRoomId(), 1);
+  const fixed = createComposer({state:createState({...saved, dmFollow:false}), interruptions:new Map()});
+  assert.equal(fixed.getDmSendRoomId(), 3);
+  assert.equal(fixed.canSendTo(3), false);
+});
 
 function setupComposer() {
   const state = {watchingIds:[1,2], focusedRoomId:1, dmFollow:true};

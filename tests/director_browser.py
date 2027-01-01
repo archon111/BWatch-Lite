@@ -639,6 +639,10 @@ def run(page):
 
     open_rooms(3, 3)
     click('[data-main-tab="danmaku"]')
+    page.select_option("#bw-dm-room-select", "3")
+    target = page.locator("#bw-dm-send-room-select option:checked")
+    assert "跟随" in target.text_content() and "(3)" in target.text_content()
+    assert page.is_enabled("#bw-dm-send")
     page.select_option('#bw-dm-send-room-select', '2')
     page.fill('#bw-dm-input', 'draft')
     evaluate("""() => {
