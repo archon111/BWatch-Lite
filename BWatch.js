@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BWatch Lite - B站多路直播导播台
 // @namespace    https://live.bilibili.com/
-// @version      3.17.4
+// @version      3.17.5
 // @updateURL    https://raw.githubusercontent.com/archon111/BWatch-Lite/main/BWatch.js
 // @downloadURL  https://raw.githubusercontent.com/archon111/BWatch-Lite/main/BWatch.js
 // @description  B站多路直播导播台（入口：https://live.bilibili.com/bwatch），支持主站视频DASH原生流播放（倍速/CC字幕/画质/主屏/纯音频/合集选集）与多路直播导播
@@ -7697,7 +7697,7 @@
   }) {
     let roomFilterKeyword = "";
     let roomStatusFilter = "all";
-    return function renderSaved(container, subTabsHtml, renderRoomsTab) {
+    function savedListHtml() {
       const kw = roomFilterKeyword.trim().toLowerCase();
       const filtered = state.savedRooms.filter((r) => {
         if (roomStatusFilter === "watching" && !state.watchingIds.includes(Number(r.room_id)))
@@ -7708,7 +7708,7 @@
           return false;
         return true;
       });
-      const listHtml = filtered.length === 0 ? `<div class="bw-pop-loading">暂无符合条件的主播，点击「+ 添加」或「关注开播」添加</div>` : `<div class="bw-room-grid">` + filtered.map((r, idx) => {
+      return filtered.length === 0 ? `<div class="bw-pop-loading">暂无符合条件的主播，点击「+ 添加」或「关注开播」添加</div>` : `<div class="bw-room-grid">` + filtered.map((r, idx) => {
         const rawRid = r.room_id ?? r.roomid ?? r.id ?? "";
         const rid = Number(rawRid) || -(idx + 1);
         const matchRid = Number(rawRid) || 0;
@@ -7737,6 +7737,14 @@
             </div>
           `;
       }).join("") + `</div>`;
+    }
+    return function renderSaved(container, subTabsHtml, renderRoomsTab) {
+      const existing = container.querySelector("#bw-room-filter");
+      if (existing && existing === document.activeElement) {
+        container.querySelector(".bw-subtabs").outerHTML = subTabsHtml.trim();
+        refreshList(container, renderRoomsTab);
+        return;
+      }
       container.innerHTML = `
       ${subTabsHtml}
       <div class="bw-filter-bar">
@@ -7745,17 +7753,24 @@
         <button class="bw-mini-btn ${roomStatusFilter === "live" ? "active" : ""}" data-status-f="live">在播</button>
         <button class="bw-mini-btn ${roomStatusFilter === "watching" ? "active" : ""}" data-status-f="watching">在看</button>
       </div>
-      ${listHtml}
+      ${savedListHtml()}
     `;
       const fInput = container.querySelector("#bw-room-filter");
-      fInput.addEventListener("input", (e) => {
-        roomFilterKeyword = e.target.value;
-        renderRoomsTab(container);
-        const next = container.querySelector("#bw-room-filter");
-        if (next) {
-          next.focus();
-          next.setSelectionRange(next.value.length, next.value.length);
-        }
+      let composing = false;
+      function applyFilter() {
+        if (roomFilterKeyword === fInput.value) return;
+        roomFilterKeyword = fInput.value;
+        refreshList(container, renderRoomsTab);
+      }
+      fInput.addEventListener("compositionstart", () => {
+        composing = true;
+      });
+      fInput.addEventListener("compositionend", () => {
+        composing = false;
+        applyFilter();
+      });
+      fInput.addEventListener("input", (event) => {
+        if (!composing && !event.isComposing) applyFilter();
       });
       container.querySelectorAll("[data-status-f]").forEach((b) => {
         b.addEventListener("click", () => {
@@ -7763,6 +7778,13 @@
           renderRoomsTab(container);
         });
       });
+      bindCards(container, renderRoomsTab);
+    };
+    function refreshList(container, renderRoomsTab) {
+      container.querySelector(".bw-filter-bar").nextElementSibling.outerHTML = savedListHtml();
+      bindCards(container, renderRoomsTab);
+    }
+    function bindCards(container, renderRoomsTab) {
       container.querySelectorAll("[data-notify-room]").forEach((b) => {
         b.addEventListener("click", () => {
           const rid = Number(b.dataset.notifyRoom);
@@ -7835,7 +7857,7 @@
           }
         });
       });
-    };
+    }
   }
 
   // src/rooms/following.js
