@@ -248,7 +248,7 @@ import { styles } from "./styles/index.js";
   const getStageBoxes = () => directorBoxes(director, stageSize());
   const stage = createStage({
     director, focus, controls, directorBoxes: getStageBoxes,
-    updateLayoutPicker: () => directorPanel.updateLayoutPicker(),
+    updateLayoutPicker: layout => directorPanel.updateLayoutPicker(layout),
   });
   const directorPanel = createDirectorPanel({
     state, focus, controls, directorBoxes: getStageBoxes, paintDirector: stage.paintDirector,

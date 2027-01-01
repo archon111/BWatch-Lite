@@ -58,8 +58,42 @@ function isRecord(value) {
 }
 
 //! 旧版只保存双屏方向。当前导播和手动保存的导播布局共用这条迁移规则。
+const validRatio = n => typeof n === "number" && Number.isFinite(n) && n >= 30 && n <= 90;
+
+function originalRatioKey(config, snapshotOrder) {
+  const order = Array.isArray(snapshotOrder) ? snapshotOrder : config.order;
+  const mains = config.mains;
+  if (!Array.isArray(order) || !Array.isArray(mains) || !mains.length ||
+    new Set(order).size !== order.length || new Set(mains).size !== mains.length ||
+    !mains.every(id=>order.includes(id)) || order.length <= mains.length) return null;
+  return mains.length + "/" + (order.length-mains.length);
+}
+
+export function migrateMultiPreferences(config, snapshotOrder) {
+  const next = {...config};
+  const hadMap = isRecord(config.ratioByCount);
+  next.ratioByCount = Object.fromEntries(Object.entries(hadMap ? config.ratioByCount : {})
+    .filter(([key,ratio])=>/^[1-9]\d*\/[1-9]\d*$/.test(key) && validRatio(ratio)));
+  next.legacyRatio = validRatio(config.legacyRatio) ? config.legacyRatio : null;
+  // Only an actually stored legacy value is migrated. Fresh defaults are not manual requests.
+  if (!hadMap && validRatio(config.ratio)) {
+    const key = originalRatioKey(config,snapshotOrder);
+    if (key) next.ratioByCount[key]=config.ratio;
+    else next.legacyRatio=config.ratio;
+  }
+  const target=config.subTargetWidth;
+  next.subTargetWidth=typeof target==="number" && Number.isFinite(target) && target>=1 && target<=2560 ? target : 320;
+  next.subLastRow=["center","left","stretch"].includes(config.subLastRow) ? config.subLastRow : "center";
+  return next;
+}
+
+export function migrateSceneLayout(data) {
+  if (!isRecord(data?.layout?.director)) return data;
+  return {...data,layout:{...data.layout,director:migrateMultiPreferences(data.layout.director,data.positions?.order)}};
+}
+
 function migrateLayouts(config) {
-  const next = { ...config };
+  const next = migrateMultiPreferences(config);
   next.layoutByCount = isRecord(next.layoutByCount) ? { ...next.layoutByCount } : {};
   if (next.pairDirection && !next.layoutByCount[2]) {
     next.layoutByCount[2] = { mode: next.pairDirection, lastRow: "stretch" };
@@ -87,6 +121,16 @@ export function createState(saved, presets = []) {
   }
   for (const key of ["priorityIds", "watchingIds", "scenes"]) {
     if (!Array.isArray(state[key])) state[key] = [];
+  }
+  state.scenes = state.scenes.map(scene => isRecord(scene?.data?.layout?.director) ?
+    {...scene,data:migrateSceneLayout(scene.data)} : scene);
+  if (isRecord(state.sceneSession)) {
+    const session = {...state.sceneSession};
+    for (const key of ["origin","baseline"]) if (session[key]) session[key]=migrateSceneLayout(session[key]);
+    if (isRecord(session.previous)) session.previous={...session.previous,
+      data:migrateSceneLayout(session.previous.data),
+      baseline:migrateSceneLayout(session.previous.baseline)};
+    state.sceneSession=session;
   }
   for (const key of ["audioPrefs", "streamPrefs"]) {
     if (!isRecord(state[key])) state[key] = {};

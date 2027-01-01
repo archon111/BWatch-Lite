@@ -1,5 +1,5 @@
 import { mixKey } from "./slots.js";
-import { canvasBox, resizeGrid } from "./geometry.js";
+import { canvasBox, resizeGrid, computeMultiLayout, ratioKey } from "./geometry.js";
 
 //! src/layout/stage.js · 舞台尺寸、指针拖动和 DOM 定位，画面和缩略图共用 placeSlot。
 export function stageSize() {
@@ -7,11 +7,32 @@ export function stageSize() {
   return { width: stage?.clientWidth || 1280, height: stage?.clientHeight || 720 };
 }
 
-export function placeSlot(el, [x,y,w,h]) {
-  el.style.left = `calc(${x}% + 3px)`;
-  el.style.top = `calc(${y}% + 3px)`;
-  el.style.width = `calc(${w}% - 6px)`;
-  el.style.height = `calc(${h}% - 6px)`;
+export function placeSlot(el, [x,y,w,h], size = null, scale = 1) {
+  const gap = (size ? Math.min(6,w*size.width/200,h*size.height/200) : 6)*scale;
+  el.style.left = `calc(${x}% + ${gap/2}px)`;
+  el.style.top = `calc(${y}% + ${gap/2}px)`;
+  el.style.width = `calc(${w}% - ${gap}px)`;
+  el.style.height = `calc(${h}% - ${gap}px)`;
+}
+
+export function paintLayoutPreview(map, boxes, size) {
+  if (!map) return;
+  map.style.aspectRatio = `${size.width} / ${size.height}`;
+  map.style.marginInline="auto";
+  map.style.width = `min(100%, ${Math.max(1,260*size.width/size.height)}px)`;
+  const scale = map.clientWidth/(size.width||1);
+  for (const thumb of map.querySelectorAll("[data-thumb]")) {
+    const box=boxes[mixKey(thumb.dataset.thumb)];
+    if (box) placeSlot(thumb,box,size,scale);
+  }
+}
+
+export function setRequestedRatio(d, value) {
+  if (!d.mains.length || d.order.length===d.mains.length) return;
+  const ratio=Math.max(30,Math.min(90,Math.round(value)));
+  if (!Number.isFinite(ratio)) return;
+  (d.ratioByCount ||= {})[ratioKey(d)]=ratio;
+  d.ratio=ratio; // compatibility for old snapshots; the active map is authoritative
 }
 
 export function trackPointer(e, move, finish) {
@@ -58,35 +79,26 @@ export function createStage({ director, focus, controls, directorBoxes, updateLa
   }
 
   function paintDirector(stage) {
-    const d = director;
-    const boxes = directorBoxes();
+    if (!stage?.clientWidth || !stage.clientHeight) return;
+    const d = director, size=stageSize();
+    const layout=d.mode==="multi" ? computeMultiLayout(d,size) : null;
+    const boxes=layout?.boxes || directorBoxes();
     const subs = d.order.filter(id => !d.mains.includes(id));
-    const strip = stage.querySelector(".bw-strip");
-    const scrolling = d.mode === "multi" && d.mains.length && d.scroll && !focus.zoomSlot && subs.length;
-    if (strip) {
-      strip.hidden = !scrolling;
-      strip.firstChild.style.width = Math.max(100, subs.length*32) + "%";
-    }
     for (const tile of stage.querySelectorAll("[data-stage-slot]")) {
       const id = mixKey(tile.dataset.stageSlot);
-      const pos = subs.indexOf(id);
       tile.hidden = !!focus.zoomSlot && focus.zoomSlot !== id;
       tile.style.zIndex = d.mode === "canvas" && focus.canvasFront === id ? 3 : 1;
-      if (scrolling && pos >= 0) {
-        const width = Math.max(stage.clientWidth/subs.length, stage.clientWidth*0.32);
-        placeSlot(tile, [(pos*width-strip.scrollLeft)*100/(stage.clientWidth||1),d.ratio,
-          100*Math.max(1/subs.length,0.32),100-d.ratio-100*16/(stage.clientHeight||1)]);
-      } else placeSlot(tile, focus.zoomSlot ? [0,0,100,100] : boxes[id]);
+      const box=focus.zoomSlot ? [0,0,100,100] : boxes[id];
+      if (box) placeSlot(tile,box,layout ? size : null);
     }
     const divider = stage.querySelector(".bw-divider");
-    divider.hidden = focus.zoomSlot || d.mode !== "multi" || !d.mains.length || !subs.length;
-    divider.style.top = d.ratio + "%";
-    if (d.mode === "multi") {
-      updateLayoutPicker();
-      for (const thumb of document.querySelectorAll(".bw-map [data-thumb]")) {
-        const box = boxes[mixKey(thumb.dataset.thumb)];
-        if (box) placeSlot(thumb, box);
-      }
+    if (divider) {
+      divider.hidden = !!focus.zoomSlot || !layout || !d.mains.length || !subs.length;
+      divider.style.top = (layout?.actualRatio ?? d.ratio) + "%";
+    }
+    if (layout) {
+      updateLayoutPicker(layout);
+      paintLayoutPreview(document.querySelector(".bw-map"),boxes,size);
     }
   }
 
@@ -96,7 +108,6 @@ export function createStage({ director, focus, controls, directorBoxes, updateLa
     let divider = stage.querySelector(".bw-divider");
     if (!d.mode || !ids.length) {
       divider?.remove();
-      stage.querySelector(".bw-strip")?.remove();
       focus.zoomSlot = null;
       return;
     }
@@ -106,15 +117,11 @@ export function createStage({ director, focus, controls, directorBoxes, updateLa
       divider.onpointerdown = e => {
         const rect = stage.getBoundingClientRect();
         trackPointer(e, ev => {
-          d.ratio = Math.max(30, Math.min(90, Math.round((ev.clientY-rect.top)*100/rect.height)));
+          setRequestedRatio(d,(ev.clientY-rect.top)*100/rect.height);
           paintDirector(stage);
         }, refreshDirector);
       };
-      const strip = document.createElement("div");
-      strip.className = "bw-strip";
-      strip.append(document.createElement("div"));
-      strip.onscroll = () => { if (d.mode && strip.isConnected) paintDirector(stage); };
-      stage.append(divider, strip);
+      stage.append(divider);
     }
     paintDirector(stage);
   }

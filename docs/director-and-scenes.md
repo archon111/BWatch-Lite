@@ -22,14 +22,14 @@ node --input-type=module -e "import {resizeGrid} from './src/layout/geometry.js'
 
 边界向右移动 12.3 个百分点，按半个百分点取整后，左侧宽度变成 62.5%，右侧宽度变成 37.5%。改为 `locked:[2]` 再运行，会得到 `null`。这次移动会影响已锁定的邻居，所以两边都保持原位。自由画布则用 `canvasBox` 单独调整选中区域。
 
-- 首次切换时，`directorBoxes` 可以从另一模式生成初始坐标。此后分别读写 `director.grid` 和 `director.canvas`。多主屏读 `layoutByCount`，只按当前主屏数选偏好。
+- 首次切换时，`directorBoxes` 可以从另一模式生成初始坐标。此后分别读写 `director.grid` 和 `director.canvas`。多主屏读 `layoutByCount` 选主屏排列；智能副屏网格由 `computeMultiLayout` 统一计算，舞台与预览共用坐标。所有副屏一次显示，目标宽度默认 320 px，仅在不缩小主屏实际画面的前提下回收留白。
 - 切到不占画面的纯音频时，`syncDirector` 把主屏原序号放进 `hiddenMains`。关闭来源会丢弃该记录。临时隐藏也会清理旧坐标和锁定，恢复时只找回主屏顺序。
 - 坐标正确但画面丢失时，看[容器切换](../src/layout/grid.js)里的 `syncGridSlots`。播放实例由[直播模块](../src/player/live/index.js)的 `syncRoomPlayers` 管理。拖动期间只重新定位，松手后再同步。
 - 运行 `node --test tests/director.test.js tests/layout.test.js`。浏览器交互步骤可搜索[离线回归](../tests/director_browser.py)中的 `resize_tile`。
 
 ## 练习二　返回上一场景与恢复进入前有何区别
 
-假设日常主屏占 70%，场景 A 保存为 50%，临时调到 80% 后切换到 B。此时返回上一场景应当得到 80%，重新应用 A 得到 50%，恢复进入前得到 70%。在[场景测试](../tests/scenes.test.js)中搜索 `ratio`，运行 `node --test tests/scenes.test.js` 验证。
+假设同一主副屏数量组合下，日常主屏设定 70%，场景 A 保存为 50%，临时调到 80% 后切换到 B。此时返回上一场景应当得到 80%，重新应用 A 得到 50%，恢复进入前得到 70%。实际比例可能因留白而临时调整，不覆盖设定值；新组合默认智能比例。旧场景无法确定原组合时保留「应用旧比例」按钮。在[场景测试](../tests/scenes.test.js)中搜索 `ratioByCount`，运行 `node --test tests/scenes.test.js` 验证。
 
 1. 在 `switchScene` 观察 `origin` 和 `previous`。前者保留首次进入前的状态，后者保留上一场景离开时的临时状态。手动保存才会更新场景本身。
 2. 在 `scenePlan` 检查候选播放列表。需要处理冲突时，由 `confirmScene` 等待选择。取消后不应进入 `applySceneData`。确认时若列表已变，要重新选择。

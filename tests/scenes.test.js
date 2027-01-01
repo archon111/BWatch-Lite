@@ -89,3 +89,24 @@ test("取消场景不变，返回保留临时修改，恢复进入前结束历�
   assert.equal(state.director.ratio,70);
   assert.equal(state.sceneSession,null);
 });
+
+test("手调比例、新副屏设置及旧值按布局场景隔离，未选布局不覆盖", () => {
+  const {state,model}=fixture();
+  state.director.ratioByCount={"1/1":75};
+  state.director.subTargetWidth=330;
+  state.director.subLastRow="left";
+  const scene=model.captureScene(["layout"]);
+  const without=model.captureScene(["chat"]);
+  assert.deepEqual(scene.layout.director.ratioByCount,{"1/1":75});
+  assert.equal(scene.layout.director.subTargetWidth,330);
+  state.director.ratioByCount["1/1"]=60;
+  assert.equal(scene.layout.director.ratioByCount["1/1"],75);
+  model.applySceneData(without,model.scenePlan(without,"replace"));
+  assert.equal(state.director.ratioByCount["1/1"],60);
+  model.applySceneData(scene,model.scenePlan(scene,"replace"));
+  assert.equal(state.director.ratioByCount["1/1"],75);
+  const old={layout:{director:{mode:"multi",mains:[1],ratio:67}}};
+  model.applySceneData(old,model.scenePlan(old,"replace"));
+  assert.deepEqual(state.director.ratioByCount,{});
+  assert.equal(state.director.legacyRatio,67);
+});

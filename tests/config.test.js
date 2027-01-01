@@ -56,3 +56,29 @@ test("坏字段单独回退，不抹掉有效混音设置", () => {
   assert.deepEqual(state.director.grid,{});
   assert.equal(state.dmAggregateIds, null);
 });
+
+test("主副屏旧比例仅迁移到确切的原组合，不猜测缺失画面数", () => {
+ const old={director:{mode:"multi",mains:[1,2],order:[1,2,3,4,5,6],ratio:70,scroll:true},
+ savedDirector:{mode:"multi",mains:[1,2],ratio:65,scroll:false},
+ scenes:[{data:{layout:{director:{mode:"multi",mains:[1,2],ratio:60}},positions:{order:[1,2,3,4]}}},
+ {data:{layout:{director:{mode:"multi",mains:[1,2],ratio:55}}}}]};
+ const next=createState(old);
+ assert.deepEqual(next.director.ratioByCount,{"2/4":70});
+ assert.equal(next.director.subTargetWidth,320);
+ assert.equal(next.director.subLastRow,"center");
+ assert.equal(next.savedDirector.legacyRatio,65);
+ assert.deepEqual(next.savedDirector.ratioByCount,{});
+ assert.deepEqual(next.scenes[0].data.layout.director.ratioByCount,{"2/2":60});
+ assert.equal(next.scenes[1].data.layout.director.legacyRatio,55);
+ assert.deepEqual(createState(next),next);
+ const fresh=createState({});
+ assert.deepEqual(fresh.director.ratioByCount,{});
+ assert.equal(fresh.director.legacyRatio,null);
+});
+
+test("多主屏偏好坏字段独立恢复", () => {
+ const d=createState({director:{ratioByCount:{"2/4":80,"throw":50,"3/1":-1},subTargetWidth:0,subLastRow:"bad"}}).director;
+ assert.deepEqual(d.ratioByCount,{"2/4":80});
+ assert.equal(d.subTargetWidth,320);
+ assert.equal(d.subLastRow,"center");
+});

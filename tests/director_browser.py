@@ -367,16 +367,17 @@ def check_live_recovery(page):
         assert page.evaluate("playback.video") == [not audio_only] * 3
 
 
-def run(page):
+def run(page, layout_only=False):
     errors = []
     page.on("pageerror", lambda error: errors.append(str(error)))
     page.set_default_timeout(3000)
     page.route("**/*", offline)
-    check_release(page)
-    check_players(page)
-    check_mixer(page)
-    check_compensation(page)
-    check_audio(page)
+    if not layout_only:
+        check_release(page)
+        check_players(page)
+        check_mixer(page)
+        check_compensation(page)
+        check_audio(page)
     # Only director scenarios expose internal controls, via a separate in-memory bundle.
     fixture = subprocess.check_output(["node", "tests/build-director.js"], cwd=ROOT, encoding="utf-8")
     evaluate = page.evaluate
@@ -447,6 +448,75 @@ def run(page):
             assert page.locator("[data-arrange]:enabled").count() == 0
         assert evaluate("""() => [...app.activeInstances.values()].every(i => i.loads === 1)""")
 
+    def verify_smart_grid(n):
+        assert evaluate("""n => {
+          const stage=document.querySelector("#bw-grid"), sr=stage.getBoundingClientRect();
+          const map=document.querySelector(".bw-map"), mr=map.getBoundingClientRect();
+          const tiles=[...stage.querySelectorAll("[data-stage-slot]")], boxes=app.directorBoxes();
+          const matches=(r,o,x,y,w,h) => Math.abs((r.left+r.width/2-o.left)/o.width*100-(x+w/2))<0.5 &&
+              Math.abs((r.top+r.height/2-o.top)/o.height*100-(y+h/2))<0.5;
+          return tiles.length===n && !stage.querySelector(".bw-strip") && tiles.every(tile=>{
+            const id=tile.dataset.stageSlot, tr=tile.getBoundingClientRect();
+            const br=map.querySelector('[data-thumb="'+id+'"]')?.getBoundingClientRect();
+            const [x,y,w,h]=boxes[id]||[];
+            return br && tr.width>0 && tr.height>0 && !tile.hidden &&
+              tr.left>=sr.left-1 && tr.right<=sr.right+1 && tr.top>=sr.top-1 && tr.bottom<=sr.bottom+1 &&
+              matches(tr,sr,x,y,w,h) && matches(br,mr,x,y,w,h);
+          }) && Math.abs(mr.width/mr.height-sr.width/sr.height)<0.03 &&
+          [...app.activeInstances.values()].every(i=>i.loads===1);
+        }""",n)
+
+    def check_smart_grid():
+        initial=page.viewport_size
+        page.set_viewport_size({"width":1960,"height":920})
+        for subs,columns in ((4,4),(6,3),(10,5)):
+            n=subs+2
+            ids=list(range(1,n+1))
+            open_rooms(n,2,{"activeTab":"layout","watchingIds":ids,"savedRooms":[],
+                "notifyAllFollowing":False,"notifyDesktop":False,"notifySound":False,
+                "director":{"mode":"multi","mains":[1,2],"order":ids,"scroll":True,
+                            "layoutByCount":{"2":{"mode":"horizontal"}}}})
+            verify_smart_grid(n)
+            assert evaluate("""() => {
+              const boxes=app.directorBoxes();
+              return Object.keys(boxes).filter(id=>Number(id)>=3 && boxes[id][1]===boxes[3][1]).length;
+            }""")==columns
+        print("Smart grid 2+4, 2+6, 2+10, stage/preview: passed",flush=True)
+        evaluate("""() => {
+          const slider=document.querySelector('[data-main-ratio]');
+          slider.value=85; slider.dispatchEvent(new Event('input',{bubbles:true}));
+          slider.dispatchEvent(new Event('change',{bubbles:true}));
+        }""")
+        assert evaluate("app.director.ratioByCount['2/10']") == 85
+        verify_smart_grid(12)
+        for viewport in ({"width":1000,"height":720},{"width":1960,"height":920}):
+            page.set_viewport_size(viewport)
+            page.wait_for_function("""() => {
+                const stage=document.querySelector('#bw-grid'), map=document.querySelector('.bw-map');
+                return Math.abs(map.clientWidth/map.clientHeight-stage.clientWidth/stage.clientHeight)<0.05;
+            }""")
+            verify_smart_grid(12)
+        click('[data-do="ratio-auto"]')
+        assert evaluate("!Object.hasOwn(app.director.ratioByCount,'2/10')")
+        verify_smart_grid(12)
+        click('[data-room-key="12"] [data-do="zoom"]')
+        assert evaluate("document.querySelectorAll('#bw-grid [data-stage-slot]:not([hidden])').length") == 1
+        click('[data-do="restore"]')
+        verify_smart_grid(12)
+        click('[data-thumb="11"]')
+        click('[data-thumb="12"]')
+        verify_smart_grid(12)
+        click('[data-room-key="12"] [data-do="lock"]')
+        assert evaluate("app.director.locked.includes(12)")
+        verify_smart_grid(12)
+        click('[data-room-key="12"] [data-do="lock"]')
+        print("Smart grid resize, manual/auto ratio, zoom, swap and lock: passed",flush=True)
+        page.set_viewport_size(initial)
+
+    check_smart_grid()
+    if layout_only:
+        assert not errors, errors
+        return
     open_rooms(0, 0)
     click('[data-main-tab="rooms"]')
     # IME preedit must survive input events and background sidebar refreshes.
@@ -948,14 +1018,25 @@ def run(page):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--browser", choices=["chrome", "firefox"], default="chrome")
+    parser.add_argument("--headed", action="store_true", help="Show an isolated browser test window")
+    parser.add_argument("--slow-mo", type=int, default=0, metavar="MS", help="Slow browser actions for observation")
+    parser.add_argument("--layout-only", action="store_true", help="Run the smart-grid layout scenarios only")
+    parser.add_argument("--hold", type=int, default=0, metavar="SECONDS", help="Keep a headed result visible briefly")
     args = parser.parse_args()
+    if args.slow_mo < 0 or not 0 <= args.hold <= 120:
+        parser.error("invalid observation delay")
     with sync_playwright() as playwright:
+        options={"headless":not args.headed,"slow_mo":args.slow_mo}
         if args.browser == "firefox":
-            browser = playwright.firefox.launch(headless=True)
+            browser = playwright.firefox.launch(**options)
         else:
-            browser = playwright.chromium.launch(channel="chrome", headless=True)
+            browser = playwright.chromium.launch(channel="chrome", **options)
         try:
-            run(browser.new_page(viewport={"width": 1440, "height": 810}, offline=True))
+            page=browser.new_page(viewport={"width": 1440, "height": 810}, offline=True)
+            run(page,layout_only=args.layout_only)
+            if args.headed and args.hold:
+                print("Keeping the test window visible for",args.hold,"seconds",flush=True)
+                page.wait_for_timeout(args.hold*1000)
         finally:
             browser.close()
         print(f"Director regression checks passed ({args.browser})")

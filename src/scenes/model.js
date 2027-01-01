@@ -1,5 +1,6 @@
 import { getVodCacheKey } from "../api/video.js";
 import { VOD_SLOT_ID, mixKey } from "../layout/slots.js";
+import { migrateMultiPreferences } from "../config.js";
 
 //! src/scenes/model.js · 只保存勾选的字段。播放地址、登录信息、聊天草稿和发送目标不进入快照。
 export const sceneFields = {
@@ -27,7 +28,8 @@ export function createSceneModel({
     if (fields.includes("layout")) {
       data.layout = {
         ...copyFields(state, ["layoutPreset", "layoutSubTab", "lastFocusPreset", "cols", "slots", "mainRoomId"]),
-        director: copyFields(director, ["mode", "mains", "ratio", "scroll", "layoutByCount", "subsOnly"]),
+        director: copyFields(director, ["mode", "mains", "ratio", "layoutByCount", "subsOnly",
+          "ratioByCount", "legacyRatio", "subTargetWidth", "subLastRow"]),
       };
     }
     if (fields.includes("positions")) {
@@ -84,7 +86,7 @@ export function createSceneModel({
     if (layout) {
       const { director: saved, ...classic } = layout;
       Object.assign(state, classic);
-      Object.assign(director, saved);
+      Object.assign(director, migrateMultiPreferences(structuredClone(saved), pos?.order));
       director.mains = remap(saved.mains);
       if (state.mainRoomId && !visible.includes(state.mainRoomId)) state.mainRoomId = visible[0] || null;
     }

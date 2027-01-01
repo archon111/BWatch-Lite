@@ -1,6 +1,6 @@
 import { layoutColumns, packSlots } from "../layout/arrange.js";
-import { mainLayout } from "../layout/geometry.js";
-import { placeSlot, stageSize, trackPointer } from "../layout/stage.js";
+import { mainLayout, computeMultiLayout, ratioKey } from "../layout/geometry.js";
+import { placeSlot, stageSize, trackPointer, paintLayoutPreview, setRequestedRatio } from "../layout/stage.js";
 import { mixKey, VOD_SLOT_ID } from "../layout/slots.js";
 import { escapeHtml } from "./format.js";
 
@@ -13,13 +13,27 @@ export function createDirectorPanel({
   const { mainSelected, syncVisible, refreshDirector, toggleMain, swapSlots } = controls;
 
   // 面板和舞台使用同一套坐标；拖动分隔线时只在有效列数改变后更新控件。
-  function updateLayoutPicker() {
+  function updateLayoutPicker(layout = computeMultiLayout(director,stageSize())) {
     const picker = document.getElementById("bw-layout-picker");
     if (!picker || director.mode !== "multi") return;
     const ids = director.mains;
     const count = ids.length;
     const subs = director.order.length - count;
-    const height = subs ? director.ratio : 100;
+    const height = layout.actualRatio;
+    const panel=picker.closest(".bw-director");
+    const slider=panel.querySelector("[data-main-ratio]");
+    if (slider) {
+      slider.value=layout.requestedRatio ?? layout.actualRatio;
+      const actual=layout.actualRatio.toFixed(0)+"%";
+      panel.querySelector("[data-ratio-text]").textContent = layout.requestedRatio===null ? "智能 "+actual :
+        layout.requestedRatio+"%"+(layout.requestedRatio===layout.actualRatio ? "" : " · 实际 "+actual);
+      panel.querySelector('[data-do="ratio-auto"]').disabled=layout.requestedRatio===null;
+    }
+    const subInfo=panel.querySelector("[data-sub-info]");
+    if (subInfo) subInfo.textContent = layout.subRows+" 行 × "+layout.subColumns+" 列 · 约 "+
+      Math.round(layout.effectiveSubWidth)+" px"+(layout.effectiveSubWidth<layout.targetWidth ? "（空间受限）" : "");
+    for (const btn of panel.querySelectorAll("[data-sub-align]"))
+      btn.classList.toggle("active",btn.dataset.subAlign===director.subLastRow);
     const pref = mainLayout(director);
     const size = stageSize();
     const autoCols = layoutColumns(count, size, height);
@@ -77,13 +91,15 @@ export function createDirectorPanel({
     panel.innerHTML = `<div class="bw-d-row"><b>导播控制台</b>${d.mode ? button("退出导播","exit") : ""}</div>
       <div class="bw-d-row">${Object.entries(names).map(([key,text])=>button(text,key,d.mode===key)).join("")}</div>`;
     if (d.mode) {
-      const boxes = directorBoxes();
+      const size=stageSize(), layout=d.mode==="multi" ? computeMultiLayout(d,size) : null;
+      const boxes = layout?.boxes || directorBoxes();
       if (d.mode === "multi") panel.innerHTML += '<div id="bw-layout-picker"></div>';
       panel.innerHTML += `<div class="bw-map">${d.order.map(id => `<button data-thumb="${id}" class="${mainSelected(id)?"major":""}" title="${label(id)}">${d.locked.includes(id)?"🔒":mainSelected(id)?"★ ":""}${label(id)}</button>`).join("")}</div>
         <div class="bw-hint">拖动或依次点击两个缩略图换位${d.mode==="multi" ? "" : " · 拖动画面右下角调整大小"}</div>
         ${state.sceneSession ? "" : `<div class="bw-d-row">${button("保存布局","save")}${state.savedDirector ? button("恢复布局","load") : ""}</div>`}
-        ${d.mode==="multi" && d.mains.length && d.order.length > d.mains.length ? `<label class="bw-d-row">主屏 <output>${d.ratio}%</output><input type="range" min="30" max="90" value="${d.ratio}"></label>
-        <div class="bw-d-row">${button("副屏滚动","scroll",d.scroll)}${button("全部可见","fit",!d.scroll)}</div>` : d.mode === "multi" ? "" : button("重新排列","pack")}
+        ${layout && d.mains.length && d.order.length > d.mains.length ? `<label class="bw-d-row">主屏 <output data-ratio-text></output><input data-main-ratio type="range" min="30" max="90" value="${layout.requestedRatio ?? layout.actualRatio}"></label><div class="bw-d-row">${button("恢复自动","ratio-auto")}${d.legacyRatio != null ? button("应用旧比例 "+d.legacyRatio+"%","ratio-legacy") : ""}</div>` : ""}
+        ${layout && d.order.length>d.mains.length ? `<label class="bw-d-row">副屏目标宽度 <input data-sub-target type="number" min="1" max="2560" value="${d.subTargetWidth}" style="width:72px"> px</label><div class="bw-hint" data-sub-info></div><div class="bw-d-row">副屏末行 ${[["center","等大居中"],["left","等大靠左"],["stretch","自动铺满"]].map(([value,label])=>`<button class="bw-mini-btn" data-sub-align="${value}">${label}</button>`).join("")}</div>` : ""}
+        ${layout ? "" : button("重新排列","pack")}
         <div class="bw-d-row">断流<select class="bw-select sm" data-policy>
           <option value="hold">原位重连</option><option value="wait">超时补位</option><option value="now">立即补位</option></select>
           ${d.failover==="wait" ? `<input type="number" min="1" max="3600" value="${d.seconds}" style="width:55px"> 秒` : ""}</div>
@@ -98,11 +114,14 @@ export function createDirectorPanel({
             <select class="bw-select sm" aria-label="交换画面"><option value="">换位</option>
             ${d.order.filter(x=>x!==id).map(x=>`<option value="${x}">${label(x)}</option>`).join("")}</select></div>
           </div>`).join("")}`;
-      updateLayoutPicker();
+      if (layout) {
+        updateLayoutPicker(layout);
+        paintLayoutPreview(panel.querySelector(".bw-map"),boxes,size);
+      }
       let start;
       for (const thumb of panel.querySelectorAll("[data-thumb]")) {
         const id = mixKey(thumb.dataset.thumb);
-        placeSlot(thumb, boxes[id]);
+        if (!layout) placeSlot(thumb, boxes[id]);
         thumb.onpointerdown = e => trackPointer(e, () => {}, ev => {
           const dest = document.elementFromPoint(ev.clientX,ev.clientY)?.closest("[data-thumb]");
           if (dest && ev.type==="pointerup" && dest!==thumb) swapSlots(id,mixKey(dest.dataset.thumb));
@@ -113,17 +132,24 @@ export function createDirectorPanel({
           thumb.classList.toggle("picked",!!start);
         };
       }
-      const slider = panel.querySelector("input[type=range]");
+      const slider = panel.querySelector("[data-main-ratio]");
       if (slider) {
         slider.oninput = () => {
-          d.ratio = Number(slider.value);
-          panel.querySelector("output").textContent = d.ratio + "%";
+          setRequestedRatio(d,Number(slider.value));
           paintDirector(document.getElementById("bw-grid"));
         };
         slider.onchange = refreshDirector;
       }
       panel.querySelector("[data-policy]").value = d.failover;
       panel.onchange = e => {
+        if (e.target.matches("[data-sub-target]")) {
+          const value=Number(e.target.value);
+          d.subTargetWidth=Number.isFinite(value)&&value>=1&&value<=2560 ? Math.round(value) : 320;
+          e.target.value=d.subTargetWidth;
+          saveState();
+          paintDirector(document.getElementById("bw-grid"));
+          return;
+        }
         if (e.target.matches("[data-columns]")) return setMainLayout("custom", Number(e.target.value));
         if (e.target.closest("[data-room-key]")) return swapSlots(mixKey(e.target.closest("[data-room-key]").dataset.roomKey),mixKey(e.target.value));
         if (e.target.matches("[data-policy]")) d.failover = e.target.value;
@@ -136,12 +162,27 @@ export function createDirectorPanel({
     panel.onclick = e => {
       const choice = e.target.closest("[data-arrange]");
       if (choice) return setMainLayout(choice.dataset.arrange, Number(choice.dataset.cols));
+      if (e.target.dataset.subAlign) {
+        d.subLastRow=e.target.dataset.subAlign;
+        saveState();
+        paintDirector(document.getElementById("bw-grid"));
+        return;
+      }
       if (e.target.dataset.align) {
         const pref = mainLayout(director);
         return setMainLayout(pref.mode, pref.columns, e.target.dataset.align);
       }
       const action = e.target.dataset.do;
       if (!action) return;
+      if (action==="ratio-auto" || action==="ratio-legacy") {
+        if (action==="ratio-auto") delete d.ratioByCount[ratioKey(d)];
+        else if (d.legacyRatio != null) {
+          setRequestedRatio(d,d.legacyRatio);
+          d.legacyRatio=null;
+        }
+        refreshDirector();
+        return;
+      }
       if (action==="save") {
         state.savedDirector = structuredClone(d);
         showToast("已保存当前布局");
@@ -164,7 +205,6 @@ export function createDirectorPanel({
         d.locked = d.locked.includes(id) ? d.locked.filter(x=>x!==id) : [...d.locked,id];
         if (interruptions.has(id)) scheduleReplacement(id,interruptions.get(id));
       }
-      if (action==="scroll" || action==="fit") d.scroll = action==="scroll";
       if (action==="pack") d[d.mode] = packSlots(d.order, stageSize());
       refreshDirector();
     };
