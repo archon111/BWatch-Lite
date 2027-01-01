@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BWatch Lite - B站多路直播导播台
 // @namespace    https://live.bilibili.com/
-// @version      3.17.5
+// @version      3.17.6
 // @updateURL    https://raw.githubusercontent.com/archon111/BWatch-Lite/main/BWatch.js
 // @downloadURL  https://raw.githubusercontent.com/archon111/BWatch-Lite/main/BWatch.js
 // @description  B站多路直播导播台（入口：https://live.bilibili.com/bwatch），支持主站视频DASH原生流播放（倍速/CC字幕/画质/主屏/纯音频/合集选集）与多路直播导播
@@ -149,8 +149,34 @@
     return value !== null && typeof value === "object" && !Array.isArray(value);
   }
   //! 旧版只保存双屏方向。当前导播和手动保存的导播布局共用这条迁移规则。
-  function migrateLayouts(config) {
+  var validRatio = (n) => typeof n === "number" && Number.isFinite(n) && n >= 30 && n <= 90;
+  function originalRatioKey(config, snapshotOrder) {
+    const order = Array.isArray(snapshotOrder) ? snapshotOrder : config.order;
+    const mains = config.mains;
+    if (!Array.isArray(order) || !Array.isArray(mains) || !mains.length || new Set(order).size !== order.length || new Set(mains).size !== mains.length || !mains.every((id) => order.includes(id)) || order.length <= mains.length) return null;
+    return mains.length + "/" + (order.length - mains.length);
+  }
+  function migrateMultiPreferences(config, snapshotOrder) {
     const next = { ...config };
+    const hadMap = isRecord(config.ratioByCount);
+    next.ratioByCount = Object.fromEntries(Object.entries(hadMap ? config.ratioByCount : {}).filter(([key, ratio]) => /^[1-9]\d*\/[1-9]\d*$/.test(key) && validRatio(ratio)));
+    next.legacyRatio = validRatio(config.legacyRatio) ? config.legacyRatio : null;
+    if (!hadMap && validRatio(config.ratio)) {
+      const key = originalRatioKey(config, snapshotOrder);
+      if (key) next.ratioByCount[key] = config.ratio;
+      else next.legacyRatio = config.ratio;
+    }
+    const target = config.subTargetWidth;
+    next.subTargetWidth = typeof target === "number" && Number.isFinite(target) && target >= 1 && target <= 2560 ? target : 320;
+    next.subLastRow = ["center", "left", "stretch"].includes(config.subLastRow) ? config.subLastRow : "center";
+    return next;
+  }
+  function migrateSceneLayout(data) {
+    if (!isRecord(data?.layout?.director)) return data;
+    return { ...data, layout: { ...data.layout, director: migrateMultiPreferences(data.layout.director, data.positions?.order) } };
+  }
+  function migrateLayouts(config) {
+    const next = migrateMultiPreferences(config);
     next.layoutByCount = isRecord(next.layoutByCount) ? { ...next.layoutByCount } : {};
     if (next.pairDirection && !next.layoutByCount[2]) {
       next.layoutByCount[2] = { mode: next.pairDirection, lastRow: "stretch" };
@@ -185,6 +211,17 @@
     }
     for (const key of ["priorityIds", "watchingIds", "scenes"]) {
       if (!Array.isArray(state[key])) state[key] = [];
+    }
+    state.scenes = state.scenes.map((scene) => isRecord(scene?.data?.layout?.director) ? { ...scene, data: migrateSceneLayout(scene.data) } : scene);
+    if (isRecord(state.sceneSession)) {
+      const session = { ...state.sceneSession };
+      for (const key of ["origin", "baseline"]) if (session[key]) session[key] = migrateSceneLayout(session[key]);
+      if (isRecord(session.previous)) session.previous = {
+        ...session.previous,
+        data: migrateSceneLayout(session.previous.data),
+        baseline: migrateSceneLayout(session.previous.baseline)
+      };
+      state.sceneSession = session;
     }
     for (const key of ["audioPrefs", "streamPrefs"]) {
       if (!isRecord(state[key])) state[key] = {};
@@ -2833,16 +2870,89 @@
   // src/layout/geometry.js
   //! src/layout/geometry.js · 舞台尺寸由调用者提供。网格与画布只在第一次使用时互相转换。
   function mainLayout(director) {
-    return director.layoutByCount[director.mains.length] || { mode: "auto", lastRow: "stretch" };
+    return director.layoutByCount?.[director.mains.length] || { mode: "auto", lastRow: "stretch" };
+  }
+  function ratioKey(d) {
+    return d.mains.length + "/" + d.order.filter((id) => !d.mains.includes(id)).length;
+  }
+  var clampNumber = (value, fallback, lo, hi) => {
+    const n = Number(value);
+    return Number.isFinite(n) && n >= lo ? Math.min(hi, n) : fallback;
+  };
+  var cellGap = (w, h) => Math.min(6, Math.max(0, w) / 2, Math.max(0, h) / 2);
+  var fittedWidth = (w, h) => Math.min(w - cellGap(w, h), (h - cellGap(w, h)) * 16 / 9);
+  function mainWidths(ids, size, ratio, pref) {
+    const boxes = packSlots(ids, size, 0, ratio, pref);
+    return ids.map((id) => {
+      const [, , w, h] = boxes[id];
+      return fittedWidth(w * size.width / 100, h * size.height / 100);
+    });
+  }
+  function subArrangement(ids, size, ratio, target) {
+    if (!ids.length) return { columns: 0, rows: 0, width: 0 };
+    const candidates = ids.map((_, index) => {
+      const columns = index + 1, rows = Math.ceil(ids.length / columns);
+      return { columns, rows, width: fittedWidth(
+        size.width / columns,
+        size.height * (100 - ratio) / 100 / rows
+      ) };
+    });
+    const best = Math.max(...candidates.map((x) => x.width));
+    const threshold = best < target ? best - 1e-6 : Math.max(target, best * 0.95);
+    return candidates.filter((x) => x.width >= threshold).sort((a, b) => a.rows - b.rows || b.width - a.width || a.columns * a.rows - b.columns * b.rows || b.columns - a.columns)[0];
+  }
+  function computeMultiLayout(d, size) {
+    size = {
+      width: Math.max(0.01, Number(size?.width) || 1280),
+      height: Math.max(0.01, Number(size?.height) || 720)
+    };
+    const mains = d.mains || [], subs = (d.order || []).filter((id) => !mains.includes(id));
+    const pref = mainLayout(d);
+    const key = ratioKey(d), hasManual = Object.hasOwn(d.ratioByCount || {}, key);
+    const requestedRatio = hasManual ? clampNumber(d.ratioByCount[key], 70, 30, 90) : null;
+    const reference = requestedRatio ?? 70;
+    const target = clampNumber(d.subTargetWidth, 320, 1, 2560);
+    let actualRatio = !mains.length ? 0 : !subs.length ? 100 : reference;
+    if (mains.length && subs.length) {
+      const originalWidths = mainWidths(mains, size, reference, pref);
+      if (!hasManual || subArrangement(subs, size, reference, target).width < target) {
+        for (let candidate = Math.floor(reference); candidate >= 30; candidate--) {
+          const widths = mainWidths(mains, size, candidate, pref);
+          if (widths.some((w, i) => w < originalWidths[i] - 1)) continue;
+          actualRatio = candidate;
+          if (hasManual && subArrangement(subs, size, candidate, target).width >= target) break;
+        }
+      }
+    }
+    const sub = subArrangement(subs, size, actualRatio, target);
+    const boxes = {
+      ...packSlots(mains, size, 0, actualRatio, pref),
+      ...packSlots(
+        subs,
+        size,
+        actualRatio,
+        100 - actualRatio,
+        { mode: "custom", columns: sub.columns, lastRow: d.subLastRow || "center" }
+      )
+    };
+    return {
+      boxes,
+      requestedRatio,
+      actualRatio,
+      subColumns: sub.columns,
+      subRows: sub.rows,
+      effectiveSubWidth: sub.width,
+      targetWidth: target
+    };
   }
   function directorBoxes(d, size) {
+    if (d.mode === "multi") return computeMultiLayout(d, size).boxes;
     const subs = d.order.filter((id) => !d.mains.includes(id));
     const split = !d.mains.length ? 0 : subs.length ? d.ratio : 100;
     const auto = {
       ...packSlots(d.mains, size, 0, split, d.mode === "multi" ? mainLayout(d) : {}),
       ...packSlots(subs, size, split, 100 - split)
     };
-    if (d.mode === "multi") return auto;
     const boxes = d[d.mode];
     if (!Object.keys(boxes).length) {
       const old = d.mode === "canvas" ? d.grid : d.canvas;
@@ -2900,11 +3010,30 @@
     const stage = document.getElementById("bw-grid");
     return { width: stage?.clientWidth || 1280, height: stage?.clientHeight || 720 };
   }
-  function placeSlot(el, [x, y, w, h]) {
-    el.style.left = `calc(${x}% + 3px)`;
-    el.style.top = `calc(${y}% + 3px)`;
-    el.style.width = `calc(${w}% - 6px)`;
-    el.style.height = `calc(${h}% - 6px)`;
+  function placeSlot(el, [x, y, w, h], size = null, scale = 1) {
+    const gap = (size ? Math.min(6, w * size.width / 200, h * size.height / 200) : 6) * scale;
+    el.style.left = `calc(${x}% + ${gap / 2}px)`;
+    el.style.top = `calc(${y}% + ${gap / 2}px)`;
+    el.style.width = `calc(${w}% - ${gap}px)`;
+    el.style.height = `calc(${h}% - ${gap}px)`;
+  }
+  function paintLayoutPreview(map, boxes, size) {
+    if (!map) return;
+    map.style.aspectRatio = `${size.width} / ${size.height}`;
+    map.style.marginInline = "auto";
+    map.style.width = `min(100%, ${Math.max(1, 260 * size.width / size.height)}px)`;
+    const scale = map.clientWidth / (size.width || 1);
+    for (const thumb of map.querySelectorAll("[data-thumb]")) {
+      const box = boxes[mixKey(thumb.dataset.thumb)];
+      if (box) placeSlot(thumb, box, size, scale);
+    }
+  }
+  function setRequestedRatio(d, value) {
+    if (!d.mains.length || d.order.length === d.mains.length) return;
+    const ratio = Math.max(30, Math.min(90, Math.round(value)));
+    if (!Number.isFinite(ratio)) return;
+    (d.ratioByCount ||= {})[ratioKey(d)] = ratio;
+    d.ratio = ratio;
   }
   function trackPointer(e, move, finish) {
     e.preventDefault();
@@ -2947,39 +3076,26 @@
       });
     }
     function paintDirector(stage) {
-      const d = director;
-      const boxes = directorBoxes2();
+      if (!stage?.clientWidth || !stage.clientHeight) return;
+      const d = director, size = stageSize();
+      const layout = d.mode === "multi" ? computeMultiLayout(d, size) : null;
+      const boxes = layout?.boxes || directorBoxes2();
       const subs = d.order.filter((id) => !d.mains.includes(id));
-      const strip = stage.querySelector(".bw-strip");
-      const scrolling = d.mode === "multi" && d.mains.length && d.scroll && !focus.zoomSlot && subs.length;
-      if (strip) {
-        strip.hidden = !scrolling;
-        strip.firstChild.style.width = Math.max(100, subs.length * 32) + "%";
-      }
       for (const tile of stage.querySelectorAll("[data-stage-slot]")) {
         const id = mixKey(tile.dataset.stageSlot);
-        const pos = subs.indexOf(id);
         tile.hidden = !!focus.zoomSlot && focus.zoomSlot !== id;
         tile.style.zIndex = d.mode === "canvas" && focus.canvasFront === id ? 3 : 1;
-        if (scrolling && pos >= 0) {
-          const width = Math.max(stage.clientWidth / subs.length, stage.clientWidth * 0.32);
-          placeSlot(tile, [
-            (pos * width - strip.scrollLeft) * 100 / (stage.clientWidth || 1),
-            d.ratio,
-            100 * Math.max(1 / subs.length, 0.32),
-            100 - d.ratio - 100 * 16 / (stage.clientHeight || 1)
-          ]);
-        } else placeSlot(tile, focus.zoomSlot ? [0, 0, 100, 100] : boxes[id]);
+        const box = focus.zoomSlot ? [0, 0, 100, 100] : boxes[id];
+        if (box) placeSlot(tile, box, layout ? size : null);
       }
       const divider = stage.querySelector(".bw-divider");
-      divider.hidden = focus.zoomSlot || d.mode !== "multi" || !d.mains.length || !subs.length;
-      divider.style.top = d.ratio + "%";
-      if (d.mode === "multi") {
-        updateLayoutPicker();
-        for (const thumb of document.querySelectorAll(".bw-map [data-thumb]")) {
-          const box = boxes[mixKey(thumb.dataset.thumb)];
-          if (box) placeSlot(thumb, box);
-        }
+      if (divider) {
+        divider.hidden = !!focus.zoomSlot || !layout || !d.mains.length || !subs.length;
+        divider.style.top = (layout?.actualRatio ?? d.ratio) + "%";
+      }
+      if (layout) {
+        updateLayoutPicker(layout);
+        paintLayoutPreview(document.querySelector(".bw-map"), boxes, size);
       }
     }
     function setupDirector(stage, ids) {
@@ -2988,7 +3104,6 @@
       let divider = stage.querySelector(".bw-divider");
       if (!d.mode || !ids.length) {
         divider?.remove();
-        stage.querySelector(".bw-strip")?.remove();
         focus.zoomSlot = null;
         return;
       }
@@ -2998,17 +3113,11 @@
         divider.onpointerdown = (e) => {
           const rect = stage.getBoundingClientRect();
           trackPointer(e, (ev) => {
-            d.ratio = Math.max(30, Math.min(90, Math.round((ev.clientY - rect.top) * 100 / rect.height)));
+            setRequestedRatio(d, (ev.clientY - rect.top) * 100 / rect.height);
             paintDirector(stage);
           }, refreshDirector);
         };
-        const strip = document.createElement("div");
-        strip.className = "bw-strip";
-        strip.append(document.createElement("div"));
-        strip.onscroll = () => {
-          if (d.mode && strip.isConnected) paintDirector(stage);
-        };
-        stage.append(divider, strip);
+        stage.append(divider);
       }
       paintDirector(stage);
     }
@@ -3264,7 +3373,17 @@
       if (fields.includes("layout")) {
         data.layout = {
           ...copyFields(state, ["layoutPreset", "layoutSubTab", "lastFocusPreset", "cols", "slots", "mainRoomId"]),
-          director: copyFields(director, ["mode", "mains", "ratio", "scroll", "layoutByCount", "subsOnly"])
+          director: copyFields(director, [
+            "mode",
+            "mains",
+            "ratio",
+            "layoutByCount",
+            "subsOnly",
+            "ratioByCount",
+            "legacyRatio",
+            "subTargetWidth",
+            "subLastRow"
+          ])
         };
       }
       if (fields.includes("positions")) {
@@ -3321,7 +3440,7 @@
       if (layout) {
         const { director: saved, ...classic } = layout;
         Object.assign(state, classic);
-        Object.assign(director, saved);
+        Object.assign(director, migrateMultiPreferences(structuredClone(saved), pos?.order));
         director.mains = remap(saved.mains);
         if (state.mainRoomId && !visible.includes(state.mainRoomId)) state.mainRoomId = visible[0] || null;
       }
@@ -6216,13 +6335,25 @@
   }) {
     const director = state.director;
     const { mainSelected, syncVisible, refreshDirector, toggleMain, swapSlots } = controls;
-    function updateLayoutPicker() {
+    function updateLayoutPicker(layout = computeMultiLayout(director, stageSize())) {
       const picker = document.getElementById("bw-layout-picker");
       if (!picker || director.mode !== "multi") return;
       const ids = director.mains;
       const count = ids.length;
       const subs = director.order.length - count;
-      const height = subs ? director.ratio : 100;
+      const height = layout.actualRatio;
+      const panel = picker.closest(".bw-director");
+      const slider = panel.querySelector("[data-main-ratio]");
+      if (slider) {
+        slider.value = layout.requestedRatio ?? layout.actualRatio;
+        const actual = layout.actualRatio.toFixed(0) + "%";
+        panel.querySelector("[data-ratio-text]").textContent = layout.requestedRatio === null ? "智能 " + actual : layout.requestedRatio + "%" + (layout.requestedRatio === layout.actualRatio ? "" : " · 实际 " + actual);
+        panel.querySelector('[data-do="ratio-auto"]').disabled = layout.requestedRatio === null;
+      }
+      const subInfo = panel.querySelector("[data-sub-info]");
+      if (subInfo) subInfo.textContent = layout.subRows + " 行 × " + layout.subColumns + " 列 · 约 " + Math.round(layout.effectiveSubWidth) + " px" + (layout.effectiveSubWidth < layout.targetWidth ? "（空间受限）" : "");
+      for (const btn of panel.querySelectorAll("[data-sub-align]"))
+        btn.classList.toggle("active", btn.dataset.subAlign === director.subLastRow);
       const pref = mainLayout(director);
       const size = stageSize();
       const autoCols = layoutColumns(count, size, height);
@@ -6276,13 +6407,15 @@
       panel.innerHTML = `<div class="bw-d-row"><b>导播控制台</b>${d.mode ? button("退出导播", "exit") : ""}</div>
       <div class="bw-d-row">${Object.entries(names).map(([key, text]) => button(text, key, d.mode === key)).join("")}</div>`;
       if (d.mode) {
-        const boxes = directorBoxes2();
+        const size = stageSize(), layout = d.mode === "multi" ? computeMultiLayout(d, size) : null;
+        const boxes = layout?.boxes || directorBoxes2();
         if (d.mode === "multi") panel.innerHTML += '<div id="bw-layout-picker"></div>';
         panel.innerHTML += `<div class="bw-map">${d.order.map((id) => `<button data-thumb="${id}" class="${mainSelected(id) ? "major" : ""}" title="${label(id)}">${d.locked.includes(id) ? "🔒" : mainSelected(id) ? "★ " : ""}${label(id)}</button>`).join("")}</div>
         <div class="bw-hint">拖动或依次点击两个缩略图换位${d.mode === "multi" ? "" : " · 拖动画面右下角调整大小"}</div>
         ${state.sceneSession ? "" : `<div class="bw-d-row">${button("保存布局", "save")}${state.savedDirector ? button("恢复布局", "load") : ""}</div>`}
-        ${d.mode === "multi" && d.mains.length && d.order.length > d.mains.length ? `<label class="bw-d-row">主屏 <output>${d.ratio}%</output><input type="range" min="30" max="90" value="${d.ratio}"></label>
-        <div class="bw-d-row">${button("副屏滚动", "scroll", d.scroll)}${button("全部可见", "fit", !d.scroll)}</div>` : d.mode === "multi" ? "" : button("重新排列", "pack")}
+        ${layout && d.mains.length && d.order.length > d.mains.length ? `<label class="bw-d-row">主屏 <output data-ratio-text></output><input data-main-ratio type="range" min="30" max="90" value="${layout.requestedRatio ?? layout.actualRatio}"></label><div class="bw-d-row">${button("恢复自动", "ratio-auto")}${d.legacyRatio != null ? button("应用旧比例 " + d.legacyRatio + "%", "ratio-legacy") : ""}</div>` : ""}
+        ${layout && d.order.length > d.mains.length ? `<label class="bw-d-row">副屏目标宽度 <input data-sub-target type="number" min="1" max="2560" value="${d.subTargetWidth}" style="width:72px"> px</label><div class="bw-hint" data-sub-info></div><div class="bw-d-row">副屏末行 ${[["center", "等大居中"], ["left", "等大靠左"], ["stretch", "自动铺满"]].map(([value, label2]) => `<button class="bw-mini-btn" data-sub-align="${value}">${label2}</button>`).join("")}</div>` : ""}
+        ${layout ? "" : button("重新排列", "pack")}
         <div class="bw-d-row">断流<select class="bw-select sm" data-policy>
           <option value="hold">原位重连</option><option value="wait">超时补位</option><option value="now">立即补位</option></select>
           ${d.failover === "wait" ? `<input type="number" min="1" max="3600" value="${d.seconds}" style="width:55px"> 秒` : ""}</div>
@@ -6297,11 +6430,14 @@
             <select class="bw-select sm" aria-label="交换画面"><option value="">换位</option>
             ${d.order.filter((x) => x !== id).map((x) => `<option value="${x}">${label(x)}</option>`).join("")}</select></div>
           </div>`).join("")}`;
-        updateLayoutPicker();
+        if (layout) {
+          updateLayoutPicker(layout);
+          paintLayoutPreview(panel.querySelector(".bw-map"), boxes, size);
+        }
         let start;
         for (const thumb of panel.querySelectorAll("[data-thumb]")) {
           const id = mixKey(thumb.dataset.thumb);
-          placeSlot(thumb, boxes[id]);
+          if (!layout) placeSlot(thumb, boxes[id]);
           thumb.onpointerdown = (e) => trackPointer(e, () => {
           }, (ev) => {
             const dest = document.elementFromPoint(ev.clientX, ev.clientY)?.closest("[data-thumb]");
@@ -6313,17 +6449,24 @@
             thumb.classList.toggle("picked", !!start);
           };
         }
-        const slider = panel.querySelector("input[type=range]");
+        const slider = panel.querySelector("[data-main-ratio]");
         if (slider) {
           slider.oninput = () => {
-            d.ratio = Number(slider.value);
-            panel.querySelector("output").textContent = d.ratio + "%";
+            setRequestedRatio(d, Number(slider.value));
             paintDirector(document.getElementById("bw-grid"));
           };
           slider.onchange = refreshDirector;
         }
         panel.querySelector("[data-policy]").value = d.failover;
         panel.onchange = (e) => {
+          if (e.target.matches("[data-sub-target]")) {
+            const value = Number(e.target.value);
+            d.subTargetWidth = Number.isFinite(value) && value >= 1 && value <= 2560 ? Math.round(value) : 320;
+            e.target.value = d.subTargetWidth;
+            saveState();
+            paintDirector(document.getElementById("bw-grid"));
+            return;
+          }
           if (e.target.matches("[data-columns]")) return setMainLayout("custom", Number(e.target.value));
           if (e.target.closest("[data-room-key]")) return swapSlots(mixKey(e.target.closest("[data-room-key]").dataset.roomKey), mixKey(e.target.value));
           if (e.target.matches("[data-policy]")) d.failover = e.target.value;
@@ -6336,12 +6479,27 @@
       panel.onclick = (e) => {
         const choice = e.target.closest("[data-arrange]");
         if (choice) return setMainLayout(choice.dataset.arrange, Number(choice.dataset.cols));
+        if (e.target.dataset.subAlign) {
+          d.subLastRow = e.target.dataset.subAlign;
+          saveState();
+          paintDirector(document.getElementById("bw-grid"));
+          return;
+        }
         if (e.target.dataset.align) {
           const pref = mainLayout(director);
           return setMainLayout(pref.mode, pref.columns, e.target.dataset.align);
         }
         const action = e.target.dataset.do;
         if (!action) return;
+        if (action === "ratio-auto" || action === "ratio-legacy") {
+          if (action === "ratio-auto") delete d.ratioByCount[ratioKey(d)];
+          else if (d.legacyRatio != null) {
+            setRequestedRatio(d, d.legacyRatio);
+            d.legacyRatio = null;
+          }
+          refreshDirector();
+          return;
+        }
         if (action === "save") {
           state.savedDirector = structuredClone(d);
           showToast("已保存当前布局");
@@ -6364,7 +6522,6 @@
           d.locked = d.locked.includes(id) ? d.locked.filter((x) => x !== id) : [...d.locked, id];
           if (interruptions.has(id)) scheduleReplacement(id, interruptions.get(id));
         }
-        if (action === "scroll" || action === "fit") d.scroll = action === "scroll";
         if (action === "pack") d[d.mode] = packSlots(d.order, stageSize());
         refreshDirector();
       };
@@ -9437,7 +9594,7 @@
   var panels_default = '.bw-layout-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }\n.bw-layout-card {\n  background: #181e2c; border: 1px solid #262f45; border-radius: 8px;\n  padding: 8px; cursor: pointer; display: flex; flex-direction: column; gap: 6px; align-items: center;\n}\n.bw-layout-card.active { border-color: #3b82f6; background: #172554; }\n.bw-layout-preview { position: relative; width: 100%; height: 54px; background: #0d111a; border-radius: 4px; overflow: hidden; }\n.bw-prev-box { position: absolute; border: 1px solid #334155; background: #1e293b; }\n.bw-prev-box.main { background: #1d4ed8; border-color: #60a5fa; }\n.bw-layout-name { font-size: 11px; color: #e5e7eb; }\n\n.bw-mixer-head { display: flex; justify-content: space-between; align-items: center; gap: 6px; }\n.bw-mixer-head .bw-room-name { min-width: 0; overflow-wrap: anywhere; }\n.bw-bus-card { background: #141e30; border-color: #304665; }\n.bw-bus-row, .bw-mix-switches, .bw-mix-switches label, .bw-room-level {\n  display: flex; align-items: center; gap: 5px; font-size: 11px; color: #cbd5e1;\n}\n.bw-mix-switches { flex-wrap: wrap; justify-content: space-between; }\n.bw-bus-row .bw-select { width: 62%; margin-left: auto; min-width: 0; }\n.bw-level-settings { display: grid; gap: 4px; font-size: 11px; line-height: 1.5; color: #b5c2d6; }\n.bw-level-settings small { display: block; font-size: 10px; color: #9dacbf; }\n.bw-level-settings summary { color: #93c5fd; cursor: pointer; }\n.bw-level-settings details > div { display: flex; justify-content: space-between; margin-top: 4px; }\n.bw-level-settings b { color: #e5e7eb; font-weight: 500; font-variant-numeric: tabular-nums; }\n.bw-level-settings p { margin-top: 5px; }\n.bw-room-level { white-space: nowrap; }\n.bw-duck-row { display: flex; gap: 6px; }\n.bw-duck-row .bw-select { min-width: 0; flex: 1; }\n.bw-duck-row .bw-mini-btn { min-width: 76px; }\n.bw-mixer-grid input[type="checkbox"] { accent-color: #2dd4bf; margin: 0; }\n.bw-mix-info:not([hidden]) {\n  display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; color: #5eead4;\n}\n.bw-mix-info span:empty { display: none; }\n.bw-gain-badge {\n  padding: 2px 6px; border-radius: 5px; white-space: nowrap;\n  background: #27334a; color: #cbd5e1; font-weight: 600;\n}\n.bw-gain-badge[data-direction="up"] { color: #93c5fd; background: #172f51; }\n.bw-gain-badge[data-direction="down"] { color: #d8b4fe; background: #34254e; }\n.bw-slider-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 11px; color: #cbd5e1; }\n.bw-slider-row input[type="range"] { flex: 1; min-width: 0; accent-color: #3b82f6; }\n.bw-slider-row > span { flex: 0 0 94px; font-variant-numeric: tabular-nums; }\n.bw-slider-row input[data-mix-voice] { accent-color: #2dd4bf; }\n.bw-audio-panel {\n  display: grid; gap: 5px; padding: 8px; background: #101522; border-radius: 6px;\n  font-size: 11px; color: #b5c2d6; font-variant-numeric: tabular-nums;\n}\n.bw-level { display: grid; grid-template-columns: auto 1fr 60px; align-items: center; gap: 7px; }\n.bw-level > div { height: 6px; background: #27334a; border-radius: 3px; overflow: hidden; }\n.bw-level i { display: block; height: 100%; width: 0; background: #60a5fa; transition: width 80ms linear; }\n.bw-level + .bw-level i { background: #2dd4bf; }\n.bw-level output { text-align: right; }\n.bw-audio-info { color: #9dacbf; font-size: 10.5px; margin-top: 2px; }\n.bw-audio-info.limited { color: #fbbf24; }\n\n.bw-check-row {\n  display: flex; justify-content: space-between; align-items: center; gap: 8px;\n  font-size: 12px; color: #d1d5db; cursor: pointer;\n}\n.bw-seg-group { display: grid; grid-template-columns: repeat(2, 1fr); gap: 6px; }\n';
 
   // src/styles/stage.css
-  var stage_default = '.bw-stage { flex: 1; min-width: 0; min-height: 0; position: relative; background: #07090d; }\n.bw-grid { width: 100%; height: 100%; display: grid; gap: 4px; padding: 4px; }\n/* 导播坐标相对整个舞台计算，避免旧网格区域成为绝对定位的包含块。 */\n.bw-grid.bw-directed { display:block; position:relative; overflow:hidden; }\n.bw-directed > [data-stage-slot] { position:absolute; }\n.bw-directed [hidden] { display:none!important; }\n.bw-directed .bw-tile-top { cursor:grab; touch-action:none; }\n.bw-divider { position:absolute; z-index:6; width:100%; height:10px; transform:translateY(-50%); cursor:ns-resize; touch-action:none; }\n.bw-divider:after { content:""; display:block; margin:3px auto; width:56px; height:4px; border-radius:3px; background:#64748b; }\n.bw-divider:hover:after { background:#60a5fa; }\n.bw-strip { position:absolute; bottom:0; height:16px; left:0; right:0; overflow-x:auto; overflow-y:hidden; }\n.bw-strip > div { height:1px; }\n.bw-size { position:absolute; right:0; bottom:0; width:18px; height:18px; z-index:20; cursor:nwse-resize; touch-action:none; background:linear-gradient(135deg,transparent 55%,#60a5fa 56%); }\n.bw-director { display:grid; flex:none; grid-template-columns:minmax(0,1fr); gap:9px; margin-bottom:16px; padding-bottom:14px; border-bottom:1px solid #334155; }\n.bw-d-row { display:flex; align-items:center; gap:5px; flex-wrap:wrap; }\n.bw-d-row b,.bw-d-row input[type=range] { flex:1; min-width:65px; }\n.bw-d-row .bw-select { width:auto; min-width:52px; max-width:56%; }\n#bw-layout-picker { display:grid; gap:8px; padding:10px; background:#141c2c; border:1px solid #293750; border-radius:8px; }\n#bw-layout-picker .bw-d-row span { font-size:11px; color:#a9bad5; margin-left:auto; }\n.bw-arrangements { display:grid; grid-template-columns:repeat(auto-fit,minmax(54px,1fr)); gap:5px; }\n.bw-arrangements button { padding:6px 4px 4px; background:#1b263a; color:#cbd5e1; border:1px solid #35455f; border-radius:6px; font-size:11px; cursor:pointer; }\n.bw-arrangements button:hover { border-color:#60a5fa; }\n.bw-arrangements button[aria-pressed=true] { background:#1d4ed8; color:white; border-color:#60a5fa; }\n.bw-arrangements button:disabled { opacity:.55; cursor:default; }\n.bw-arrangements span { display:block; position:relative; margin:0 auto 4px; width:100%; max-width:64px; height:32px; }\n.bw-arrangements i { position:absolute; background:currentColor; background-clip:content-box; padding:0.65px; opacity:.85; border-radius:2px; }\n.bw-d-room { display:grid; gap:6px; min-width:0; padding:8px; border-radius:7px; background:#171e2d; }\n.bw-d-room span { white-space:nowrap; text-overflow:ellipsis; overflow:hidden; }\n.bw-d-room .bw-select { max-width:80px; }\n.bw-map { position:relative; aspect-ratio:1.8; background:#080e18; border-radius:8px; }\n.bw-map:empty { display:none; }\n.bw-map button { position:absolute; border:1px solid #425776; border-radius:5px; background:#1e304e; color:#dbeafe; font-size:12px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; touch-action:none; cursor:grab; }\n.bw-map .major { border-color:#e2a13c; color:#fcd78a; background:#3a2d22; }\n.bw-map .picked,.bw-map button:hover { outline:2px solid #60a5fa; z-index:5; }\n.bw-empty-stage {\n  display: flex; flex-direction: column; align-items: center; justify-content: center;\n  gap: 8px; color: #64748b; text-align: center; padding: 20px;\n}\n.bw-empty-icon { font-size: 40px; }\n.bw-empty-title { font-size: 15px; color: #cbd5e1; font-weight: 600; }\n.bw-empty-sub { font-size: 12px; }\n';
+  var stage_default = '.bw-stage { flex: 1; min-width: 0; min-height: 0; position: relative; background: #07090d; }\n.bw-grid { width: 100%; height: 100%; display: grid; gap: 4px; padding: 4px; }\n/* 导播坐标相对整个舞台计算，避免旧网格区域成为绝对定位的包含块。 */\n.bw-grid.bw-directed { display:block; position:relative; overflow:hidden; }\n.bw-directed > [data-stage-slot] { position:absolute; }\n.bw-directed [hidden] { display:none!important; }\n.bw-directed .bw-tile-top { cursor:grab; touch-action:none; }\n.bw-divider { position:absolute; z-index:6; width:100%; height:10px; transform:translateY(-50%); cursor:ns-resize; touch-action:none; }\n.bw-divider:after { content:""; display:block; margin:3px auto; width:56px; height:4px; border-radius:3px; background:#64748b; }\n.bw-divider:hover:after { background:#60a5fa; }\n.bw-size { position:absolute; right:0; bottom:0; width:18px; height:18px; z-index:20; cursor:nwse-resize; touch-action:none; background:linear-gradient(135deg,transparent 55%,#60a5fa 56%); }\n.bw-director { display:grid; flex:none; grid-template-columns:minmax(0,1fr); gap:9px; margin-bottom:16px; padding-bottom:14px; border-bottom:1px solid #334155; }\n.bw-d-row { display:flex; align-items:center; gap:5px; flex-wrap:wrap; }\n.bw-d-row b,.bw-d-row input[type=range] { flex:1; min-width:65px; }\n.bw-d-row .bw-select { width:auto; min-width:52px; max-width:56%; }\n#bw-layout-picker { display:grid; gap:8px; padding:10px; background:#141c2c; border:1px solid #293750; border-radius:8px; }\n#bw-layout-picker .bw-d-row span { font-size:11px; color:#a9bad5; margin-left:auto; }\n.bw-arrangements { display:grid; grid-template-columns:repeat(auto-fit,minmax(54px,1fr)); gap:5px; }\n.bw-arrangements button { padding:6px 4px 4px; background:#1b263a; color:#cbd5e1; border:1px solid #35455f; border-radius:6px; font-size:11px; cursor:pointer; }\n.bw-arrangements button:hover { border-color:#60a5fa; }\n.bw-arrangements button[aria-pressed=true] { background:#1d4ed8; color:white; border-color:#60a5fa; }\n.bw-arrangements button:disabled { opacity:.55; cursor:default; }\n.bw-arrangements span { display:block; position:relative; margin:0 auto 4px; width:100%; max-width:64px; height:32px; }\n.bw-arrangements i { position:absolute; background:currentColor; background-clip:content-box; padding:0.65px; opacity:.85; border-radius:2px; }\n.bw-d-room { display:grid; gap:6px; min-width:0; padding:8px; border-radius:7px; background:#171e2d; }\n.bw-d-room span { white-space:nowrap; text-overflow:ellipsis; overflow:hidden; }\n.bw-d-room .bw-select { max-width:80px; }\n.bw-map { position:relative; aspect-ratio:1.8; background:#080e18; border-radius:8px; }\n.bw-map:empty { display:none; }\n.bw-map button { position:absolute; border:1px solid #425776; border-radius:5px; background:#1e304e; color:#dbeafe; font-size:12px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; touch-action:none; cursor:grab; }\n.bw-map .major { border-color:#e2a13c; color:#fcd78a; background:#3a2d22; }\n.bw-map .picked,.bw-map button:hover { outline:2px solid #60a5fa; z-index:5; }\n.bw-empty-stage {\n  display: flex; flex-direction: column; align-items: center; justify-content: center;\n  gap: 8px; color: #64748b; text-align: center; padding: 20px;\n}\n.bw-empty-icon { font-size: 40px; }\n.bw-empty-title { font-size: 15px; color: #cbd5e1; font-weight: 600; }\n.bw-empty-sub { font-size: 12px; }\n';
 
   // src/styles/player.css
   var player_default = ".bw-tile {\n  position: relative; background: #000; border: 1px solid #1e293b; border-radius: 6px;\n  overflow: hidden; min-width: 0; min-height: 0;\n}\n.bw-tile.is-main { border: 2px solid #f59e0b; }\n.bw-tile video, .bw-vod-iframe { width: 100%; height: 100%; border: 0; display: block; background: #000; }\n.bw-tile video { object-fit: contain; }\n\n.bw-vod-subtitle {\n  position: absolute;\n  left: 50%;\n  bottom: 48px;\n  transform: translateX(-50%);\n  max-width: 82%;\n  padding: 5px 14px;\n  border-radius: 6px;\n  background: rgba(12, 14, 20, 0.82);\n  color: #ffffff;\n  font-size: clamp(16px, 2.1vw, 24px);\n  font-weight: 600;\n  line-height: 1.4;\n  text-align: center;\n  letter-spacing: 0.3px;\n  text-shadow:\n    0 1px 2px rgba(0, 0, 0, 0.95),\n    -1px -1px 0 rgba(0, 0, 0, 0.9),\n    1px -1px 0 rgba(0, 0, 0, 0.9),\n    -1px 1px 0 rgba(0, 0, 0, 0.9),\n    1px 1px 0 rgba(0, 0, 0, 0.9);\n  pointer-events: none;\n  z-index: 15;\n}\n\n.bw-tile-tip {\n  position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;\n  background: rgba(9, 13, 22, 0.85); pointer-events: auto; z-index: 4; padding: 12px;\n}\n.bw-tip-box {\n   background: #182032; border: 1px solid #2e3b59; border-radius: 8px;\n   padding: 10px 14px; color: #e2e8f0; font-size: 12px; text-align: center;\n }\n\n .bw-tile-hud {\n   position: absolute; inset: 0; pointer-events: none; opacity: 0; transition: opacity 0.16s;\n   display: flex; flex-direction: column; justify-content: space-between;\n  background: linear-gradient(180deg, rgba(0, 0, 0, 0.78) 0%, transparent 32%, transparent 76%, rgba(0, 0, 0, 0.78) 100%);\n  padding: 8px; z-index: 8;\n}\n.bw-tile:hover .bw-tile-hud { opacity: 1; }\n.bw-tile-top { display: flex; flex-direction: column; align-items: stretch; gap: 5px; pointer-events: auto; }\n.bw-tile-meta { display: flex; align-items: center; gap: 6px; min-width: 0; width: 100%; }\n.bw-tile-title { font-weight: 600; color: #fff; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }\n.bw-tile-up { font-size: 11px; color: #cbd5e1; white-space: nowrap; flex-shrink: 0; }\n.bw-tile-actions { display: flex; align-items: center; gap: 4px; width: 100%; flex-wrap: wrap; justify-content: flex-start; }\n\n .bw-vod-bottom {\n   display: flex; align-items: center; gap: 8px; pointer-events: auto;\n  display: flex; align-items: center; gap: 8px; pointer-events: auto;\n  padding: 2px 4px;\n}\n.bw-vod-seek { flex: 1; accent-color: #3b82f6; cursor: pointer; height: 4px; }\n.bw-vod-seek-wrap {\n  position: relative;\n  flex: 1;\n  display: flex;\n  align-items: center;\n}\n\n.bw-vod-seek-preview {\n  position: fixed;\n  transform: translate(-50%, -100%);\n  padding: 2px 7px;\n  border-radius: 4px;\n  background: rgba(15, 18, 26, 0.92);\n  border: 1px solid rgba(255, 255, 255, 0.16);\n  color: #ffffff;\n  font-size: 12px;\n  line-height: 1.3;\n  white-space: nowrap;\n  pointer-events: none;\n  display: none;\n  z-index: 9999;\n}\n.bw-vod-time { font-size: 11px; color: #e2e8f0; font-variant-numeric: tabular-nums; white-space: nowrap; }\n\n .bw-hud-btn, .bw-hud-select {\n   background: rgba(15, 23, 42, 0.86); border: 1px solid rgba(148, 163, 184, 0.35);\n   color: #f8fafc; border-radius: 5px; padding: 3px 7px; font-size: 11px; cursor: pointer;\n  text-decoration: none; white-space: nowrap;\n }\n .bw-hud-btn:hover, .bw-hud-select:hover { border-color: #60a5fa; background: #1e293b; }\n .bw-hud-btn.active { background: #d97706; border-color: #fbbf24; color: #fff; font-weight: 600; }\n .bw-hud-btn.danger:hover { background: #dc2626; border-color: #f87171; }\n\n.bw-audio-pool {\n  position: fixed; width: 1px; height: 1px; overflow: hidden; opacity: 0; pointer-events: none; left: -9999px;\n}\n";
@@ -9719,7 +9876,7 @@
       focus,
       controls,
       directorBoxes: getStageBoxes,
-      updateLayoutPicker: () => directorPanel.updateLayoutPicker()
+      updateLayoutPicker: (layout) => directorPanel.updateLayoutPicker(layout)
     });
     const directorPanel = createDirectorPanel({
       state,
