@@ -8,7 +8,7 @@ export function createSavedPanel({
   let roomFilterKeyword = "";
   let roomStatusFilter = "all";
 
-  return function renderSaved(container, subTabsHtml, renderRoomsTab) {
+  function savedListHtml() {
     const kw = roomFilterKeyword.trim().toLowerCase();
     const filtered = state.savedRooms.filter((r) => {
       if (
@@ -28,8 +28,7 @@ export function createSavedPanel({
       return true;
     });
 
-    const listHtml =
-      filtered.length === 0
+    return filtered.length === 0
         ? `<div class="bw-pop-loading">暂无符合条件的主播，点击「+ 添加」或「关注开播」添加</div>`
         : `<div class="bw-room-grid">` +
         filtered
@@ -66,6 +65,16 @@ export function createSavedPanel({
           .join("") +
         `</div>`;
 
+  }
+
+  return function renderSaved(container, subTabsHtml, renderRoomsTab) {
+    const existing = container.querySelector("#bw-room-filter");
+    if (existing && existing === document.activeElement) {
+      // 开播轮询也会刷新侧栏。保留正在编辑的输入框，顶部按钮由 tabs.js 重新绑定。
+      container.querySelector(".bw-subtabs").outerHTML = subTabsHtml.trim();
+      refreshList(container, renderRoomsTab);
+      return;
+    }
     container.innerHTML = `
       ${subTabsHtml}
       <div class="bw-filter-bar">
@@ -74,18 +83,23 @@ export function createSavedPanel({
         <button class="bw-mini-btn ${roomStatusFilter === "live" ? "active" : ""}" data-status-f="live">在播</button>
         <button class="bw-mini-btn ${roomStatusFilter === "watching" ? "active" : ""}" data-status-f="watching">在看</button>
       </div>
-      ${listHtml}
+      ${savedListHtml()}
     `;
 
     const fInput = container.querySelector("#bw-room-filter");
-    fInput.addEventListener("input", (e) => {
-      roomFilterKeyword = e.target.value;
-      renderRoomsTab(container);
-      const next = container.querySelector("#bw-room-filter");
-      if (next) {
-        next.focus();
-        next.setSelectionRange(next.value.length, next.value.length);
-      }
+    let composing = false;
+    function applyFilter() {
+      if (roomFilterKeyword === fInput.value) return;
+      roomFilterKeyword = fInput.value;
+      refreshList(container, renderRoomsTab);
+    }
+    fInput.addEventListener("compositionstart", () => { composing = true; });
+    fInput.addEventListener("compositionend", () => {
+      composing = false;
+      applyFilter();
+    });
+    fInput.addEventListener("input", (event) => {
+      if (!composing && !event.isComposing) applyFilter();
     });
     container.querySelectorAll("[data-status-f]").forEach((b) => {
       b.addEventListener("click", () => {
@@ -93,6 +107,15 @@ export function createSavedPanel({
         renderRoomsTab(container);
       });
     });
+    bindCards(container, renderRoomsTab);
+  };
+
+  function refreshList(container, renderRoomsTab) {
+    container.querySelector(".bw-filter-bar").nextElementSibling.outerHTML = savedListHtml();
+    bindCards(container, renderRoomsTab);
+  }
+
+  function bindCards(container, renderRoomsTab) {
     container.querySelectorAll("[data-notify-room]").forEach((b) => {
       b.addEventListener("click", () => {
         const rid = Number(b.dataset.notifyRoom);
@@ -187,5 +210,5 @@ export function createSavedPanel({
         }
       });
     });
-  };
+  }
 }

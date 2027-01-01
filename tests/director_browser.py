@@ -449,6 +449,32 @@ def run(page):
 
     open_rooms(0, 0)
     click('[data-main-tab="rooms"]')
+    # IME preedit must survive input events and background sidebar refreshes.
+    click('[data-room-sub="saved"]')
+    page.focus("#bw-room-filter")
+    assert evaluate("""() => {
+      const input = document.activeElement;
+      input.dispatchEvent(new CompositionEvent("compositionstart", {bubbles:true}));
+      input.value = "mo";
+      input.dispatchEvent(new InputEvent("input", {bubbles:true, isComposing:true}));
+      return document.activeElement === input && document.querySelectorAll("[data-watch-room]").length === 12;
+    }""")
+    assert evaluate("""() => {
+      const input = document.activeElement;
+      app.renderSidebarContent();
+      return document.activeElement === input && input.value === "mo";
+    }""")
+    evaluate("""() => {
+      const input = document.activeElement;
+      input.value = "模拟 2";
+      input.dispatchEvent(new CompositionEvent("compositionend", {bubbles:true, data:input.value}));
+    }""")
+    assert page.locator("[data-watch-room]").count() == 1
+    assert page.is_visible('[data-watch-room="2"]')
+    page.fill("#bw-room-filter", "12")
+    assert page.is_visible('[data-watch-room="12"]')
+    page.fill("#bw-room-filter", "")
+    assert page.locator("[data-watch-room]").count() == 12
     click('[data-room-sub="following"]')
     # The first short page should trigger a real IntersectionObserver without a click.
     page.wait_for_function("pages.length === 2 && document.querySelector('.bw-follow-footer button').textContent === '重试'")
